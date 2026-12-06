@@ -29,6 +29,24 @@ audit = load_module("md_parity_audit_test", "md_parity_audit.py")
 
 
 class ContextMappingFixtures(unittest.TestCase):
+    def test_md8_column_name_and_md9_field_name_read_the_same(self):
+        # MobilityData 9.0 renamed `columnName` to `fieldName` in non_ascii_or_non_printable_char.
+        self.assertEqual(mapping._field({"columnName": "stop_name"}), "stop_name")
+        self.assertEqual(mapping._field({"fieldName": "stop_name"}), "stop_name")
+
+    def test_md9_codes_are_mapped_or_left_in_md_only_on_purpose(self):
+        mapped = {"duplicate_trips": "TRP_036", "parent_station_missing_timezone": "STP_049",
+                  "translation_unknown_field_value": "TRN_016", "invalid_line_ending": "ARC_026"}
+        for code, rule in mapped.items():
+            self.assertIn(rule, audit.MAP[code])
+        for code in ("child_stop_far_from_parent_station", "child_stop_too_far_from_parent_station"):
+            self.assertEqual(audit.MAP[code], ["STP_029"])
+        self.assertNotIn("deprecated_license_spdx_id", audit.MAP)
+        # Proximity codes: station pairs are STP_016/017's 1↔1 comparison, not STP_047.
+        self.assertEqual(audit.MAP["stations_too_close"], ["STP_016", "STP_017"])
+        self.assertIn("STP_046", audit.MAP["stop_too_close_to_non_parent_station"])
+        self.assertIn("STP_029", audit.MAP["stop_too_close_to_non_parent_station"])
+
     def test_same_generic_code_maps_by_file_and_field(self):
         fixtures = [
             (
@@ -306,7 +324,10 @@ class LedgerDriftGate(unittest.TestCase):
     # because the vocabulary is frozen from usage, that will be deliberate.
     UNMAPPED_LABELS = {
         "deprecated-md-only", "md-implementation-limit",
-        "config-dependent", "context-dependent", "disjoint", "exact-parity",
+        "config-dependent", "context-dependent", "exact-parity",
+        # 2026-11-13: an unmapped MD code whose cause other rules already report. `disjoint` left
+        # with it: its only user, stop_has_too_many_matches_for_shape, was misjudged.
+        "structural-fault-owns-it",
     }
     # 🔑 `analyzer-defect` and `not-adjudicated` were removed on 2026-10-13: the last defect
     # record (`inconsistent_route_type_for_block_id`) was closed by decision #169 A, and the

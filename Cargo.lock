@@ -288,9 +288,9 @@ dependencies = [
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "gtfs-analyzer"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "chrono",
  "clap",
@@ -342,6 +342,7 @@ dependencies = [
  "gtfs-core",
  "gtfs-pipeline",
  "gtfs-rules",
+ "libc",
  "serde",
  "serde_json",
  "zip",
@@ -349,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "gtfs-analyzer-jvm"
-version = "0.17.1"
+version = "0.24.0"
 dependencies = [
  "gtfs-config",
  "gtfs-core",
@@ -361,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "gtfs-analyzer-python"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "gtfs-config",
  "gtfs-core",
@@ -372,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "gtfs-config"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -380,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "gtfs-core"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -388,8 +389,9 @@ dependencies = [
 
 [[package]]
 name = "gtfs-pipeline"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
+ "chrono",
  "chrono-tz",
  "flate2",
  "gtfs-config",
@@ -409,14 +411,14 @@ dependencies = [
 
 [[package]]
 name = "gtfs-rules"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "gtfs-core",
 ]
 
 [[package]]
 name = "gtfs-wasm"
-version = "0.18.1"
+version = "0.24.0"
 dependencies = [
  "getrandom",
  "gtfs-config",
@@ -1135,9 +1137,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

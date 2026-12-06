@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::bcp47_grandfathered::GRANDFATHERED;
 use super::iso4217_generated::ISO4217;
@@ -9,7 +10,69 @@ use smol_str::SmolStr;
 use url::Url;
 
 pub type HeaderIndex = HashMap<String, usize>;
-pub type RowMap = HashMap<String, String>;
+
+/// One row, read by column name. Millions of these stay in memory for the whole run (transfers,
+/// stops, pathways), so the column names are shared by all rows of a file and the values of a row
+/// sit in one string.
+#[derive(Debug, Clone, Default)]
+pub struct RowMap {
+    columns: Arc<[String]>,
+    /// The row's values, one after the other.
+    text: Box<str>,
+    /// Where each value ends in `text`, in column order.
+    ends: Box<[u32]>,
+}
+
+impl RowMap {
+    fn new<'v>(columns: Arc<[String]>, values: impl Iterator<Item = &'v str>) -> Self {
+        let mut text = String::new();
+        let mut ends = Vec::with_capacity(columns.len());
+        for value in values {
+            text.push_str(value);
+            ends.push(u32::try_from(text.len()).expect("a row is shorter than 4 GiB"));
+        }
+        debug_assert_eq!(ends.len(), columns.len());
+        Self { columns, text: text.into(), ends: ends.into() }
+    }
+
+    /// The value as written; `None` if the file has no such column. A repeated column name reads
+    /// its last occurrence.
+    pub fn get(&self, field: &str) -> Option<&str> {
+        let i = self.columns.iter().rposition(|column| column == field)?;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        Some(&self.text[start..self.ends[i] as usize])
+    }
+
+    #[cfg(test)]
+    pub fn insert(&mut self, field: String, value: String) {
+        let mut pairs: Vec<(String, String)> = self
+            .columns
+            .iter()
+            .filter(|column| **column != field)
+            .map(|column| (column.clone(), self.get(column).unwrap_or("").to_string()))
+            .collect();
+        pairs.push((field, value));
+        *self = pairs.into_iter().collect();
+    }
+}
+
+impl FromIterator<(String, String)> for RowMap {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        let (columns, values): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+        Self::new(columns.into(), values.iter().map(String::as_str))
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for RowMap {
+    fn from(pairs: [(String, String); N]) -> Self {
+        pairs.into_iter().collect()
+    }
+}
+
+/// The column names of a file, in the form all its [`RowMap`]s share.
+pub fn shared_columns(headers: &[String]) -> Arc<[String]> {
+    headers.into()
+}
 
 /// Shared validation context for K2 modules.
 #[derive(Debug, Clone)]
@@ -44,23 +107,33 @@ pub fn build_header_index(headers: &[String]) -> HeaderIndex {
 /// Thus `get_trimmed_field` returning `None` means only "the column is absent from the header"
 /// (a short row is `Some("")`). This distinction lets required-field rules stay silent when
 /// the column is absent and defer to ARC_025.
-pub fn build_row_map(headers: &[String], row: &[SmolStr]) -> RowMap {
-    headers
-        .iter()
-        .enumerate()
-        .map(|(i, header)| {
-            let value = row.get(i).map(|v| v.to_string()).unwrap_or_default();
-            (header.clone(), value)
-        })
-        .collect()
+pub fn build_row_map(columns: &Arc<[String]>, row: &[SmolStr]) -> RowMap {
+    let values = (0..columns.len()).map(|i| row.get(i).map_or("", SmolStr::as_str));
+    RowMap::new(columns.clone(), values)
 }
 
 pub fn get_field<'a>(row: &'a RowMap, field: &str) -> Option<&'a str> {
-    row.get(field).map(String::as_str)
+    row.get(field)
+}
+
+/// Planner context: copies the given fields of a row, as written and trimmed, into each finding's
+/// `details` (non-empty values only; a key the finding already carries is kept). A whitespace
+/// derivative, which is suppressed later, is left without a details map.
+pub fn add_row_fields(row: &RowMap, keys: &[&str], findings: &mut [gtfs_core::Notice]) {
+    for finding in findings.iter_mut().filter(|n| !n.whitespace_derived) {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for key in keys {
+            if let Some(value) = get_trimmed_field(row, key).filter(|v| !v.is_empty()) {
+                if !details.contains_key(key) {
+                    details.insert((*key).to_string(), value.to_string());
+                }
+            }
+        }
+    }
 }
 
 pub fn get_trimmed_field<'a>(row: &'a RowMap, field: &str) -> Option<&'a str> {
-    row.get(field).map(String::as_str).map(str::trim)
+    row.get(field).map(str::trim)
 }
 
 pub fn has_nonempty_field(row: &RowMap, field: &str) -> bool {
@@ -92,7 +165,7 @@ pub fn has_nonempty_field(row: &RowMap, field: &str) -> bool {
 /// `get_raw_field(..).filter(|v| !v.trim().is_empty())` says "a whitespace-only value DOES NOT
 /// EXIST" while leaving the identity raw.
 pub fn get_raw_field<'a>(row: &'a RowMap, field: &str) -> Option<&'a str> {
-    row.get(field).map(|s| s.as_str())
+    row.get(field)
 }
 
 /// Raw streaming value for IDENTITY columns — the non-trimming counterpart of `get_col` (issue #85).
@@ -180,7 +253,59 @@ pub fn has_japanese_kana(value: &str) -> bool {
     })
 }
 
-pub fn parse_f64(row: &RowMap, field: &str) -> Result<Option<f64>, String> {
+/// A value parser's error: the message and whether the whitespace gate may treat it as a pure
+/// parse failure. The gate used to read the message text (`"bekleniyor, alınan:"`, ...), which
+/// breaks as soon as messages move to English (issue #201); each error branch now says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub whitespace_gate: bool,
+}
+
+impl ParseError {
+    /// A type/format failure the whitespace gate may attribute to surrounding whitespace.
+    pub(crate) fn gated(message: String) -> Self {
+        Self { message, whitespace_gate: true }
+    }
+
+    /// A failure the whitespace gate must not attribute to whitespace.
+    pub(crate) fn plain(message: String) -> Self {
+        Self { message, whitespace_gate: false }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The message of a K2 notice. A plain `String` is never a parse failure; a [`ParseError`]
+/// carries its own gate, and [`K2Message::parse_failure`] marks a literal one.
+pub struct K2Message {
+    text: String,
+    parse_failure: bool,
+}
+
+impl K2Message {
+    pub(crate) fn parse_failure(text: impl Into<String>) -> Self {
+        Self { text: text.into(), parse_failure: true }
+    }
+}
+
+impl From<String> for K2Message {
+    fn from(text: String) -> Self {
+        Self { text, parse_failure: false }
+    }
+}
+
+impl From<ParseError> for K2Message {
+    fn from(err: ParseError) -> Self {
+        Self { text: err.message, parse_failure: err.whitespace_gate }
+    }
+}
+
+pub fn parse_f64(row: &RowMap, field: &str) -> Result<Option<f64>, ParseError> {
     let Some(raw) = get_lexical_field(row, field) else {
         return Ok(None);
     };
@@ -189,10 +314,10 @@ pub fn parse_f64(row: &RowMap, field: &str) -> Result<Option<f64>, String> {
     }
     // Shared helper: streaming and non-streaming paths must make the SAME decision (issue #82).
     parse_f64_col(raw)
-        .map_err(|_| format!("'{field}' için sonlu bir f64 bekleniyor, alınan: {raw}"))
+        .map_err(|_| ParseError::gated(format!("expected a finite f64 for '{field}', got: {raw}")))
 }
 
-pub fn parse_u32(row: &RowMap, field: &str) -> Result<Option<u32>, String> {
+pub fn parse_u32(row: &RowMap, field: &str) -> Result<Option<u32>, ParseError> {
     let Some(raw) = get_lexical_field(row, field) else {
         return Ok(None);
     };
@@ -201,10 +326,10 @@ pub fn parse_u32(row: &RowMap, field: &str) -> Result<Option<u32>, String> {
     }
     raw.parse::<u32>()
         .map(Some)
-        .map_err(|_| format!("'{field}' için u32 bekleniyor, alınan: {raw}"))
+        .map_err(|_| ParseError::gated(format!("expected u32 for '{field}', got: {raw}")))
 }
 
-pub fn parse_i32(row: &RowMap, field: &str) -> Result<Option<i32>, String> {
+pub fn parse_i32(row: &RowMap, field: &str) -> Result<Option<i32>, ParseError> {
     let Some(raw) = get_lexical_field(row, field) else {
         return Ok(None);
     };
@@ -213,11 +338,14 @@ pub fn parse_i32(row: &RowMap, field: &str) -> Result<Option<i32>, String> {
     }
     raw.parse::<i32>()
         .map(Some)
-        .map_err(|_| format!("'{field}' için i32 bekleniyor, alınan: {raw}"))
+        .map_err(|_| ParseError::gated(format!("expected i32 for '{field}', got: {raw}")))
 }
 
 /// GTFS Schedule date format: YYYYMMDD
-pub fn parse_service_date(row: &RowMap, field: &str) -> Result<Option<(u32, u32, u32)>, String> {
+pub fn parse_service_date(
+    row: &RowMap,
+    field: &str,
+) -> Result<Option<(u32, u32, u32)>, ParseError> {
     let Some(raw) = get_lexical_field(row, field) else {
         return Ok(None);
     };
@@ -225,25 +353,25 @@ pub fn parse_service_date(row: &RowMap, field: &str) -> Result<Option<(u32, u32,
         return Ok(None);
     }
     if raw.len() != 8 || !raw.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("'{field}' için YYYYMMDD bekleniyor, alınan: {raw}"));
+        return Err(ParseError::gated(format!("expected YYYYMMDD for '{field}', got: {raw}")));
     }
 
     let year = raw[0..4]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' yıl bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid year part: {raw}")))?;
     let month = raw[4..6]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' ay bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid month part: {raw}")))?;
     let day = raw[6..8]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' gün bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid day part: {raw}")))?;
 
     // ⚠️ CALENDAR VALIDITY (issue #82). Old code checked only FORMAT: `20261340` was parsed
     // and RETURNED as `(2026, 13, 40)`, so the service-day calculations below used a nonexistent
     // date. The streaming check went only as far as `month ≤ 12, day ≤ 31` — `20260231` still passed.
     // Both now call the SAME helper.
     if !is_valid_calendar_date(year, month, day) {
-        return Err(format!("'{field}' takvimde olmayan tarih: {raw}"));
+        return Err(ParseError::plain(format!("'{field}' takvimde olmayan tarih: {raw}")));
     }
 
     Ok(Some((year, month, day)))
@@ -285,7 +413,10 @@ pub fn is_valid_calendar_date(year: u32, month: u32, day: u32) -> bool {
 }
 
 /// GTFS time format: HH:MM:SS (HH may exceed 24).
-pub fn parse_gtfs_time(row: &RowMap, field: &str) -> Result<Option<(u32, u32, u32)>, String> {
+pub fn parse_gtfs_time(
+    row: &RowMap,
+    field: &str,
+) -> Result<Option<(u32, u32, u32)>, ParseError> {
     let Some(raw) = get_lexical_field(row, field) else {
         return Ok(None);
     };
@@ -295,31 +426,31 @@ pub fn parse_gtfs_time(row: &RowMap, field: &str) -> Result<Option<(u32, u32, u3
 
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() != 3 {
-        return Err(format!("'{field}' için HH:MM:SS bekleniyor, alınan: {raw}"));
+        return Err(ParseError::gated(format!("expected HH:MM:SS for '{field}', got: {raw}")));
     }
     // ⚠️ LEXICAL WIDTH is also part of the type (issue #82): the spec says `H:MM:SS` or
     // `HH:MM:SS`; minutes and seconds are TWO DIGITS. Old code only parsed numerically and
     // accepted `1:2:3`. Hours may be 1–2 digits (`25:00:00` service-day notation).
     if !gtfs_time_widths_ok(&parts) {
-        return Err(format!(
-            "'{field}' için [H]H:MM:SS bekleniyor (dakika/saniye iki basamaklı), alınan: {raw}"
-        ));
+        return Err(ParseError::plain(format!(
+            "expected [H]H:MM:SS for '{field}' (two-digit minutes/seconds), got: {raw}"
+        )));
     }
 
     let hour = parts[0]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' saat bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid hour part: {raw}")))?;
     let minute = parts[1]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' dakika bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid minute part: {raw}")))?;
     let second = parts[2]
         .parse::<u32>()
-        .map_err(|_| format!("'{field}' saniye bölümü geçersiz: {raw}"))?;
+        .map_err(|_| ParseError::plain(format!("'{field}' has an invalid second part: {raw}")))?;
 
     if minute > 59 || second > 59 {
-        return Err(format!(
-            "'{field}' için dakika/saniye aralığı geçersiz: {raw}"
-        ));
+        return Err(ParseError::plain(format!(
+            "'{field}' has a minute/second out of range: {raw}"
+        )));
     }
 
     Ok(Some((hour, minute, second)))
@@ -392,11 +523,7 @@ pub fn looks_like_url(value: &str) -> bool {
     // would also risk IDNs, and `url_strict_ok`'s `is_ascii()` gate was removed for exactly that
     // reason in #144. This check is anchored to one certain pattern; neighboring cases such as
     // underscored hosts, `localhost`, and numeric hosts are DELIBERATELY excluded (#162).
-    if matches!(parsed.host_str(), Some(h) if h.eq_ignore_ascii_case("http") || h.eq_ignore_ascii_case("https"))
-    {
-        return false;
-    }
-    true
+    !matches!(parsed.host_str(), Some(h) if h.eq_ignore_ascii_case("http") || h.eq_ignore_ascii_case("https"))
 }
 
 /// LEXICAL half of the GTFS `URL` type — **STRICT**, by the spec's own measure (issue #80).
@@ -721,84 +848,155 @@ pub fn looks_like_bcp47(value: &str) -> bool {
     idx == parts.len()
 }
 
-/// GTFS `Phone number` type. Spec (`agency_phone`): *"Dialable text (for example, TriMet's
-/// **"503-238-RIDE"**) is permitted, but the field must not contain any other descriptive
-/// text."* The same type applies to `booking_rules.phone_number`.
+/// GTFS `Phone number` type. Spec (`agency_phone`): *"…presents the telephone number as typical for
+/// the agency's service area. It may contain punctuation marks to group the digits. Dialable text
+/// (for example, TriMet's "503-238-RIDE") is permitted, but the field must not contain any other
+/// descriptive text."* The same type applies to `booking_rules.phone_number`.
 ///
-/// Until 2026-08-03, the check rejected EVERY value containing letters, including the spec's own
-/// example. This `PTH_017` format was a bug: treating explicitly permitted data as a violation.
+/// A value is refused when it cannot be one number to dial. Letters are part of the number when the
+/// digits alone do not complete it (`1-800-GO-FEDEX`) and text when they do (`503-238-7433 INFO`).
+/// An extension (`ext. 555`, ITU-T E.123) and the digits of a lettered number (`626-PARK (7275)`)
+/// are not text. Local short numbers (`311`) and separators (`02/530 16 24`) are valid.
 ///
-/// **Vanity versus descriptive text:** letter groups must form a contiguous TAIL at the END
-/// of the value — `503-238-RIDE`, `+1 800 FLOWERS`, `1-800-GO-FEDEX` are valid;
-/// `Call 503-238-1234` ("Call" at the start), `555-1234 ext 99` ("ext" in the middle) are invalid.
-/// In vanity numbers, letters form the final blocks; descriptive text appears at the start or middle.
-///
-/// **Multiple letter groups require an additional condition (#95):** all must be UPPERCASE.
-/// Vanity spelling universally uses uppercase to mark keypad letters (`1-800-GO-FEDEX`);
-/// prose such as `1234 call us now` cannot pass. This condition is NOT required for one letter
-/// group — the change only EXPANDS the accepted set and newly rejects no value.
-///
-/// ⚠️ **This is a QUALITY heuristic, NOT a phone-number grammar.** GTFS `Phone number` does not
-/// define a full grammar; this measures the intuitive distinction between "translatable text"
-/// and "descriptive text". Known boundary: all-uppercase prose (`1234 CALL US NOW`) is accepted.
-/// The rule is reported only under the `Quality` authority via `AGN_007`/`BKR_022`; it makes no hard Spec claim.
-///
-/// ⚠️ The heuristic has NO MEASURED BENEFIT: not one vanity number appears in the 239-feed corpus.
-/// It exists for spec alignment; it is preserved because the distinction continues to reject two
-/// values actually present in the corpus (`80000078 (Liepājā); …`) — descriptive text forbidden by
-/// the spec, on which the rule is CORRECT.
+/// ⚠️ A QUALITY heuristic, not a grammar: GTFS defines none. Some text passes (`0800 1234 HELP`).
 pub fn looks_like_phone(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    // Separators also in full width, and the invisible marks of a copied number.
+    let digit = is_decimal_digit;
+    let separator = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '+' | '-' | '(' | ')' | '.' | '/' | '*' | '#' | '‐'..='―' | '−' | 'ー')
+            || matches!(c, '＋' | '－' | '（' | '）' | '．' | '／' | '\u{200b}'..='\u{200f}')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}')
+    };
+    let mut v = value.trim();
+    if v.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:")) {
+        v = &v[4..];
+    }
+    let v = without_extension(v);
+    let v = without_repeated_digits(v);
+    if !v.chars().all(|c| digit(c) || separator(c) || c.is_ascii_alphabetic()) {
         return false;
     }
-    // Threshold uses TRANSLATABLE DIGITS: in vanity numbers, letters replace digits
-    // (`+1 800 FLOWERS` has only four digits but is an eleven-digit number). Still require
-    // at least one digit, or `FLOWERS` alone would count as a phone number.
-    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
-    let dialable_count = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .count();
-    if dialable_count < 5 || digit_count == 0 {
+    let digits = v.chars().filter(|c| digit(*c)).count();
+    let letters = v.chars().filter(char::is_ascii_alphabetic).count();
+    // A country code alone (`+39`) is not a number; `311` is.
+    if digits == 0 || digits + letters < 3 || (v.trim_start().starts_with('+') && digits + letters < 5) {
         return false;
     }
-    if !trimmed.chars().all(|c| {
-        c.is_ascii_digit()
-            || c.is_ascii_alphabetic()
-            || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.')
-    }) {
+    // `/` groups a number (`02/530 16 24`); with a whole number on both sides it separates two.
+    let slashed = v.split(['/', '／']);
+    if slashed.filter(|part| part.chars().filter(|c| digit(*c)).count() > 6).count() > 1 {
         return false;
     }
-    // Letter groups: parts consisting entirely of letters after splitting on separators.
-    let parts: Vec<&str> = trimmed
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|p| !p.is_empty())
+    if letters == 0 {
+        return true;
+    }
+    // Text before the number: `Tel. +34 971 177 777`.
+    if v.chars().find(|c| digit(*c) || c.is_ascii_alphabetic()).is_some_and(|c| !digit(c)) {
+        return false;
+    }
+    let words: Vec<&str> = v
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
         .collect();
-    let letter_group_indices: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.chars().all(|c| c.is_ascii_alphabetic()))
-        .map(|(i, _)| i)
-        .collect();
-    if letter_group_indices.is_empty() {
-        return true; // saf numara
+    // Ten digits are a whole number already, so a word beside them is text.
+    if digits >= 10 && words.iter().any(|w| w.len() > 2) {
+        return false;
     }
-    // Letter groups must form a contiguous TAIL: all of the final n parts are letters.
-    let n = letter_group_indices.len();
-    let tail_is_contiguous = letter_group_indices
-        .iter()
-        .enumerate()
-        .all(|(k, &i)| i == parts.len() - n + k);
-    if !tail_is_contiguous {
-        return false; // letters at the start or in the middle → descriptive text
+    // Several words: a lettered number (`1-800-GO-FEDEX`, `888-ride-uta`), not prose.
+    words.len() == 1
+        || digits + letters <= 11
+        || words.iter().all(|w| w.chars().all(|c| c.is_ascii_uppercase()))
+}
+
+/// The ASCII digit of 0-9 in the scripts phone numbers are written in. `char::is_numeric` also takes
+/// `①` and `¾`.
+pub(crate) fn decimal_digit(c: char) -> Option<u8> {
+    // Arabic, Persian, Devanagari to Malayalam, Thai, Lao, Burmese, Khmer, full width.
+    const ZEROS: [u32; 17] = [
+        0x30, 0x0660, 0x06F0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66,
+        0x0E50, 0x0ED0, 0x1040, 0x17E0, 0xFF10,
+    ];
+    let code = c as u32;
+    let zero = ZEROS.iter().find(|&&zero| (zero..zero + 10).contains(&code))?;
+    u8::try_from(code - zero).ok().map(|n| b'0' + n)
+}
+
+fn is_decimal_digit(c: char) -> bool {
+    decimal_digit(c).is_some()
+}
+
+/// The telephone key of a letter (ITU-T E.161).
+pub(crate) fn keypad_digit(c: char) -> Option<u8> {
+    Some(match c.to_ascii_uppercase() {
+        'A'..='C' => b'2',
+        'D'..='F' => b'3',
+        'G'..='I' => b'4',
+        'J'..='L' => b'5',
+        'M'..='O' => b'6',
+        'P'..='S' => b'7',
+        'T'..='V' => b'8',
+        'W'..='Z' => b'9',
+        _ => return None,
+    })
+}
+
+/// The number without a trailing extension: `… ext. 555`, `… X 175`, `…, Option #2`, `…(内線249)`.
+pub(crate) fn without_extension(value: &str) -> &str {
+    const WORDS: [&str; 10] =
+        ["extension", "option", "dahili", "poste", "ext", "opt", "int", "x", "内線", "#"];
+    let close = |c: char| c.is_whitespace() || matches!(c, ')' | '）');
+    let end = value.trim_end_matches(close);
+    let rest = end.trim_end_matches(is_decimal_digit);
+    if !(1..=6).contains(&end[rest.len()..].chars().count()) {
+        return value;
     }
-    // One group: old behavior (case-insensitive). Multiple groups: uppercase vanity-writing
-    // convention — the only signal separating prose (#95).
-    n == 1
-        || letter_group_indices
-            .iter()
-            .all(|&i| parts[i].chars().all(|c| c.is_ascii_uppercase()))
+    let rest = rest.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':'));
+    for word in WORDS {
+        let Some(at) = rest.len().checked_sub(word.len()) else { continue };
+        if !rest.get(at..).is_some_and(|w| w.eq_ignore_ascii_case(word)) {
+            continue;
+        }
+        let number = &rest[..at];
+        // `#` may stand after a word: `Option #2`.
+        let number = match word {
+            "#" => ["option", "ext", "opt"]
+                .iter()
+                .find_map(|w| {
+                    let n = number.trim_end().trim_end_matches('.');
+                    let at = n.len().checked_sub(w.len())?;
+                    n.get(at..)?.eq_ignore_ascii_case(w).then(|| &n[..at])
+                })
+                .unwrap_or(number),
+            _ => number,
+        };
+        // The word must stand alone and follow a number.
+        if number.chars().next_back().is_some_and(char::is_alphabetic)
+            || number.chars().filter(|c| is_decimal_digit(*c)).count() < 3
+        {
+            return value;
+        }
+        return number.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | '（' | ',' | ';' | '-')
+        });
+    }
+    value
+}
+
+/// The number without its letters repeated as digits: `626-PARK (7275)`.
+pub(crate) fn without_repeated_digits(value: &str) -> &str {
+    let key = |c: char| keypad_digit(c).map_or(c, char::from);
+    let Some((number, again)) = value.trim_end().strip_suffix(')').and_then(|v| v.rsplit_once('('))
+    else {
+        return value;
+    };
+    let again: String = again.chars().filter(char::is_ascii_digit).collect();
+    let dialed: String = number.chars().filter(char::is_ascii_alphanumeric).map(key).collect();
+    if number.contains(|c: char| c.is_ascii_alphabetic()) && !again.is_empty() && dialed.contains(&again) {
+        number
+    } else {
+        value
+    }
 }
 
 pub fn looks_like_iana_timezone(value: &str) -> bool {
@@ -900,7 +1098,7 @@ pub fn require_nonempty(
             Some(line),
             Some(field),
             Some(String::new()),
-            Some("(dolu)".to_string()),
+            Some("(non-empty)".to_string()),
             message,
             remediation,
         ));
@@ -912,6 +1110,7 @@ pub fn require_nonempty(
 pub(crate) fn arc033_summary(
     acc: &crate::k1_parse::Rfc4180Acc,
     file: &str,
+    headers: &[String],
     counter: &mut u32,
 ) -> Option<gtfs_core::Notice> {
     if acc.rows == 0 {
@@ -919,7 +1118,7 @@ pub(crate) fn arc033_summary(
     }
     let kind = acc.kind.unwrap_or(crate::k1_parse::RFC4180_BARE_QUOTE);
     let example = acc.example.clone().unwrap_or_default();
-    Some(make_k2_notice(
+    let mut summary = make_k2_notice(
         counter,
         "ARC_033",
         EntityType::File,
@@ -935,12 +1134,13 @@ pub(crate) fn arc033_summary(
         )),
         None,
         format!(
-            "'{file}' RFC 4180'e uymuyor: {kind} ({} satırda; ilk örnek: '{example}').",
+            "'{file}' does not follow RFC 4180: {kind} ({} rows; first example: '{example}').",
             acc.rows
         ),
-        "Tırnak veya virgül içeren alan değerlerini tırnak içine alın; değerin içindeki her \
-tırnağı ikiye katlayarak kaçırın (\"12\"\" Street\").",
-    ))
+        "Quote any field value that contains a quotation mark or a comma, and double every quotation mark inside it (\"12\"\" Street\").",
+    );
+    summary.details = Some(acc.details(headers));
+    Some(summary)
 }
 
 /// `ARC_013` — unclosed quote in the STREAM FILE BODY (issue #84).
@@ -957,7 +1157,7 @@ tırnağı ikiye katlayarak kaçırın (\"12\"\" Street\").",
 /// Corpus measurement (2026-08-07): 20 feeds · 75 stream files · **0** unclosed quotes —
 /// this decision affects no feed in current data.
 pub fn arc013_unclosed_stream(file: &str, counter: &mut u32) -> gtfs_core::Notice {
-    let msg = "Kapanmamış tırnak işareti (unclosed quote)";
+    let msg = "unclosed quote";
     make_k2_notice(
         counter,
         "ARC_013",
@@ -969,8 +1169,8 @@ pub fn arc013_unclosed_stream(file: &str, counter: &mut u32) -> gtfs_core::Notic
         None,
         Some("issue=unclosed_quote".to_string()),
         None,
-        format!("'{file}' CSV tokenization hatası: {msg} — kaydın kalanı okunamadı."),
-        "CSV formatını kontrol edin; tırnak işaretlerinin doğru kapandığından emin olun.",
+        format!("'{file}' CSV tokenization error: {msg} — the rest of the record could not be read."),
+        "Check the CSV format; ensure all quoted fields are properly closed.",
     )
 }
 
@@ -988,9 +1188,13 @@ pub fn make_k2_notice(
     field: Option<&str>,
     observed_value: Option<String>,
     expected_value: Option<String>,
-    message: String,
+    message: impl Into<K2Message>,
     remediation: &str,
 ) -> Notice {
+    let K2Message {
+        text: message,
+        parse_failure,
+    } = message.into();
     // K2-specific: derive scope_key from the row according to the rule's scope_key_field.
     // The `entity_id` fallback is ONLY for rules that declare an identity field: without one,
     // the notice is feed-level. Previously ARC_013/ARC_035 carried the filename, and the FTR/GGL
@@ -1001,9 +1205,10 @@ pub fn make_k2_notice(
             .or_else(|| entity_id.clone())
     });
 
-    let whitespace_derived = row.zip(field).is_some_and(|(r, f)| {
-        whitespace_parser_derivative(rule_id, r, f, observed_value.as_deref(), &message)
-    });
+    let whitespace_derived = parse_failure
+        && row.zip(field).is_some_and(|(r, f)| {
+            whitespace_only_parser_failure(rule_id, r, f, observed_value.as_deref())
+        });
     let mut notice = crate::notice_factory::build(
         "K2",
         Some("k2"),
@@ -1026,26 +1231,6 @@ pub fn make_k2_notice(
     notice
 }
 
-/// Recognizes when a K2 type/enum notice failed to parse only because of whitespace around
-/// the raw value. Content errors (such as "abc") do not pass this gate, preserving independent
-/// semantic violations on the same row. Supports compound field keys (a|b).
-fn whitespace_parser_derivative(
-    rule_id: &str,
-    row: &RowMap,
-    field: &str,
-    observed: Option<&str>,
-    message: &str,
-) -> bool {
-    let parser_error = message.contains("bekleniyor, alınan:")
-        || message.contains("sayı olarak okunamıyor")
-        || message.contains("ondalık sayı olarak okunamıyor")
-        || message.contains("geçersiz.");
-    if !parser_error {
-        return false;
-    }
-    whitespace_only_parser_failure(rule_id, row, field, observed)
-}
-
 /// Once the caller has proven a parse error, test whether it arose only from surrounding whitespace
 /// without constructing the expensive error message and `Notice`.
 pub(crate) fn whitespace_only_parser_failure(
@@ -1055,7 +1240,7 @@ pub(crate) fn whitespace_only_parser_failure(
     observed: Option<&str>,
 ) -> bool {
     field.split('|').any(|name| {
-        let Some(raw) = row.get(name).map(String::as_str) else {
+        let Some(raw) = row.get(name) else {
             return false;
         };
         let trimmed = raw.trim();
@@ -1174,6 +1359,59 @@ fn trimmed_value_is_semantically_valid(rule_id: &str, field: &str, value: &str) 
 
 #[cfg(test)]
 mod tests {
+    use super::{make_k2_notice, parse_f64, parse_gtfs_time, parse_service_date, K2Message, ParseError, RowMap};
+    use gtfs_core::EntityType;
+
+    fn padded_notice(field: &str, raw: &str, message: K2Message) -> gtfs_core::Notice {
+        let row = RowMap::from([(field.to_string(), raw.to_string())]);
+        make_k2_notice(
+            &mut 0,
+            "LVL_002",
+            EntityType::Row,
+            None,
+            Some(&row),
+            "levels.txt",
+            Some(2),
+            Some(field),
+            Some(raw.to_string()),
+            None,
+            message,
+            "remediation",
+        )
+    }
+
+    /// Issue #201: the whitespace gate follows the parser's own flag, never the message text,
+    /// so moving a message to English (or any language) cannot switch it off.
+    #[test]
+    fn whitespace_gate_follows_the_parse_flag_not_the_message_language() {
+        let field = "level_index";
+        let raw = " 1 ";
+        let row = RowMap::from([(field.to_string(), raw.to_string())]);
+        let err = parse_f64(&row, field).expect_err("padded value does not parse");
+        assert!(err.whitespace_gate);
+        assert!(padded_notice(field, raw, err.into()).whitespace_derived);
+
+        for text in ["English parse failure text", "Türkçe ayrıştırma hatası"] {
+            let gated = padded_notice(field, raw, K2Message::parse_failure(text));
+            assert!(gated.whitespace_derived, "{text}");
+            let plain = padded_notice(field, raw, ParseError::plain(text.to_string()).into());
+            assert!(!plain.whitespace_derived, "{text}");
+            let string = padded_notice(field, raw, K2Message::from(text.to_string()));
+            assert!(!string.whitespace_derived, "{text}");
+        }
+    }
+
+    /// The gate keeps the per-branch decisions it had when it read the Turkish text: a wrong
+    /// overall shape is gated, a broken part of an otherwise well-shaped value is not.
+    #[test]
+    fn date_and_time_parsers_gate_only_the_shape_failure() {
+        let row = |raw: &str| RowMap::from([("d".to_string(), raw.to_string())]);
+        assert!(parse_service_date(&row(" 20260101"), "d").unwrap_err().whitespace_gate);
+        assert!(!parse_service_date(&row("20260231"), "d").unwrap_err().whitespace_gate);
+        assert!(parse_gtfs_time(&row("08:00"), "d").unwrap_err().whitespace_gate);
+        assert!(!parse_gtfs_time(&row("8:0:00"), "d").unwrap_err().whitespace_gate);
+        assert!(!parse_gtfs_time(&row("08:61:00"), "d").unwrap_err().whitespace_gate);
+    }
 
     #[test]
     fn looks_like_url_rejects_a_doubled_scheme() {
@@ -1205,17 +1443,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_map_reads_short_rows_repeated_columns_and_non_ascii_values() {
+        let columns = shared_columns(&["a", "b", "a", "c"].map(String::from));
+        let map = build_row_map(&columns, &["ş1", "", "東"].map(SmolStr::from));
+        assert_eq!(map.get("a"), Some("東"), "the last of two columns with one name");
+        assert_eq!(map.get("b"), Some(""));
+        assert_eq!(map.get("c"), Some(""), "a short row has an empty value, not a missing column");
+        assert_eq!(map.get("d"), None);
+        let long = build_row_map(&columns, &["1", "2", "3", "4", "5"].map(SmolStr::from));
+        assert_eq!(long.get("c"), Some("4"));
+        assert_eq!(super::RowMap::default().get("a"), None);
+    }
+
+    #[test]
     fn build_row_map_aligns_headers() {
         let headers = vec!["a".to_string(), "b".to_string()];
         let row = vec![SmolStr::from("1"), SmolStr::from("2")];
-        let map = build_row_map(&headers, &row);
+        let map = build_row_map(&shared_columns(&headers), &row);
         assert_eq!(get_field(&map, "a"), Some("1"));
         assert_eq!(get_field(&map, "b"), Some("2"));
     }
 
     #[test]
     fn derive_scope_key_supports_pipe_separated_keys() {
-        let row = HashMap::from([
+        let row = RowMap::from([
             ("from_stop_id".to_string(), "S1".to_string()),
             ("to_stop_id".to_string(), "S2".to_string()),
         ]);
@@ -1225,14 +1476,14 @@ mod tests {
 
     #[test]
     fn parse_gtfs_time_accepts_25h_clock() {
-        let row = HashMap::from([("arrival_time".to_string(), "25:10:05".to_string())]);
+        let row = RowMap::from([("arrival_time".to_string(), "25:10:05".to_string())]);
         let parsed = parse_gtfs_time(&row, "arrival_time").expect("geçerli GTFS saati");
         assert_eq!(parsed, Some((25, 10, 5)));
     }
 
     #[test]
     fn parse_service_date_rejects_bad_format() {
-        let row = HashMap::from([("start_date".to_string(), "2026-05-14".to_string())]);
+        let row = RowMap::from([("start_date".to_string(), "2026-05-14".to_string())]);
         assert!(parse_service_date(&row, "start_date").is_err());
     }
 
@@ -1250,7 +1501,7 @@ mod tests {
 
     #[test]
     fn make_k2_notice_derives_scope_key_from_registry() {
-        let row = HashMap::from([("trip_id".to_string(), "T1".to_string())]);
+        let row = RowMap::from([("trip_id".to_string(), "T1".to_string())]);
         let mut counter = 0;
         let notice = make_k2_notice(
             &mut counter,
@@ -1582,75 +1833,84 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_phone_accepts_dialable_vanity_text() {
-        // The spec's OWN example — rejected until 2026-08-03 (PTH_017 format bug).
-        assert!(super::looks_like_phone("503-238-RIDE"));
-        assert!(super::looks_like_phone("+1 800 FLOWERS"));
-        assert!(super::looks_like_phone("1-800-COLLECT"));
-        // #95: MULTIPLE vanity letter groups — all uppercase and in the tail.
-        assert!(
-            super::looks_like_phone("1-800-GO-FEDEX"),
-            "iki vanity grubu kabul edilmeli"
-        );
-        assert!(
-            super::looks_like_phone("1 800 GO FEDEX"),
-            "ayırıcı boşluk da olabilir"
-        );
-        assert!(super::looks_like_phone("+1-800-NEW-CARS"));
-        // NO uppercase requirement for one group — preserve old behavior exactly (the accepted
-        // set only expanded; no value was newly rejected).
-        assert!(super::looks_like_phone("503-238-ride"));
-        // Numeric-only values: preserve behavior.
-        assert!(super::looks_like_phone("+90 212 555 12 34"));
-        assert!(super::looks_like_phone("(503) 238-7433"));
-        assert!(super::looks_like_phone("555.12.34"));
+    fn looks_like_phone_accepts_numbers_as_written_locally() {
+        // Values of real feeds unless marked; the first is the specification's own example.
+        for v in [
+            "503-238-RIDE",
+            "+1 503-238-RIDE",
+            "1-800-799-SAFE", // refuted an earlier "seven digits and letters" rule
+            "1-800-GO-FEDEX",
+            "1-800-MATTRESS",
+            "1-800-PROGRESSIVE",
+            "+61 1800 123 BUS",
+            "888-ride-uta",
+            "1-888-MST-BUS1",
+            "1\u{a0}888 VIA-RAIL",
+            "(520) 626-PARK (7275)",
+            "(814) 238-CATA(2282)",
+            "800-RIDE-INFO (743-3463)",
+            "855-POLKBUS (765-5287)",
+            "(541) 783-2219 X 175",
+            "(800) 851-4204 ext 555",
+            "519-941-0440 Ext. 2292",
+            "816-630-0754, ext. 4425",
+            "410-996-5295, Option #2",
+            "0574-25-2111(内線249)",
+            "0176-53-5111(内線538）",
+            "+43 (0) 1/ 90 444",
+            "+49 5561 – 9325-0",
+            "02/530 16 24",
+            "+49 (0)5561 / 9325",
+            "952/882-7500",
+            "311",
+            "8787",
+            "+90 212 555 12 34",
+            "(503) 238-7433",
+            "tel:+1-503-238-7433",
+            "٠٢١٢٥٥٥١٢١٢",
+            "０３－１２３４－５６７８", // full-width, as printed in Japan
+            "０３（１２３４）５６７８",
+            "03−1234−5678",
+            "๐๒ ๑๒๓ ๔๕๖๗",
+            "०११ २३४५ ६७८९",
+            "03-1234-5678 内線５５５",
+            "0212 555 12 12-13",
+            "\u{202a}+90 212 555 12 34\u{202c}", // invisible marks of a copied number
+        ] {
+            assert!(super::looks_like_phone(v), "{v}");
+        }
     }
 
     #[test]
-    fn looks_like_phone_rejects_descriptive_text() {
-        // Spec: "must not contain any other descriptive text."
-        assert!(
-            !super::looks_like_phone("Call 503-238-1234"),
-            "harf grubu BAŞTA"
-        );
-        assert!(
-            !super::looks_like_phone("555-1234 ext 99"),
-            "harf grubu ORTADA"
-        );
-        assert!(
-            !super::looks_like_phone("Call us at 503 238 1234"),
-            "birden çok harf grubu"
-        );
-        // #95 boundary: a multi-group TAIL counts as vanity only when UPPERCASE; prose cannot pass.
-        assert!(
-            !super::looks_like_phone("1234 call us now"),
-            "küçük harf kuyruk düzyazıdır"
-        );
-        assert!(
-            !super::looks_like_phone("555 1234 Call Us"),
-            "baş harfi büyük düzyazı vanity değil"
-        );
-        assert!(
-            !super::looks_like_phone("GO FEDEX 1 800"),
-            "harf kuyrukta değil, BAŞTA"
-        );
-        assert!(
-            !super::looks_like_phone("1-800-GO-FEDEX-now"),
-            "kuyruğun son grubu küçük harf"
-        );
-        // Two values ACTUALLY present in the corpus (mdb-2337, mdb-992) — the rule fires
-        // CORRECTLY on them and must continue to do so after the fix.
-        assert!(!super::looks_like_phone(
-            "80000078 (Liepājā); 80000079 (Pierīgā)"
-        ));
-        // Too few digits / no digits / empty: preserve behavior.
-        assert!(!super::looks_like_phone("RIDE"), "beş haneden kısa");
-        assert!(
-            !super::looks_like_phone("FLOWERS"),
-            "hiç rakam yok — telefon değil"
-        );
-        assert!(!super::looks_like_phone("12"));
-        assert!(!super::looks_like_phone(""));
+    fn looks_like_phone_refuses_text_and_other_data() {
+        for v in [
+            "Tel. +34 971 177 777",
+            "Kontori telefon: +372 443 0600",
+            "Allô Aléop 0 969 39 14 14",
+            "80000078 (Liepājā); 80000079 (Pierīgā)",
+            "Local: 416-869-3300; 1-844-GET-ON-UP (438-6687)",
+            "326 911 954, 315 671 659",
+            "Europe/Madrid",
+            "info@beanshuttle.com",
+            "(209) 649-4676 |",
+            "\"915-212-3333\"",
+            "+1",
+            "+39",
+            "12",
+            "\0",
+            "",
+            "FLOWERS",
+            "Call 503-238-1234",
+            "503-238-7433 INFO",
+            "503-238-1234 (customer service)",
+            "1234 call us now",
+            "0800 123456 HELP",
+            "02/530 16 24 / 03/123 45 67",
+            "①②③④⑤⑥⑦",
+            "555 1234 Call Us",
+        ] {
+            assert!(!super::looks_like_phone(v), "{v}");
+        }
     }
 
     #[test]

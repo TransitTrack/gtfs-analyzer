@@ -8,14 +8,14 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./favicon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <title>GTFS Validator &amp; Analyzer — Browser-Based Feed Quality Tool</title>
-  <meta name="description" content="Open-source, browser-based GTFS validator and feed quality analyzer with 619 rules, GTFS-JP support, interactive maps, and actionable fixes. Your data stays on your device." />
+  <meta name="description" content="Open-source, browser-based GTFS validator and feed quality analyzer with 657 rules, GTFS-JP support, interactive maps, and actionable fixes. Your data stays on your device." />
   <meta name="application-name" content="GTFS Validator &amp; Analyzer" />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://ttezer.github.io/gtfs-analyzer/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="GTFS Validator &amp; Analyzer" />
   <meta property="og:title" content="GTFS Validator &amp; Analyzer" />
-  <meta property="og:description" content="Validate GTFS feeds in your browser with 619 validation and quality rules, GTFS-JP support, maps, and actionable fixes." />
+  <meta property="og:description" content="Validate GTFS feeds in your browser with 657 validation and quality rules, GTFS-JP support, maps, and actionable fixes." />
   <meta property="og:url" content="https://ttezer.github.io/gtfs-analyzer/" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="GTFS Validator &amp; Analyzer" />
@@ -29,7 +29,7 @@
     "url": "https://ttezer.github.io/gtfs-analyzer/",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Any",
-    "description": "Open-source, browser-based GTFS validator and feed quality analyzer with 619 rules, GTFS-JP support, interactive maps, and actionable fixes.",
+    "description": "Open-source, browser-based GTFS validator and feed quality analyzer with 657 rules, GTFS-JP support, interactive maps, and actionable fixes.",
     "isAccessibleForFree": true,
     "codeRepository": "https://github.com/ttezer/gtfs-analyzer",
     "license": "https://opensource.org/licenses/MIT",
@@ -38,12 +38,8 @@
   </script>
   <!-- Google tag (gtag.js) -->
   <script async src="https://www.googletagmanager.com/gtag/js?id=G-TDGFJJDV2T"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-TDGFJJDV2T');
-  </script>
+  <!-- Not inline: the production CSP (vite.config.ts) allows no inline scripts. -->
+  <script src="/gtag-init.js"></script>
   <!-- COOP/COEP shim: GitHub Pages başlık gönderemez; SharedArrayBuffer (WASM threads) için
        crossOriginIsolated'ı service worker ile sağlar (ilk yüklemede sayfayı bir kez yeniler).
        Başlıklar zaten varsa (vite dev/preview) hiçbir şey yapmaz. -->
@@ -247,6 +243,7 @@
     .rpt-metric { background: var(--color-bg); border: 1px solid var(--color-border); border-radius: 6px; padding: .6rem .8rem; display: flex; flex-direction: column; gap: .1rem; }
     .rpt-metric-val { font-size: 1.3rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .rpt-metric-label { font-size: .7rem; font-weight: 600; color: var(--color-muted); text-transform: uppercase; letter-spacing: .04em; }
+    .rpt-coverage-note { margin: 0 0 .8rem; font-size: .78rem; color: var(--color-muted); }
     .rpt-files { margin-top: .6rem; }
     .data-table .num { text-align: right; font-variant-numeric: tabular-nums; }
 
@@ -576,6 +573,7 @@
     .planner-times th, .planner-times td { padding:.3rem .7rem .3rem 0; border-bottom:1px solid var(--color-border); text-align:left; }
     .planner-times th { color:var(--color-muted); font-size:.72rem; font-weight:600; }
     .planner-times tr.bad td { color:var(--color-critical); font-weight:700; }
+    .planner-stm056-times tr.bad td:last-child { white-space:normal; }
     .planner-card-text { display:flex; flex-direction:column; gap:1.1rem; min-width:0; }
     .planner-affected { min-width:0; }
     .planner-expected { margin-left:.35rem; color:var(--color-muted); font-size:.8rem; }
@@ -585,6 +583,7 @@
     .planner-table-wrap th, .planner-table-wrap td { padding:.4rem .7rem; border-bottom:1px solid var(--color-border); text-align:left; white-space:nowrap; font-variant-numeric:tabular-nums; }
     .planner-table-wrap th { position:sticky; top:0; background:var(--color-bg); color:var(--color-muted); font-size:.72rem; font-weight:600; }
     .planner-table-wrap tr:last-child td { border-bottom:0; }
+    .planner-table-wrap td.planner-cell-wrap { white-space:pre-wrap; overflow-wrap:anywhere; min-width:6rem; }
     .planner-affected-foot { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1rem; margin-top:.5rem; }
     .planner-more { padding:.3rem .7rem; border:1px solid var(--color-border); border-radius:2px; background:var(--color-surface); color:var(--color-text); cursor:pointer; font:inherit; font-size:.8rem; }
     .planner-more:hover { background:var(--color-bg); }

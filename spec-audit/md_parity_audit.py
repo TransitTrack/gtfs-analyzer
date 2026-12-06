@@ -117,10 +117,10 @@ MAP = {
     "forbidden_drop_off_type":          ["STM_052"],
     "transfer_with_invalid_trip_and_route": ["TRF_017", "XFL_020"],  # XFL_020 is the (trip,route) pair for the same phenomenon (#165)
     "invalid_timezone":                 ["AGN_004"],            # 1/1
-    "inconsistent_agency_lang":         ["AGN_017", "AGN_013"], # 4/4 both
+    "inconsistent_agency_lang":         ["AGN_017"],            # AGN_013 measures feed_lang vs agency_lang (its own MD code below); counting it here inflated mdb-2832 by 69 (2026-11-13)
     "new_line_in_value":                ["ARC_030"],            # 3/3 — tab/CR/LF forbidden
     "translation_unknown_table_name":   ["TRN_001"],            # 2/2
-    "translation_foreign_key_violation": ["TRN_016"],  # "field_value matches no record" — MD: entity cannot be found by record_id/record_sub_id (#165)
+    "translation_foreign_key_violation": ["TRN_004"],  # record_id points at no record. 2026-11-13: was TRN_016 (#165), but MD looks records up by record_id/record_sub_id only (TranslationFieldAndReferenceValidator); jbda-nouhibus-takayama_shuyu: MD 2 = TRN_004 2
     "translation_unexpected_value":     ["TRN_013"],  # "must not be populated in this context" — MD: "a field has value but must be empty" (#165)
     "stop_time_with_only_arrival_or_departure_time": ["STM_034"],  # 1/1
     "missing_prior_notice_last_time":   ["BKR_009"],            # 1/1
@@ -231,7 +231,37 @@ MAP = {
     "missing_required_field":           ["AGN_003", "FIN_002"],
     "start_and_end_range_out_of_order": ["CAL_005", "FIN_012", "STM_007"],
     "unknown_file":                   ["ARC_007"],   # 2026-07-05 FIX: ARC_007 now also flags non-.txt root files (.pdf/.out)
+    # ── MobilityData 9.0.0 new codes (2026-12-02; release notes + docs/NOTICE_MIGRATION.md @ v9.0.1) ──
+    # Mapped by WHAT THE RULE MEASURES (card read). Divergence decisions wait for the first 9.0.1
+    # corpus run; nothing is pre-filed as BY_DESIGN here.
+    "duplicate_trips":                ["TRP_036"],   # MD compares service_id text, we compare active days; frequencies.txt handled; feed summary
+    "parent_station_missing_timezone":["STP_049"],   # deliberately different: we report only when the written zone is really ignored
+    "transfer_walking_speed_too_fast":["TRF_020"],   # same 2 m/s bound
+    "missing_license_spdx_id_or_custom_license_url": ["LIC_001"],
+    "forbidden_license_spdx_id_or_custom_license_url": ["LIC_002"],
+    "licenses_unknown_table_name":    ["LIC_003"],   # mdb-1077: MD #2270 acceptance test 2 = ours 2
+    "invalid_license_spdx_id":        ["LIC_007"],   # SPDX list 3.29.0 here; MD's list version may differ
+    "translation_unknown_field_name": ["TRN_002"],
+    "translation_unknown_field_value":["TRN_016"],   # until 8.0.1 MD had no equivalent (NO_MD_EQUIVALENT)
+    "invalid_line_ending":            ["ARC_026"],
+    "empty_required_file":            ["ARC_035"],
+    "too_many_consecutive_stop_times_with_same_time": ["STM_053"],  # threshold differs: ours >=3 stops per route summary, MD >5 per occurrence
+    "irrelevant_max_slope_set_for_pathway_mode": ["PTH_028"],
+    "stops_too_close":                ["STP_016", "STP_017"],  # MD <2 m; STP_016 identical point, STP_017 config.stop_too_close_m
+    "stations_too_close":             ["STP_016", "STP_017"],  # station pair <2 m; STP_016/017 keep 1↔1 pairs (12-03: run32 192/192 feeds)
+    # stop <2 m from a station that is not its parent: no parent → STP_046; parent A 5–150 m from B → STP_047;
+    # A–B < 5 m → the station pair itself in STP_016/017; A–B > 150 m → STP_029 (stop far from A). run32 238/238.
+    "stop_too_close_to_non_parent_station": ["STP_046", "STP_047", "STP_016", "STP_017", "STP_029"],
+    # STP_029 measures the same thing at 150 m (MD 1 km / 10 km), per stop; run32: all 93 MD feeds have it.
+    "child_stop_far_from_parent_station":     ["STP_029"],
+    "child_stop_too_far_from_parent_station": ["STP_029"],
     # ── COVERAGE GAP: deliberately NOT IN MAP → let it appear in MD-ONLY ──
+    # MobilityData 9.0.0 (2026-12-02), left in MD-ONLY on purpose until the first 9.0.1 corpus run:
+    # `child_stop_far/too_far_from_parent_station` map to STP_029 above (STP_051 was a duplicate, removed
+    # 2026-12-03 before release). `deprecated_license_spdx_id`: LIC_007 accepts the 32
+    # SPDX-deprecated identifiers on purpose (card) → expected MD-only.
+    # ARC_026, TRN_002, TRN_016 left NO_MD_EQUIVALENT: 9.0 added invalid_line_ending,
+    # translation_unknown_field_name and translation_unknown_field_value.
     # `fast_travel_between_far_stops` (250-feed: 32 feeds) was REMOVED on 2026-07-17.
     # It used to map to STM_012, which was WRONG: STM_012 is an absolute ">700 km/h" check
     # over CONSECUTIVE pairs. MD compares geographically separate, NON-CONSECUTIVE stop pairs

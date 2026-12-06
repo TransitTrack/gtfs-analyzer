@@ -1,8 +1,8 @@
 use gtfs_core::EntityType;
 
 use super::common::{
-    build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_u32, validate_enum,
-    RowMap,
+    add_row_fields, build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_u32,
+    validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -15,14 +15,19 @@ pub struct FareMediaRecord {
     pub line: u64,
 }
 
+/// Planner context for fare media findings: the row as written.
+pub const FARE_MEDIA_FIELDS: &[&str] = &["fare_media_id", "fare_media_name", "fare_media_type"];
+
 pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let id = get_raw_field(&row_map, "fare_media_id")
             .unwrap_or("")
             .to_string();
@@ -36,8 +41,8 @@ pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_co
                             &mut counter, "FMD_002", EntityType::Row, entity_id.clone(), Some(&row_map),
                             &file.name, Some(line), Some("fare_media_type"), Some(v.to_string()),
                             Some("0–4".to_string()),
-                            "fare_media_type geçerli bir enum değeri değil.".to_string(),
-                            "0 (yok), 1 (fiziksel kağıt bilet), 2 (fiziksel transit kartı), 3 (cEMV), 4 (mobil uygulama) kullanın.",
+                            "fare_media_type is not a valid enum value.".to_string(),
+                            "Use 0 (none), 1 (physical paper ticket), 2 (physical transit card), 3 (cEMV) or 4 (mobile app).",
                         ));
                     }
                 } else if get_trimmed_field(&row_map, "fare_media_type") == Some("") {
@@ -52,8 +57,8 @@ pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_co
                         Some("fare_media_type"),
                         None,
                         Some("0–4".to_string()),
-                        "fare_media_type zorunludur.".to_string(),
-                        "Geçerli bir fare_media_type değeri girin.",
+                        "fare_media_type is required.".to_string(),
+                        "Enter a valid fare_media_type value.",
                     ));
                 }
                 value
@@ -71,7 +76,7 @@ pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_co
                     get_trimmed_field(&row_map, "fare_media_type").map(str::to_string),
                     Some("0–4".to_string()),
                     err,
-                    "Geçerli bir fare_media_type değeri girin.",
+                    "Enter a valid fare_media_type value.",
                 ));
                 None
             }
@@ -84,9 +89,9 @@ pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_co
         // FMD_003: fare_media_name is recommended for TransitCard/MobileApp
         if fare_media_name.is_none() && matches!(fare_media_type, Some(2) | Some(4)) {
             let type_label = match fare_media_type {
-                Some(2) => "fiziksel transit kartı",
-                Some(4) => "mobil uygulama",
-                _ => "ödeme aracı",
+                Some(2) => "physical transit card",
+                Some(4) => "mobile app",
+                _ => "payment medium",
             };
             notices.push(make_k2_notice(
                 &mut counter,
@@ -100,13 +105,14 @@ pub fn validate_fare_media(file: &RawFile) -> (Vec<FareMediaRecord>, Vec<gtfs_co
                 None,
                 None,
                 format!(
-                    "fare_media_type={} ({type_label}) için fare_media_name tavsiye edilir.",
+                    "fare_media_name is recommended for fare_media_type={} ({type_label}).",
                     fare_media_type.unwrap()
                 ),
-                "Kullanıcıların ödeme aracını tanıyabilmesi için fare_media_name ekleyin.",
+                "Add fare_media_name so passengers can recognise the payment method.",
             ));
         }
 
+        add_row_fields(&row_map, FARE_MEDIA_FIELDS, &mut notices[first_notice..]);
         records.push(FareMediaRecord {
             fare_media_id: id,
             fare_media_name,

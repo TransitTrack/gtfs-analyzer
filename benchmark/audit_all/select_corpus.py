@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import argparse,csv,hashlib,json,re,urllib.request
 from collections import Counter
 from pathlib import Path
@@ -7,20 +8,19 @@ CATALOG_URL="https://files.mobilitydatabase.org/feeds_v2.csv"
 
 # 🚫 Feeds that must never enter a corpus run, by standing instruction.
 #
-# `mdb-2904` is 85 MB and on its own produced 5,374,302 findings and 14.4 GB of peak
-# RSS in run-31934698855 -- roughly a tenth of that run's entire finding volume from
-# one feed. The gate already existed in `spec-audit/` (post_baseline_measure.py,
-# refresh_rule_stats.py, corpus_report.py) but this selector is a separate code path
-# and never learned about it, so the feed entered the full-catalog corpus anyway (#150).
+# `mdb-2904` (85 MB) was excluded here from #150 (run-31934698855: 5,374,302 findings,
+# 14.4 GB peak RSS) until 2026-11-19. After the pending-list fixes (128f91961, 3087183a8)
+# it validates in 26 s with a 4.1 GB heap peak and 1.07M findings, in the CLI and in the
+# browser, so it is back in the corpus (user decision). `spec-audit/` still excludes it.
 #
-# `mdb-2014` is the 1,282 MB compressed / 7,452 MB extracted BODS UK aggregate feed.
-# It reproducibly terminated the GitHub-hosted shard runner with exit 143 in both
-# attempts of workflow run 40399346692, preventing every later feed in that shard
-# from producing a result row.
+# `mdb-2014` (BODS UK, 1.34 GB compressed / 7.8 GB extracted) terminated the GitHub-hosted
+# shard runner with exit 143 in both attempts of workflow run 40399346692. On 2026-11-19 it
+# validates in 118 s with a 10.5 GB heap peak; shards run feeds one at a time, so it is back
+# in the corpus (user decision). If a shard dies again, this is the first suspect.
 #
 # ⚠️ Excluded feeds are RECORDED, not silently dropped: they appear in the exclusions
 # list with an explicit reason, so "not run by instruction" never reads as "not found".
-EXCLUDED_FEEDS = {"mdb-2014", "mdb-2904"}
+EXCLUDED_FEEDS: set[str] = set()
 
 
 def norm(s):
@@ -114,7 +114,7 @@ def main():
           "official":(row.get(fmap["official"]) or "").strip() if fmap["official"] else "",
           "url":url,
           "mobilitydatabase_page":f"https://mobilitydatabase.org/feeds/gtfs/{fid}",
-          "stored_md_report_url":url.rsplit("/",1)[0]+"/report_8.0.1.json",
+          "stored_md_report_url":url.rsplit("/",1)[0]+f"/report_{os.environ.get('MD_VERSION', '9.0.1')}.json",
         })
 
     feeds.sort(key=lambda x:(x["feed_id"],x["url"]))
@@ -124,7 +124,7 @@ def main():
     # Installed gate, not just a written one: if an excluded feed reached the manifest
     # the run must not start. The filter above can be bypassed by a future edit, a
     # different code path, or a hand-built manifest -- this is the check that actually
-    # holds. Proven by putting mdb-2904 back in and watching it exit 2 (#150).
+    # holds. Proven by putting an excluded feed (then mdb-2904) back in and watching it exit 2 (#150).
     leaked=sorted({x["feed_id"] for x in feeds} & EXCLUDED_FEEDS)
     if leaked:
         raise SystemExit(

@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use url::Url;
 
 use gtfs_config::ValidatorConfig;
-use gtfs_core::{EntityType, Notice};
+use gtfs_core::{EntityType, HeadwayCoverage, Notice};
 
 use crate::k2::stop_times::CompactStopTime;
 use crate::k2::stop_times::StopTimesIndex as K2StopTimesIndex;
+use crate::k2::shapes::ShapePoint;
 use crate::k2::EntityRecords;
 use crate::k5_derived::DerivedData;
 use crate::recovery::FileAvailability;
@@ -18,6 +19,110 @@ use crate::recovery::FileAvailability;
 pub struct K6Result {
     pub notices: Vec<Notice>,
     pub skipped_checks: Vec<String>,
+    pub headway_coverage: HeadwayCoverage,
+}
+
+#[derive(Debug)]
+struct ZeroTravelSegment {
+    distance_km: f64,
+    line: u64,
+    stop_a: SmolStr,
+    stop_b: SmolStr,
+    sequence_a: u32,
+    sequence_b: u32,
+    section_start_secs: u32,
+    section_end_secs: u32,
+    stop_a_arrival_secs: Option<u32>,
+    stop_a_departure_secs: Option<u32>,
+    stop_b_arrival_secs: Option<u32>,
+    stop_b_departure_secs: Option<u32>,
+    intermediate_stop_count: usize,
+}
+
+/// STM_053 planner context: the example trip's longest same-time run (`run` rows, at most 50)
+/// and one row either side (`before` / `after`), as `example_<i>_{stop_id,stop_sequence,arrival,
+/// departure,role}` in stop order.
+fn stm053_run_details(
+    idx: &StopTimesIndex<'_>,
+    stimes: &[CompactStopTime],
+    trip_id: &str,
+    start: usize,
+    len: usize,
+) -> BTreeMap<String, String> {
+    const MAX_RUN_ROWS: usize = 50;
+    let mut d = BTreeMap::new();
+    d.insert("example_trip_id".to_string(), trip_id.to_string());
+    d.insert("run_length".to_string(), len.to_string());
+    let mut rows: Vec<(usize, &str)> = Vec::new();
+    if let Some(before) = start.checked_sub(1) {
+        rows.push((before, "before"));
+    }
+    rows.extend((start..start + len.min(MAX_RUN_ROWS)).map(|i| (i, "run")));
+    if len <= MAX_RUN_ROWS && start + len < stimes.len() {
+        rows.push((start + len, "after"));
+    }
+    for (k, (i, role)) in rows.into_iter().enumerate() {
+        let Some(row) = stimes.get(i) else {
+            continue;
+        };
+        d.insert(
+            format!("example_{k}_stop_id"),
+            idx.stop_id_of(row).to_string(),
+        );
+        d.insert(format!("example_{k}_role"), role.to_string());
+        if let Some(seq) = row.stop_sequence() {
+            d.insert(format!("example_{k}_stop_sequence"), seq.to_string());
+        }
+        if let Some(t) = row.arrival_time() {
+            d.insert(format!("example_{k}_arrival"), format_hms(hms_to_secs(t)));
+        }
+        if let Some(t) = row.departure_time() {
+            d.insert(format!("example_{k}_departure"), format_hms(hms_to_secs(t)));
+        }
+    }
+    d
+}
+
+/// Planner context for a finding on the segment `stimes[i]` → `stimes[i + 1]` (STM_021/025/026):
+/// the pair's positions in the trip and times (`stop_a_sequence`, `stop_a_arrival` … — the STM_020
+/// key names) and the neighbouring rows (`prev_*` / `next_*`), so the card can list the stops.
+fn add_segment_context(
+    d: &mut BTreeMap<String, String>,
+    idx: &StopTimesIndex<'_>,
+    stimes: &[CompactStopTime],
+    i: usize,
+) {
+    let mut add_row = |prefix: &str, row: &CompactStopTime, with_id: bool| {
+        if with_id {
+            d.insert(format!("{prefix}_stop_id"), idx.stop_id_of(row).to_string());
+        }
+        let sequence_key = if with_id {
+            format!("{prefix}_stop_sequence")
+        } else {
+            format!("{prefix}_sequence")
+        };
+        if let Some(seq) = row.stop_sequence() {
+            d.insert(sequence_key, seq.to_string());
+        }
+        if let Some(t) = row.arrival_time() {
+            d.insert(format!("{prefix}_arrival"), format_hms(hms_to_secs(t)));
+        }
+        if let Some(t) = row.departure_time() {
+            d.insert(format!("{prefix}_departure"), format_hms(hms_to_secs(t)));
+        }
+    };
+    if let Some(a) = stimes.get(i) {
+        add_row("stop_a", a, false);
+    }
+    if let Some(b) = stimes.get(i + 1) {
+        add_row("stop_b", b, false);
+    }
+    if let Some(prev) = i.checked_sub(1).and_then(|j| stimes.get(j)) {
+        add_row("prev", prev, true);
+    }
+    if let Some(next) = stimes.get(i + 2) {
+        add_row("next", next, true);
+    }
 }
 
 /// A conservative identity for the URL comparison rules STP_034/035.
@@ -183,13 +288,19 @@ pub fn analyze_with_files(
     // `records/derived/config/idx`) → count/content/order are independent of emission order.
     // With the `parallel` feature, checks run in parallel through rayon::scope; otherwise serially — SAME output.
     type K6Task<'a> = Box<dyn Fn() -> Vec<Notice> + Send + Sync + 'a>;
+    let headway_coverage = std::sync::Mutex::new(HeadwayCoverage::default());
+    let opr005_coverage = std::sync::Mutex::new(HeadwayCoverage::default());
     let mut tasks: Vec<K6Task> = Vec::new();
+    #[cfg(feature = "parallel")]
+    let mut task_names: Vec<&str> = Vec::new();
     let mut skipped_checks = Vec::new();
     record_data_quality_skips(availability, config, today_yyyymmdd, &mut skipped_checks);
     macro_rules! add_task {
         ($name:literal, $condition:expr, $body:expr) => {
             if $condition {
                 tasks.push(Box::new($body));
+                #[cfg(feature = "parallel")]
+                task_names.push($name);
             } else {
                 skipped_checks.push($name.to_string());
             }
@@ -227,12 +338,14 @@ pub fn analyze_with_files(
     );
     add_task!(
         "K6::route_headway",
-        availability.all(&["routes.txt", "trips.txt", "stop_times.txt"]),
+        availability.all(&["routes.txt", "trips.txt", "stop_times.txt"])
+            && availability.any_present_and_available(&["calendar.txt", "calendar_dates.txt"]),
         || {
             let _t = Timer::start("K6::route_headway");
             let mut v = Vec::new();
             let mut c = 0u32;
-            check_route_headway(records, config, &idx, &mut v, &mut c);
+            let coverage = check_route_headway(records, derived, config, &idx, &mut v, &mut c);
+            *headway_coverage.lock().unwrap() = coverage;
             v
         }
     );
@@ -343,16 +456,18 @@ pub fn analyze_with_files(
             let _t = Timer::start("K6::remaining_analytics");
             let mut v = Vec::new();
             let mut c = 0u32;
-            check_remaining_analytics(
+            let coverage = check_remaining_analytics(
                 records,
                 derived,
                 config,
                 &idx,
                 &shape_idx,
                 &rail.shapes,
+                today_yyyymmdd,
                 &mut v,
                 &mut c,
             );
+            *opr005_coverage.lock().unwrap() = coverage;
             v
         }
     );
@@ -441,7 +556,7 @@ pub fn analyze_with_files(
         // between speed and memory; small feeds retain full parallelism. The single-task batch applies
         // only to WASM (browser memory limit); native keeps batches of 3 — on native, batch 1 increased
         // runtime by +1…+11% on >15M feeds (2026-10-30, measurement of 5 feeds).
-        let large = records.stop_times_index.total_rows > 15_000_000;
+        let large = records.stop_times_index.total_rows > crate::LARGE_STOP_TIMES_ROWS;
         let batch = if !large {
             tasks.len()
         } else if cfg!(target_family = "wasm") {
@@ -449,20 +564,34 @@ pub fn analyze_with_files(
         } else {
             3
         };
+        // Run order only: results are stored by task, so the output does not depend on it. Each batch
+        // waits for its slowest task, and the three slowest (speed, remaining, vat) sat in three
+        // batches. Speed and vat now share one. `remaining_analytics` stays apart: it alone needs
+        // about as much temporary memory as those two together, and it sets the peak.
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        if large {
+            let at = |name: &str| task_names.iter().position(|&n| n == name);
+            if let (Some(a), Some(b)) = (at("K6::route_headway"), at("K6::vat_analytics")) {
+                order.swap(a, b);
+            }
+        }
         let mut out: Vec<Vec<Notice>> = tasks.iter().map(|_| Vec::new()).collect();
-        for (i, (out_chunk, task_chunk)) in
-            out.chunks_mut(batch).zip(tasks.chunks(batch)).enumerate()
-        {
+        for (i, chunk) in order.chunks(batch).enumerate() {
             if large {
                 crate::timing::mem_log(&format!("K6 batch {i} start"));
             }
+            let mut results: Vec<Vec<Notice>> = chunk.iter().map(|_| Vec::new()).collect();
             rayon::scope(|s| {
-                for (slot, task) in out_chunk.iter_mut().zip(task_chunk.iter()) {
+                for (slot, &t) in results.iter_mut().zip(chunk) {
+                    let task = &tasks[t];
                     s.spawn(move |_| {
                         *slot = task();
                     });
                 }
             });
+            for (&t, r) in chunk.iter().zip(results) {
+                out[t] = r;
+            }
             if large {
                 crate::timing::mem_log(&format!("K6 batch {i} end"));
             }
@@ -482,9 +611,14 @@ pub fn analyze_with_files(
         n.id = format!("k6/{}#{}", n.rule_id, i + 1);
     }
 
+    drop(tasks);
+    let mut headway_coverage = headway_coverage.into_inner().unwrap();
+    let opr005_coverage = opr005_coverage.into_inner().unwrap();
+    headway_coverage.opr_005 = opr005_coverage.opr_005;
     K6Result {
         notices,
         skipped_checks,
+        headway_coverage,
     }
 }
 
@@ -643,6 +777,142 @@ fn zone_only_trip_ids(records: &EntityRecords) -> HashSet<&str> {
         .collect()
 }
 
+/// Routes shown to the planner in the DQ_006 summary.
+/// OPR_014: longest timed transfers listed; OPR_025: shortest trips listed.
+const OPR014_EXAMPLES: usize = 10;
+const OPR025_EXAMPLES: usize = 10;
+/// TRP_025/028/029: trips without wheelchair information listed.
+const TRP_WHEELCHAIR_EXAMPLES: usize = 10;
+/// TRP_012: trips without a direction listed per route; TRP_015: block examples listed.
+const TRP012_EXAMPLES: usize = 10;
+const TRP015_EXAMPLES: usize = 5;
+const DQ006_ROUTES: usize = 20;
+/// Trips (file order) shown to the planner in the DQ_005b / DQ_009 summaries.
+const DQ_TRIP_EXAMPLES: usize = 10;
+/// Stops (file order) shown to the planner in the DQ_005c summary.
+const DQ005C_EXAMPLES: usize = 50;
+/// Agencies that routes do use, listed on a DQ_010 finding.
+const DQ010_USED: usize = 10;
+/// File lines listed per repeated key on a DQ_021 finding.
+const DQ021_LINES: usize = 10;
+/// Agencies (file order) listed on a DQ_012 finding.
+const DQ012_AGENCIES: usize = 10;
+/// Stops near (0, 0) listed on a DQ_017 finding.
+const DQ017_EXAMPLES: usize = 50;
+/// Routes shown in the DQ_020 summary.
+const DQ020_ROUTES: usize = 20;
+/// Stops sharing the common name listed on a DQ_022 finding.
+const DQ022_EXAMPLES: usize = 50;
+
+/// DQ_020 planner context: the routes with the most trips without a headsign (tie → route_id),
+/// each with its trip count and one example trip, preferring a trip with stop times so the card
+/// can name its last stop as a headsign candidate.
+fn dq020_route_details(records: &EntityRecords) -> Vec<(String, String)> {
+    let ti = &records.trip_interns;
+    let has_times = &records.stop_times_index.trip_id_set;
+    // route_id → (missing, trips, example trip, example has stop times)
+    let mut by_route: FxHashMap<&str, (usize, usize, &str, bool)> = FxHashMap::default();
+    for t in records.trips.iter().filter(|t| !t.trip_id.is_empty()) {
+        let entry = by_route.entry(ti.route_id(t)).or_insert((0, 0, "", false));
+        entry.1 += 1;
+        if !ti.headsign(t).is_none_or(|s| s.trim().is_empty()) {
+            continue;
+        }
+        entry.0 += 1;
+        let timed = has_times.contains(t.trip_id.as_str());
+        if entry.2.is_empty() || (timed && !entry.3) {
+            entry.2 = t.trip_id.as_str();
+            entry.3 = timed;
+        }
+    }
+    let mut routes: Vec<_> = by_route.into_iter().filter(|(_, v)| v.0 > 0).collect();
+    routes.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+    let mut out = vec![("route_count".to_string(), routes.len().to_string())];
+    let example = routes
+        .iter()
+        .find(|(_, v)| v.3)
+        .or(routes.first())
+        .map(|(_, v)| v.2);
+    if let Some(trip) = example {
+        out.push(("example_trip_id".to_string(), trip.to_string()));
+    }
+    for (i, (route, (missing, trips, trip, _))) in routes.into_iter().take(DQ020_ROUTES).enumerate()
+    {
+        out.push((format!("route_{i}_route_id"), route.to_string()));
+        out.push((format!("route_{i}_missing"), missing.to_string()));
+        out.push((format!("route_{i}_trips"), trips.to_string()));
+        out.push((format!("route_{i}_example_trip_id"), trip.to_string()));
+    }
+    out
+}
+
+/// DQ_006 planner context: the routes with the most trips without a shape (tie → route_id), each
+/// with its fixed-trip count and one shapeless example trip, preferring a trip that has stop
+/// times so the map can draw the straight-line path apps fall back to.
+fn dq006_route_details(
+    records: &EntityRecords,
+    zone_only: &HashSet<&str>,
+) -> Vec<(String, String)> {
+    let ti = &records.trip_interns;
+    let has_times = &records.stop_times_index.trip_id_set;
+    // route_id → (shapeless, fixed trips, example trip, example has stop times)
+    let mut by_route: FxHashMap<&str, (usize, usize, &str, bool)> = FxHashMap::default();
+    for t in &records.trips {
+        if zone_only.contains(t.trip_id.as_str()) {
+            continue;
+        }
+        let entry = by_route.entry(ti.route_id(t)).or_insert((0, 0, "", false));
+        entry.1 += 1;
+        if t.shape_idx != 0 {
+            continue;
+        }
+        entry.0 += 1;
+        let timed = has_times.contains(t.trip_id.as_str());
+        if entry.2.is_empty() || (timed && !entry.3) {
+            entry.2 = t.trip_id.as_str();
+            entry.3 = timed;
+        }
+    }
+    let mut routes: Vec<_> = by_route.into_iter().filter(|(_, v)| v.0 > 0).collect();
+    routes.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+    let mut out = vec![("route_count".to_string(), routes.len().to_string())];
+    // The map draws the first timed example; fall back to the first example at all.
+    let example = routes
+        .iter()
+        .find(|(_, v)| v.3)
+        .or(routes.first())
+        .map(|(_, v)| v.2);
+    if let Some(trip) = example {
+        out.push(("example_trip_id".to_string(), trip.to_string()));
+    }
+    for (i, (route, (shapeless, trips, trip, _))) in
+        routes.into_iter().take(DQ006_ROUTES).enumerate()
+    {
+        out.push((format!("route_{i}_route_id"), route.to_string()));
+        out.push((format!("route_{i}_shapeless"), shapeless.to_string()));
+        out.push((format!("route_{i}_trips"), trips.to_string()));
+        out.push((format!("route_{i}_example_trip_id"), trip.to_string()));
+    }
+    out
+}
+
+/// DQ_005b / DQ_009 planner context: the trip count and the first trips in file order.
+fn trip_example_details(records: &EntityRecords) -> Vec<(String, String)> {
+    let ti = &records.trip_interns;
+    let mut out = vec![("trip_count".to_string(), records.trips.len().to_string())];
+    let mut trips: Vec<_> = records.trips.iter().collect();
+    trips.sort_by_key(|t| t.line);
+    for (i, t) in trips.into_iter().take(DQ_TRIP_EXAMPLES).enumerate() {
+        out.push((format!("example_{i}_trip_id"), t.trip_id.to_string()));
+        out.push((format!("example_{i}_route_id"), ti.route_id(t).to_string()));
+        out.push((
+            format!("example_{i}_service_id"),
+            ti.service_id(t).to_string(),
+        ));
+    }
+    out
+}
+
 /// Number of example rows (from different trips) exposed to the planner in the STM_007 summary.
 const STM007_EXAMPLE_ROWS: usize = 20;
 /// Row detail → the `example_<i>_<ad>` key in the summary.
@@ -691,8 +961,8 @@ fn finalize_stm007_pending(
             Some("departure_time"),
             Some(n.to_string()),
             None,
-            format!("{n} stop_times satırında departure_time arrival_time değerinden önce — aynı satır-içi zaman ihlali yüksek hacimde tekrarlanıyor."),
-            "stop_times.txt'te kalkış zamanını varış zamanından sonra (veya eşit) ayarlayın.",
+            format!("In {n} stop_times rows departure_time is before arrival_time — the same in-row time violation repeats at high volume."),
+            "Set departure_time to be equal to or after arrival_time.",
         );
         let mut details = BTreeMap::new();
         details.insert("affected_rows".to_string(), n.to_string());
@@ -862,12 +1132,12 @@ use crate::k5_derived::{haversine_km, jdn_to_yyyymmdd, ymd_to_jdn};
 /// Returns the minimum distance in meters from a stop (slat, slon) to a shape polyline.
 /// For each segment, computes the perpendicular distance; if the projection falls outside
 /// the segment, uses the distance to the nearest endpoint.
-fn point_to_polyline_dist_m(slat: f64, slon: f64, pts: &[(f64, f64)]) -> f64 {
+fn point_to_polyline_dist_m(slat: f64, slon: f64, pts: ShapePts<'_>) -> f64 {
     if pts.is_empty() {
         return f64::MAX;
     }
     if pts.len() == 1 {
-        return haversine_km(slat, slon, pts[0].0, pts[0].1) * 1000.0;
+        return haversine_km(slat, slon, pts.at(0).0, pts.at(0).1) * 1000.0;
     }
     const DEG_TO_M: f64 = 111_320.0;
     let cos_lat = slat.to_radians().cos();
@@ -876,7 +1146,8 @@ fn point_to_polyline_dist_m(slat: f64, slon: f64, pts: &[(f64, f64)]) -> f64 {
         ((lon - slon) * cos_lat * DEG_TO_M, (lat - slat) * DEG_TO_M)
     };
     let mut min_dist = f64::MAX;
-    for w in pts.windows(2) {
+    for i in pts.near_blocks(slat, slon, cos_lat * DEG_TO_M, DEG_TO_M, 0).flatten() {
+        let w = [pts.at(i), pts.at(i + 1)];
         let (ax, ay) = to_local(w[0].0, w[0].1);
         let (bx, by) = to_local(w[1].0, w[1].1);
         let (dx, dy) = (bx - ax, by - ay);
@@ -919,7 +1190,7 @@ fn hms_to_secs(t: (u32, u32, u32)) -> u32 {
 /// inspection showed the first stop 10 m from the shape start and the last stop 9 m from its end
 /// — the route is CORRECT. The returned triple lets the caller see the ambiguity and stay silent.
 fn project_arc_detail(
-    pts: &[(f64, f64)],
+    pts: ShapePts<'_>,
     cum: &[f64],
     slat: f64,
     slon: f64,
@@ -930,9 +1201,11 @@ fn project_arc_detail(
     let mut best_arc = 0.0_f64;
     let mut best_dsq = f64::INFINITY;
     let mut head_dsq = f64::INFINITY;
-    for w in 0..pts.len() - 1 {
-        let (alat, alon) = pts[w];
-        let (blat, blon) = pts[w + 1];
+    // Every segment starting in the first 10% is needed for `head_dsq`.
+    let head = cum.partition_point(|&c| c < head_limit);
+    for w in pts.near_blocks(slat, slon, scale, 111.0, head).flatten() {
+        let (alat, alon) = pts.at(w);
+        let (blat, blon) = pts.at(w + 1);
         let ax = (alon - slon) * scale;
         let ay = (alat - slat) * 111.0_f64;
         let dx = (blon - slon) * scale - ax;
@@ -963,14 +1236,14 @@ fn project_arc_detail(
     )
 }
 
-fn project_arc_km(pts: &[(f64, f64)], cum: &[f64], slat: f64, slon: f64) -> f64 {
+fn project_arc_km(pts: ShapePts<'_>, cum: &[f64], slat: f64, slon: f64) -> f64 {
     let cos_lat = (slat.to_radians()).cos().max(0.001_f64);
     let scale = 111.0_f64 * cos_lat;
     let mut best_arc = 0.0_f64;
     let mut best_dsq = f64::INFINITY;
-    for w in 0..pts.len() - 1 {
-        let (alat, alon) = pts[w];
-        let (blat, blon) = pts[w + 1];
+    for w in pts.near_blocks(slat, slon, scale, 111.0, 0).flatten() {
+        let (alat, alon) = pts.at(w);
+        let (blat, blon) = pts.at(w + 1);
         let ax = (alon - slon) * scale;
         let ay = (alat - slat) * 111.0_f64;
         let bx = (blon - slon) * scale;
@@ -998,16 +1271,16 @@ fn project_arc_km(pts: &[(f64, f64)], cum: &[f64], slat: f64, slon: f64) -> f64 
 /// Minimum distance (km) from a stop point to a shape polyline by segment projection.
 /// Finds the argmin in equirectangular space; calls haversine only once at the end.
 /// `safe_sq`: threshold²×0.98 — returns 0.0 for a segment below this value (early exit).
-fn seg_min_dist_km(pts: &[(f64, f64)], slat: f64, slon: f64, scale_lon: f64, safe_sq: f64) -> f64 {
+fn seg_min_dist_km(pts: ShapePts<'_>, slat: f64, slon: f64, scale_lon: f64, safe_sq: f64) -> f64 {
     if pts.len() < 2 {
-        return haversine_km(slat, slon, pts[0].0, pts[0].1);
+        return haversine_km(slat, slon, pts.at(0).0, pts.at(0).1);
     }
     let mut min_sq = f64::INFINITY;
-    let mut best_lat = pts[0].0;
-    let mut best_lon = pts[0].1;
-    for w in pts.windows(2) {
-        let (alat, alon) = w[0];
-        let (blat, blon) = w[1];
+    let mut best_lat = pts.at(0).0;
+    let mut best_lon = pts.at(0).1;
+    for i in pts.near_blocks(slat, slon, scale_lon, 111.0, 0).flatten() {
+        let (alat, alon) = pts.at(i);
+        let (blat, blon) = pts.at(i + 1);
         // Segment A→B, stop P=(0,0) in equirectangular km coords
         let ax = (alon - slon) * scale_lon;
         let ay = (alat - slat) * 111.0_f64;
@@ -1073,8 +1346,8 @@ fn route_type_vehicle_mode(route_type: u32) -> u32 {
 }
 
 /// Read a raw CSV column without a typed field (e.g. `parent_station`, the K4 `row_field` counterpart).
-fn row_field_local<'a>(row: &'a std::collections::HashMap<String, String>, key: &str) -> &'a str {
-    row.get(key).map(String::as_str).unwrap_or("").trim()
+fn row_field_local<'a>(row: &'a crate::k2::common::RowMap, key: &str) -> &'a str {
+    row.get(key).unwrap_or("").trim()
 }
 
 /// Trip and shape IDs linked to rail routes — ONE setup at K6 entry.
@@ -1156,6 +1429,148 @@ fn recoverable_stop_coord(stop: &crate::k2::stops::StopRecord) -> Option<(f64, f
     parse("stop_lat").zip(parse("stop_lon"))
 }
 
+/// Stop pairs above which STM_025 can become one feed summary.
+const STM025_SUMMARY_PAIRS: usize = 50;
+/// Median distance (m) below which the stops look like points of the road. Farther apart they are
+/// real stops with wrong times (tld-4548: 137 m, one second per stop), which the pairs show.
+const STM025_SUMMARY_MAX_DISTANCE_M: f64 = 50.0;
+
+fn stm025_median_distance(segs: &FxHashMap<(&str, &str, &str, &str), Stm025Seg<'_>>) -> f64 {
+    let mut distances: Vec<f64> = segs.values().map(|seg| seg.distance_m).collect();
+    distances.sort_unstable_by(f64::total_cmp);
+    distances[distances.len() / 2]
+}
+
+/// STM_025 for a feed where most segments are under 10 seconds.
+fn stm025_summary(
+    segs: &FxHashMap<(&str, &str, &str, &str), Stm025Seg<'_>>,
+    short: usize,
+    timed: usize,
+    ctr: &mut u32,
+) -> Notice {
+    let distance = stm025_median_distance(segs);
+    let share = short * 100 / timed;
+    let mut n = k6_notice(
+        ctr,
+        "STM_025",
+        EntityType::Feed,
+        None,
+        None,
+        "stop_times.txt",
+        None,
+        Some("arrival_time"),
+        Some(short.to_string()),
+        Some("review".to_string()),
+        format!(
+            "{short} of {timed} stop-to-stop times ({share}%) are under 10 seconds and the stops are typically {distance:.0} m apart — points along the road may have been written as stops."
+        ),
+        "Keep only the places where riders board or alight in stops.txt and stop_times.txt; the points of the road belong in shapes.txt.",
+    );
+    let d = n.details.get_or_insert_with(Default::default);
+    d.insert("message_variant", "feed_summary");
+    d.insert("short_segments", short.to_string());
+    d.insert("timed_segments", timed.to_string());
+    d.insert("share_pct", share.to_string());
+    d.insert("median_distance_m", format!("{distance:.0}"));
+    d.insert("affected_pairs", segs.len().to_string());
+    // The smallest trip code among the pairs' examples: the same on native and WASM.
+    if let Some((&(route, ..), seg)) = segs
+        .iter()
+        .min_by_key(|(key, seg)| (seg.example_trip, **key))
+    {
+        d.insert("route_id", route);
+        d.insert("example_trip_id", seg.example_trip);
+    }
+    n
+}
+
+/// Every trip as `trips`, `trips_2`, `trips_3`… and their number as `trips_parts`: a notice value is
+/// capped at MAX_NOTICE_VALUE_CHARS, so the list is split on trip boundaries.
+fn trip_list_parts(trips: &[impl AsRef<str>]) -> Vec<(String, String)> {
+    let mut parts: Vec<String> = vec![String::new()];
+    // Characters in the last part: counting it again for every trip made long lists quadratic.
+    let mut chars = 0;
+    for trip in trips.iter().map(AsRef::as_ref) {
+        let trip_chars = trip.chars().count();
+        let last = parts.last_mut().expect("parts is never empty");
+        let separator = usize::from(!last.is_empty());
+        if !last.is_empty()
+            && chars + separator + trip_chars > gtfs_core::notice::MAX_NOTICE_VALUE_CHARS
+        {
+            parts.push(trip.to_string());
+            chars = trip_chars;
+        } else {
+            if !last.is_empty() {
+                last.push(',');
+            }
+            last.push_str(trip);
+            chars += separator + trip_chars;
+        }
+    }
+    let mut out = vec![("trips_parts".to_string(), parts.len().to_string())];
+    out.extend(parts.into_iter().enumerate().map(|(k, part)| {
+        (if k == 0 { "trips".to_string() } else { format!("trips_{}", k + 1) }, part)
+    }));
+    out
+}
+
+/// Stops with their coordinates in latitude order, so a search around a point looks at one band.
+struct StopsByLat<'a>(Vec<(f64, f64, &'a str)>);
+
+impl<'a> StopsByLat<'a> {
+    fn new(stops: impl Iterator<Item = &'a crate::k2::stops::StopRecord>) -> Self {
+        let mut list: Vec<(f64, f64, &str)> = stops
+            .filter_map(|s| recoverable_stop_coord(s).map(|(la, lo)| (la, lo, s.stop_id.as_str())))
+            .collect();
+        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self(list)
+    }
+
+    /// Every stop within `radius_m` of the point, with its distance, and only those.
+    fn within(&self, lat: f64, lon: f64, radius_m: f64) -> impl Iterator<Item = (f64, &'a str)> + '_ {
+        // A degree of latitude is 111.2 km; 110 keeps the band wider than the radius.
+        let band = radius_m / 110_000.0;
+        let start = self.0.partition_point(|s| s.0 < lat - band);
+        self.0[start..]
+            .iter()
+            .take_while(move |s| s.0 <= lat + band)
+            .map(move |&(la, lo, id)| (haversine_km(lat, lon, la, lo) * 1000.0, id))
+            .filter(move |&(m, _)| m <= radius_m)
+    }
+}
+
+/// GEO_006/007 planner context: the stretch's index among the drawing's segments (its two
+/// points are looked up in the shared context step), its length and the threshold.
+fn shape_jump_details(
+    segment: usize,
+    dist_km: f64,
+    threshold_km: f64,
+) -> std::collections::BTreeMap<String, String> {
+    [
+        ("segment_index".to_string(), segment.to_string()),
+        ("dist_km".to_string(), format!("{dist_km:.2}")),
+        ("threshold_km".to_string(), format!("{threshold_km}")),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Stops listed per GEO_012 cluster and per GEO_014 far-stop list.
+const GEO_LISTED_STOPS: usize = 10;
+
+/// North–south and east–west extent of the stops in km (GEO_013/014 planner context).
+fn stop_extent_km(coords: &[(f64, f64)]) -> (f64, f64) {
+    let min_lat = coords.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let max_lat = coords.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_lon = coords.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let max_lon = coords.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    let mid_lat = (min_lat + max_lat) / 2.0;
+    (
+        haversine_km(min_lat, min_lon, max_lat, min_lon),
+        haversine_km(mid_lat, min_lon, mid_lat, max_lon),
+    )
+}
+
 /// shape → consecutive-point jump threshold (km). For rail shapes, `max_shape_jump_km_rail`.
 fn shape_jump_threshold_km(
     shape_id: &str,
@@ -1215,14 +1630,140 @@ fn max_speed_kmh(route_type: u32, cfg: &ValidatorConfig) -> f64 {
 // In parallel mode (wasm32-threads), three copies could be live AT ONCE, so sharing also lowers
 // peak memory; in serial mode one copy stays live across K6 (~16B/point).
 struct ShapeIndex<'a> {
-    coords: FxHashMap<&'a str, Vec<(f64, f64)>>,
+    // Points are NOT copied: each shape is a view over the K2 `records.shapes` rows. A shape whose
+    // rows are consecutive in the file and already in shape_pt_sequence order (every shape of
+    // mdb-2014) needs only a range; any other shape keeps its sorted row indices (4 B/point).
+    // The former copy was a Vec<(f64, f64)> per shape: 16 B/point, 1.4 GB on mdb-2014.
+    recs: &'a [ShapePoint],
+    runs: FxHashMap<&'a str, ShapeRun>,
     bbox: FxHashMap<&'a str, [f64; 4]>,
+    /// Bounding boxes of every shape's blocks, shape after shape (see `SHAPE_BLOCK`).
+    boxes: Vec<[f64; 4]>,
+    /// Where a shape's boxes start in `boxes`.
+    box_start: FxHashMap<&'a str, u32>,
+}
+
+/// Segments per bounding box. A distance search skips a block whose box is farther than a point
+/// already known to be on the shape, instead of measuring all segments (0.5 B/point).
+const SHAPE_BLOCK: usize = 64;
+
+enum ShapeRun {
+    Range(u32, u32),
+    Idx(Box<[u32]>),
+}
+
+/// One shape's sequence-sorted (lat, lon) points, read from the K2 rows on access.
+#[derive(Clone, Copy)]
+struct ShapePts<'a> {
+    recs: &'a [ShapePoint],
+    idx: Option<&'a [u32]>,
+    /// [min lat, max lat, min lon, max lon] per block of segments; empty = search everything.
+    boxes: &'a [[f64; 4]],
+}
+
+impl<'a> ShapePts<'a> {
+    /// Squared distance from a stop to a block's box, in the caller's local plane (`kx`, `ky` =
+    /// units per degree of longitude and latitude), lowered by more than rounding can add.
+    #[inline]
+    fn box_dsq(b: &[f64; 4], lat: f64, lon: f64, kx: f64, ky: f64) -> f64 {
+        let dy = (b[0] - lat).max(lat - b[1]).max(0.0) * ky;
+        let dx = (b[2] - lon).max(lon - b[3]).max(0.0) * kx;
+        (dx * dx + dy * dy) * (1.0 - 1e-6) - 1e-9
+    }
+    /// The segments (i → i+1) of block `b`.
+    #[inline]
+    fn block(&self, b: usize) -> std::ops::Range<usize> {
+        let segs = self.len().saturating_sub(1);
+        b * SHAPE_BLOCK..((b + 1) * SHAPE_BLOCK).min(segs)
+    }
+    /// Segment ranges, in order, that can hold the point of the shape nearest to a stop. Skipped
+    /// blocks are farther than a shape point already measured, so a search for the first nearest
+    /// segment gives the same answer as one over every segment. The first `keep` segments are
+    /// always included.
+    fn near_blocks(
+        self,
+        lat: f64,
+        lon: f64,
+        kx: f64,
+        ky: f64,
+        keep: usize,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        let segs = self.len().saturating_sub(1);
+        let mut limit = f64::INFINITY;
+        if self.boxes.len() > 1 {
+            let dsq = |b: &[f64; 4]| Self::box_dsq(b, lat, lon, kx, ky);
+            let nearest = (0..self.boxes.len())
+                .min_by(|&a, &b| dsq(&self.boxes[a]).total_cmp(&dsq(&self.boxes[b])))
+                .unwrap_or(0);
+            for i in self.block(nearest) {
+                let (la, lo) = self.at(i);
+                let (x, y) = ((lo - lon) * kx, (la - lat) * ky);
+                limit = limit.min(x * x + y * y);
+            }
+        }
+        let all = (self.boxes.len() <= 1).then_some(0..segs);
+        all.into_iter().chain(
+            (0..if self.boxes.len() > 1 { self.boxes.len() } else { 0 })
+                .filter(move |&b| {
+                    b * SHAPE_BLOCK < keep || Self::box_dsq(&self.boxes[b], lat, lon, kx, ky) <= limit
+                })
+                .map(move |b| self.block(b)),
+        )
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match self.idx {
+            Some(ix) => ix.len(),
+            None => self.recs.len(),
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[inline]
+    fn at(&self, i: usize) -> (f64, f64) {
+        let r = match self.idx {
+            Some(ix) => &self.recs[ix[i] as usize],
+            None => &self.recs[i],
+        };
+        (r.shape_pt_lat().unwrap_or(f64::NAN), r.shape_pt_lon().unwrap_or(f64::NAN))
+    }
+    #[inline]
+    fn last(&self) -> Option<(f64, f64)> {
+        self.len().checked_sub(1).map(|i| self.at(i))
+    }
+    fn iter(self) -> impl Iterator<Item = (f64, f64)> + Clone + 'a {
+        (0..self.len()).map(move |i| self.at(i))
+    }
+    /// Consecutive point pairs, like `slice.windows(2)`.
+    fn windows2(self) -> impl Iterator<Item = [(f64, f64); 2]> + 'a {
+        (1..self.len()).map(move |i| [self.at(i - 1), self.at(i)])
+    }
+    /// The first `n` points (`n` <= len), like `&slice[..n]`.
+    fn prefix(self, n: usize) -> Self {
+        match self.idx {
+            Some(ix) => ShapePts { recs: self.recs, idx: Some(&ix[..n]), boxes: &[] },
+            None => ShapePts { recs: &self.recs[..n], idx: None, boxes: &[] },
+        }
+    }
 }
 
 impl<'a> ShapeIndex<'a> {
-    /// #15 (build_maps OOM/312s): shape_coords is built with POINT INDICES. Grouping each point
-    /// in a (u32,f64,f64)=24B temporary buffer and then copying to (f64,f64)=16B created transient
-    /// ~40B/nokta demekti; indeks (4B) + coords (16B) = ~20B/nokta tepe.
+    /// Calls `row` with the position in `records.shapes` of each point of the shape, in file order.
+    fn with_rows(&self, shape_id: &str, mut row: impl FnMut(usize)) {
+        match self.runs.get(shape_id) {
+            Some(ShapeRun::Range(from, to)) => (*from..*to).for_each(|i| row(i as usize)),
+            Some(ShapeRun::Idx(rows)) => {
+                let mut rows = rows.to_vec();
+                rows.sort_unstable();
+                rows.into_iter().for_each(|i| row(i as usize));
+            }
+            None => {}
+        }
+    }
+
+    /// #15 (build_maps OOM/312s): points are grouped by row index (4 B/point, transient).
     /// Sorting is STABLE (`sort_by_key`) — file order is preserved for equal `shape_pt_sequence`.
     fn build(records: &'a EntityRecords) -> Self {
         let mut shape_pt_idx: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
@@ -1235,25 +1776,35 @@ impl<'a> ShapeIndex<'a> {
             }
         }
         let n_shapes = shape_pt_idx.len();
-        let mut coords: FxHashMap<&str, Vec<(f64, f64)>> = FxHashMap::default();
+        let recs: &'a [ShapePoint] = &records.shapes;
+        let mut runs: FxHashMap<&str, ShapeRun> = FxHashMap::default();
         let mut bbox: FxHashMap<&str, [f64; 4]> = FxHashMap::default();
-        coords.reserve(n_shapes);
+        runs.reserve(n_shapes);
         bbox.reserve(n_shapes);
+        let mut boxes: Vec<[f64; 4]> = Vec::new();
+        let mut box_start: FxHashMap<&str, u32> = FxHashMap::default();
+        box_start.reserve(n_shapes);
         for (sid, mut idxs) in shape_pt_idx {
-            idxs.sort_by_key(|&i| records.shapes[i as usize].shape_pt_sequence().unwrap_or(0));
-            let pts: Vec<(f64, f64)> = idxs
-                .iter()
-                .map(|&i| {
-                    let sp = &records.shapes[i as usize];
-                    (sp.shape_pt_lat().unwrap(), sp.shape_pt_lon().unwrap())
-                })
-                .collect();
-            if !pts.is_empty() {
-                let mut mn_lat = pts[0].0;
-                let mut mx_lat = pts[0].0;
-                let mut mn_lon = pts[0].1;
-                let mut mx_lon = pts[0].1;
-                for &(la, lo) in pts.iter().skip(1) {
+            idxs.sort_by_key(|&i| recs[i as usize].shape_pt_sequence().unwrap_or(0));
+            let contiguous = idxs.windows(2).all(|w| w[1] == w[0] + 1);
+            let run = match (contiguous, idxs.first()) {
+                (true, Some(&first)) => ShapeRun::Range(first, first + idxs.len() as u32),
+                _ => ShapeRun::Idx(idxs.into_boxed_slice()),
+            };
+            let pts = Self::view(recs, &run, &[]);
+            box_start.insert(sid, boxes.len() as u32);
+            for b in 0..pts.len().saturating_sub(1).div_ceil(SHAPE_BLOCK) {
+                let r = pts.block(b);
+                let mut bx = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+                for i in r.start..=r.end {
+                    let (la, lo) = pts.at(i);
+                    bx = [bx[0].min(la), bx[1].max(la), bx[2].min(lo), bx[3].max(lo)];
+                }
+                boxes.push(bx);
+            }
+            if let Some((la0, lo0)) = pts.iter().next() {
+                let (mut mn_lat, mut mx_lat, mut mn_lon, mut mx_lon) = (la0, la0, lo0, lo0);
+                for (la, lo) in pts.iter().skip(1) {
                     if la < mn_lat {
                         mn_lat = la;
                     }
@@ -1269,9 +1820,35 @@ impl<'a> ShapeIndex<'a> {
                 }
                 bbox.insert(sid, [mn_lat, mx_lat, mn_lon, mx_lon]);
             }
-            coords.insert(sid, pts);
+            runs.insert(sid, run);
         }
-        Self { coords, bbox }
+        boxes.shrink_to_fit();
+        Self { recs, runs, bbox, boxes, box_start }
+    }
+
+    fn view<'s>(recs: &'s [ShapePoint], run: &'s ShapeRun, boxes: &'s [[f64; 4]]) -> ShapePts<'s> {
+        match run {
+            ShapeRun::Range(a, b) => ShapePts { recs: &recs[*a as usize..*b as usize], idx: None, boxes },
+            ShapeRun::Idx(ix) => ShapePts { recs, idx: Some(ix), boxes },
+        }
+    }
+
+    fn pts<'s>(&'s self, sid: &str, run: &'s ShapeRun) -> ShapePts<'s> {
+        let mut p = Self::view(self.recs, run, &[]);
+        if let Some(&a) = self.box_start.get(sid) {
+            let n = p.len().saturating_sub(1).div_ceil(SHAPE_BLOCK);
+            p.boxes = &self.boxes[a as usize..a as usize + n];
+        }
+        p
+    }
+
+    fn get(&self, sid: &str) -> Option<ShapePts<'_>> {
+        self.runs.get(sid).map(|r| self.pts(sid, r))
+    }
+
+    /// Same order as the former `coords` map: same keys, inserted in the same order.
+    fn iter(&self) -> impl Iterator<Item = (&&'a str, ShapePts<'_>)> {
+        self.runs.iter().map(|(k, r)| (k, self.pts(k, r)))
     }
 }
 
@@ -1307,30 +1884,47 @@ impl<'a> StopTimesIndex<'a> {
         by_trip.reserve(n_trips);
         stop_shapes.reserve(n_stops);
 
+        let mut shaped: Vec<(u32, &'a [CompactStopTime])> = Vec::new();
         for (trip_id, stops) in k2.iter_trips() {
             let tid: &'a str = trip_id.as_str();
             by_trip.insert(tid, stops);
-                if let Some(&shape_idx) = trip_shape.get(tid) {
-                for st in stops {
-                    let sid = k2.stop_id_of(st);
-                    if !sid.is_empty() {
-                            stop_shapes.entry(sid).or_default().push(shape_idx);
+            if let Some(&shape_idx) = trip_shape.get(tid) {
+                shaped.push((shape_idx, stops));
+            }
+        }
+        // Shape by shape, so a stop's latest entry tells whether this shape is already there: one
+        // entry per (stop, shape) instead of one per stop_times row, and the lists come out sorted.
+        shaped.sort_unstable_by_key(|&(shape_idx, _)| shape_idx);
+        let mut shapes_at: Vec<Vec<u32>> = vec![Vec::new(); k2.stop_intern.len()];
+        for (shape_idx, stops) in shaped {
+            for st in stops {
+                if let Some(list) = shapes_at.get_mut(st.stop_idx as usize) {
+                    if list.last() != Some(&shape_idx) {
+                        list.push(shape_idx);
                     }
                 }
             }
         }
-
-        for v in stop_shapes.values_mut() {
-            v.sort_unstable();
-            v.dedup();
+        for (stop, mut list) in k2.stop_intern.iter().zip(shapes_at) {
+            if !stop.is_empty() && !list.is_empty() {
+                list.shrink_to_fit();
+                stop_shapes.insert(stop.as_str(), list);
+            }
         }
 
         // Post-build: trips_missing_sdt
         let mut trips_missing_sdt: FxHashMap<&'a str, u64> = FxHashMap::default();
         trips_missing_sdt.reserve(n_trips / 4);
+        // Only rows with a stop_id: an on-demand zone row (location_id / location_group_id, no
+        // stop_id) has no point on the shape, and MobilityData rejects a distance there
+        // (`forbidden_shape_dist_traveled`). Counting those rows as "missing" was a false
+        // positive (mdb-2447: every fixed stop had a distance, every zone row was flagged).
         for (&tid, v) in &by_trip {
             if trip_shape.contains_key(tid) {
-                if let Some(st) = v.iter().find(|s| s.shape_dist_traveled().is_none()) {
+                if let Some(st) = v
+                    .iter()
+                    .find(|s| s.shape_dist_traveled().is_none() && !k2.stop_id_of(s).is_empty())
+                {
                     trips_missing_sdt.insert(tid, st.line as u64);
                 }
             }
@@ -1401,6 +1995,30 @@ fn mark_whitespace_join(n: &mut Notice, file: &'static str) {
 /// Number of example trips to show in the details["trips"] list (the full count is trip_count).
 const STM014_TRIP_SAMPLE: usize = 12;
 
+/// STM_025 aggregation: sub-10-second segments accumulated per (route, direction, stop pair).
+///
+/// The rule produced one finding per trip segment. In mdb-2012 (Bogotá) its 16,097 findings came
+/// from 270 route/direction/stop-pair groups; one pair alone was 536 findings, every trip running
+/// the same two stops 3-9 s apart. Within a group the distance is the same on every trip (it comes
+/// from the two stops' coordinates) and only the seconds differ, so the trips share one defect.
+/// Detection is UNCHANGED; emission is aggregated like STM_014/STM_061 (2026-11-13). Nothing is
+/// dropped: `segment_count` sums back to the old finding count and `trips` lists every trip.
+struct Stm025Seg<'a> {
+    route_label: &'a str,
+    /// Smallest stop_times row — for deterministic output (map order is random).
+    line: u64,
+    duration_min: u32,
+    duration_max: u32,
+    distance_m: f64,
+    /// Every short segment counted, including a trip passing the same pair twice (loops).
+    segments: usize,
+    trips: Vec<&'a str>,
+    /// Planner example: the shortest segment (ties → smallest trip_id) and its index in the trip.
+    example_trip: &'a str,
+    example_index: usize,
+    example_seconds: u32,
+}
+
 /// STM_061 aggregation: impossible speeds accumulated per (route, direction, distant stop pair).
 ///
 /// The rule produced one finding per trip, which was NOT ENOUGH: the same physical stop pair was
@@ -1411,6 +2029,7 @@ const STM014_TRIP_SAMPLE: usize = 12;
 /// at pair level, exactly like STM_014 segment aggregation.
 struct Stm061Pair<'a> {
     route_label: &'a str,
+    /// Stop sequences of the example trip (see `example_trip`).
     seq_a: u32,
     seq_b: u32,
     threshold: f64,
@@ -1420,6 +2039,99 @@ struct Stm061Pair<'a> {
     speed_min: f64,
     speed_max: f64,
     trips: Vec<&'a str>,
+    /// Planner example: the fastest trip (ties → smallest trip_id), its departure at stop A,
+    /// arrival at stop B and the stops between them.
+    example_trip: &'a str,
+    example_departure: u32,
+    example_arrival: u32,
+    example_between: usize,
+}
+
+/// One trip as `check_speed_and_duration` needs it. Fields are positions in `records.trips`
+/// (`u32::MAX` = none) instead of the values themselves.
+#[derive(Clone, Copy)]
+struct SdTrip {
+    /// Last record with this trip_id: route, service and direction.
+    last: u32,
+    /// Last record with a non-empty trip_headsign.
+    headsign: u32,
+    /// Last record with a non-empty shape_id.
+    shape: u32,
+    route_type: Option<u32>,
+}
+
+/// trip_id → [`SdTrip`], one map. It replaces six maps that each repeated the trip_id key and held
+/// 0.85-0.95 GB on mdb-2014 and mdb-3215 until the check ended (diag runs 2026-12-03). A repeated
+/// trip_id resolves field by field as the six maps did: the last record wins, but an empty headsign
+/// or shape, or an unknown route type, does not overwrite an earlier value.
+struct SdTrips<'a> {
+    records: &'a EntityRecords,
+    by_id: FxHashMap<&'a str, SdTrip>,
+}
+
+impl<'a> SdTrips<'a> {
+    fn build(records: &'a EntityRecords, route_types: &HashMap<&str, u32>) -> Self {
+        let ti = &records.trip_interns;
+        let mut by_id: FxHashMap<&'a str, SdTrip> = FxHashMap::default();
+        by_id.reserve(records.trips.len());
+        for (i, t) in records.trips.iter().enumerate() {
+            let i = i as u32;
+            let e = by_id.entry(t.trip_id.as_str()).or_insert(SdTrip {
+                last: i,
+                headsign: u32::MAX,
+                shape: u32::MAX,
+                route_type: None,
+            });
+            e.last = i;
+            if ti.headsign(t).is_some_and(|h| !h.is_empty()) {
+                e.headsign = i;
+            }
+            if ti.shape_id(t).is_some_and(|s| !s.is_empty()) {
+                e.shape = i;
+            }
+            if let Some(&rt) = route_types.get(ti.route_id(t)) {
+                e.route_type = Some(rt);
+            }
+        }
+        Self { records, by_id }
+    }
+    fn contains(&self, trip_id: &str) -> bool {
+        self.by_id.contains_key(trip_id)
+    }
+    /// Number of distinct trip_ids with a known route type.
+    fn typed_len(&self) -> usize {
+        self.by_id.values().filter(|t| t.route_type.is_some()).count()
+    }
+    fn record(&self, i: u32) -> Option<&'a crate::k2::trips::TripRecord> {
+        self.records.trips.get(i as usize)
+    }
+    fn last(&self, trip_id: &str) -> Option<&'a crate::k2::trips::TripRecord> {
+        self.record(self.by_id.get(trip_id)?.last)
+    }
+    fn route_type(&self, trip_id: &str) -> Option<u32> {
+        self.by_id.get(trip_id)?.route_type
+    }
+    fn route(&self, trip_id: &str) -> Option<&'a str> {
+        self.last(trip_id).map(|t| self.records.trip_interns.route_id(t))
+    }
+    fn service(&self, trip_id: &str) -> Option<&'a str> {
+        self.last(trip_id).map(|t| self.records.trip_interns.service_id(t))
+    }
+    fn direction(&self, trip_id: &str) -> Option<&'static str> {
+        self.last(trip_id).map(|t| match t.direction_id {
+            Some(0) => "0",
+            Some(1) => "1",
+            _ => "-",
+        })
+    }
+    fn headsign(&self, trip_id: &str) -> Option<&'a str> {
+        let t = self.record(self.by_id.get(trip_id)?.headsign)?;
+        self.records.trip_interns.headsign(t)
+    }
+    /// The trip's shape as its number in `trip_interns`.
+    fn shape_idx(&self, trip_id: &str) -> Option<u32> {
+        Some(self.record(self.by_id.get(trip_id)?.shape)?.shape_idx)
+    }
 }
 
 fn check_speed_and_duration<'a>(
@@ -1437,12 +2149,8 @@ fn check_speed_and_duration<'a>(
     let (
         stop_coords,
         stop_name_sd,
-        trip_route_type,
-        trip_to_route,
+        sd_trips,
         route_short_sd,
-        trip_direction,
-        trip_headsign_sd,
-        trip_service,
         ws_route_type,
     ) = {
         let _t = Timer::start("K6::sd::setup");
@@ -1471,29 +2179,16 @@ fn check_speed_and_duration<'a>(
             .filter_map(|r| r.route_type.map(|rt| (r.route_id.as_str(), rt)))
             .collect();
 
-        // trip_id → route_type
-        let mut trip_route_type: FxHashMap<&str, u32> = FxHashMap::default();
-        trip_route_type.reserve(records.trips.len());
-        for t in &records.trips {
-            if let Some(&rt) = route_type_map.get(ti_sd.route_id(t)) {
-                trip_route_type.insert(t.trip_id.as_str(), rt);
-            }
-        }
-
-        // trip_id → route_id
-        let mut trip_to_route: FxHashMap<&str, &str> = FxHashMap::default();
-        trip_to_route.reserve(records.trips.len());
-        for t in &records.trips {
-            trip_to_route.insert(t.trip_id.as_str(), ti_sd.route_id(t));
-        }
+        // trip_id → everything this check needs about the trip, in ONE map (see `SdTrips`).
+        let sd_trips = SdTrips::build(records, &route_type_map);
 
         // Route type is lost ONLY because of a whitespace ID (`mdb-1065`: padded `routes.route_id`
         // made 243 rail routes fall to the bus threshold). The threshold remains calculated from the raw
         // type; this map tests only whether the finding also arises in the trimmed world.
         // It is not built when there is no miss.
         let mut ws_route_type: FxHashMap<&str, (u32, &'static str)> = FxHashMap::default();
-        let stop_times_trip_missing = idx.by_trip.keys().any(|t| !trip_to_route.contains_key(t));
-        if trip_route_type.len() < records.trips.len() || stop_times_trip_missing {
+        let stop_times_trip_missing = idx.by_trip.keys().any(|t| !sd_trips.contains(t));
+        if sd_trips.typed_len() < records.trips.len() || stop_times_trip_missing {
             let mut routes_trimmed: FxHashMap<&str, (u32, bool)> = FxHashMap::default();
             for r in &records.routes {
                 if let Some(rt) = r.route_type {
@@ -1503,7 +2198,7 @@ fn check_speed_and_duration<'a>(
                 }
             }
             for t in &records.trips {
-                if trip_route_type.contains_key(t.trip_id.as_str()) {
+                if sd_trips.route_type(t.trip_id.as_str()).is_some() {
                     continue;
                 }
                 if let Some(&(rt, padded)) = routes_trimmed.get(ti_sd.route_id(t).trim()) {
@@ -1519,7 +2214,7 @@ fn check_speed_and_duration<'a>(
                     .map(|t| (t.trip_id.trim(), t))
                     .collect();
                 for &trip_id in idx.by_trip.keys() {
-                    if trip_to_route.contains_key(trip_id) {
+                    if sd_trips.contains(trip_id) {
                         continue;
                     }
                     let Some(trip) = trips_trimmed.get(trip_id.trim()) else {
@@ -1556,43 +2251,11 @@ fn check_speed_and_duration<'a>(
             })
             .collect();
 
-        // trip_id → direction_id (for display)
-        let mut trip_direction: FxHashMap<&str, &'static str> = FxHashMap::default();
-        trip_direction.reserve(records.trips.len());
-        for t in &records.trips {
-            let dir = match t.direction_id {
-                Some(0) => "0",
-                Some(1) => "1",
-                _ => "-",
-            };
-            trip_direction.insert(t.trip_id.as_str(), dir);
-        }
-
-        // trip_id → service_id
-        let mut trip_service: FxHashMap<&str, &str> = FxHashMap::default();
-        trip_service.reserve(records.trips.len());
-        for t in &records.trips {
-            trip_service.insert(t.trip_id.as_str(), ti_sd.service_id(t));
-        }
-
-        // trip_id → trip_headsign (for display; omitted when empty/missing)
-        let mut trip_headsign_sd: FxHashMap<&str, &str> = FxHashMap::default();
-        trip_headsign_sd.reserve(records.trips.len());
-        for t in &records.trips {
-            if let Some(hs) = ti_sd.headsign(t).filter(|h| !h.is_empty()) {
-                trip_headsign_sd.insert(t.trip_id.as_str(), hs);
-            }
-        }
-
         (
             stop_coords,
             stop_name_sd,
-            trip_route_type,
-            trip_to_route,
+            sd_trips,
             route_short_sd,
-            trip_direction,
-            trip_headsign_sd,
-            trip_service,
             ws_route_type,
         )
     };
@@ -1603,31 +2266,71 @@ fn check_speed_and_duration<'a>(
     // distance (haversine) is calculated here. The old path built a fourth copy and used `sort_unstable`
     // → order was ambiguous for equal `shape_pt_sequence`; the shared index is STABLE-sorted (file
     // order preserved), so this path is now deterministic.
-    let shape_pts_speed = &shape_idx.coords;
-    let (shape_cum_speed, trip_shape_speed) = {
-        let _t = Timer::start("K6::sd::shape_setup");
-        let shape_cum: FxHashMap<&str, Vec<f64>> = shape_pts_speed
-            .iter()
-            .map(|(&sid, pts)| {
-                let mut c = Vec::with_capacity(pts.len());
-                c.push(0.0_f64);
-                for i in 1..pts.len() {
-                    c.push(c[i - 1] + haversine_km(pts[i - 1].0, pts[i - 1].1, pts[i].0, pts[i].1));
+    let shape_pts_speed = shape_idx;
+    // Performance: shape arc-length projection of every (shape_id, stop_id) a trip uses, computed
+    // shape by shape. project_arc_km walks all shape points and needs the shape's cumulative
+    // distances; those are built for one shape at a time and reused, instead of being kept for
+    // every shape (8 B/point, ~0.7 GB on mdb-2014). A stop maps to one coordinate, so each value is
+    // exactly what the former lazy per-segment projection returned.
+    // Keyed by shape and stop NUMBER (`arc_key`), like `coord_at`: the loop below asks for every
+    // stop_times row, and looking the two ids up by name was most of its time on a feed with
+    // 69 million rows.
+    let coord_at: Vec<Option<(f64, f64)>> = idx
+        .k2
+        .stop_intern
+        .iter()
+        .map(|id| stop_coords.get(id.as_str()).copied())
+        .collect();
+    let coord_without_id = stop_coords.get("").copied();
+    let coord_of = |st: &CompactStopTime| -> Option<(f64, f64)> {
+        coord_at.get(st.stop_idx as usize).copied().unwrap_or(coord_without_id)
+    };
+    let arc_key = |shape: u32, stop: u32| (u64::from(shape) << 32) | u64::from(stop);
+    let arc_cache: FxHashMap<u64, f64> = {
+        let _t = Timer::start("K6::sd::arc_cache");
+        let mut trips_by_shape: FxHashMap<&str, (u32, Vec<&[CompactStopTime]>)> =
+            FxHashMap::default();
+        for (&trip_id, stimes) in &idx.by_trip {
+            if stimes.len() < 2 {
+                continue;
+            }
+            if let Some(shape) = sd_trips.shape_idx(trip_id) {
+                let id = ti_sd.shape_ids[shape as usize].as_str();
+                trips_by_shape.entry(id).or_insert_with(|| (shape, Vec::new())).1.push(stimes);
+            }
+        }
+        let mut cache: FxHashMap<u64, f64> = FxHashMap::default();
+        let mut cum: Vec<f64> = Vec::new();
+        // Shape that last projected a stop: the trips of one shape share their stops.
+        let mut done_for: Vec<u32> = vec![u32::MAX; coord_at.len()];
+        for (&sid, pts) in shape_pts_speed.iter() {
+            if pts.len() < 2 {
+                continue;
+            }
+            let Some((shape, trips)) = trips_by_shape.get(sid) else {
+                continue;
+            };
+            cum.clear();
+            cum.push(0.0_f64);
+            for i in 1..pts.len() {
+                cum.push(cum[i - 1] + haversine_km(pts.at(i - 1).0, pts.at(i - 1).1, pts.at(i).0, pts.at(i).1));
+            }
+            for stimes in trips {
+                for st in stimes.iter() {
+                    if let Some(done) = done_for.get_mut(st.stop_idx as usize) {
+                        if std::mem::replace(done, *shape) == *shape {
+                            continue;
+                        }
+                    }
+                    if let Some((lat, lon)) = coord_of(st) {
+                        cache
+                            .entry(arc_key(*shape, st.stop_idx))
+                            .or_insert_with(|| project_arc_km(pts, &cum, lat, lon));
+                    }
                 }
-                (sid, c)
-            })
-            .collect();
-        let trip_shape: FxHashMap<&str, &str> = records
-            .trips
-            .iter()
-            .filter_map(|t| {
-                ti_sd
-                    .shape_id(t)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (t.trip_id.as_str(), s))
-            })
-            .collect();
-        (shape_cum, trip_shape)
+            }
+        }
+        cache
     };
 
     // STM_036: stop_times is not ordered/grouped by trip_id + stop_sequence (MD unsorted_stop_times,
@@ -1663,23 +2366,33 @@ fn check_speed_and_duration<'a>(
     }
     noncontig.sort_by_key(|&(_, lo, _)| lo);
     for (trip_id, lo, hi) in noncontig {
-        notices.push(k6_notice(
+        let mut n = k6_notice(
             ctr, "STM_036", EntityType::Trip,
             Some(trip_id.to_string()), Some(trip_id.to_string()),
             "stop_times.txt", Some(lo as u64), Some("stop_sequence"),
-            Some(format!("line_range={lo}-{hi}")), Some("trip'e göre gruplu".to_string()),
-            format!("'{trip_id}' seferinin stop_times satırları dosyada dağınık (trip_id'ye göre gruplu değil); {lo}–{hi} arasına yayılmış."),
-            "stop_times.txt'i trip_id ve stop_sequence'a göre sıralayın.",
-        ));
+            Some(format!("line_range={lo}-{hi}")), Some("grouped by trip".to_string()),
+            format!("The stop_times rows of trip '{trip_id}' are scattered in the file (not grouped by trip_id); they spread over {lo}–{hi}."),
+            "Sort stop_times.txt by trip_id and stop_sequence.",
+        );
+        // Planner context: the trip's rows are spread over these file lines.
+        n.details = Some(
+            BTreeMap::from([
+                ("line_from".to_string(), lo.to_string()),
+                ("line_to".to_string(), hi.to_string()),
+            ])
+            .into(),
+        );
+        notices.push(n);
     }
 
     // Reusable per-trip coordinate buffer: 1 lookup/stop (windows(2) would mean 2 lookups/pair).
     let mut coords_buf: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut cum_buf: Vec<f64> = Vec::new();
+    // Straight-line distance from stop k to stop k + 1 (0 if one has no coordinates), and the
+    // stop's distance along the trip's shape.
+    let mut leg_buf: Vec<f64> = Vec::new();
+    let mut arc_buf: Vec<Option<f64>> = Vec::new();
 
-    // Performance: memoize shape arc-length projection for (shape_id, stop_id).
-    // project_arc_km walks all shape points; the same (shape, stop) was projected repeatedly across
-    // trips/segments. dist_km output is EXACTLY the same — only repetition is removed.
-    let mut arc_cache: FxHashMap<(&str, &str), f64> = FxHashMap::default();
     // STM_014 aggregation: (route_id, direction, stop_a, stop_b) → segment summary.
     // NO emission inside the loop; emit one by one in sorted order after the loop.
     let mut stm014_segs: FxHashMap<(&str, &str, &str, &str), Stm014Seg<'_>> = FxHashMap::default();
@@ -1688,9 +2401,18 @@ fn check_speed_and_duration<'a>(
     // measures, and neither should scale with trip count.
     let mut stm061_pairs: FxHashMap<(&str, &str, &str, &str), Stm061Pair<'_>> =
         FxHashMap::default();
+    // STM_025 aggregation: same key form as STM_014/STM_061.
+    let mut stm025_segs: FxHashMap<(&str, &str, &str, &str), Stm025Seg<'_>> = FxHashMap::default();
+    // Segments with a duration and a distance, the base of STM_025's share.
+    let mut timed_segments = 0usize;
     // STM_053: collect affected trips within one route into one route-level notice.
     // Detection and threshold are unchanged; only per-trip Quality noise moves into the Analytics summary.
-    let mut stm053_routes: FxHashMap<&str, (usize, usize, &str, u64)> = FxHashMap::default();
+    // The last field is the representative trip's planner context (`stm053_run_details`).
+    #[allow(clippy::type_complexity)]
+    let mut stm053_routes: FxHashMap<
+        &str,
+        (usize, usize, &str, u64, BTreeMap<String, String>),
+    > = FxHashMap::default();
 
     {
         let _t = Timer::start("K6::sd::loop");
@@ -1698,15 +2420,16 @@ fn check_speed_and_duration<'a>(
             if stimes.len() < 2 {
                 continue;
             }
-            let route_type = trip_route_type.get(trip_id).copied().unwrap_or(3);
+            let route_type = sd_trips.route_type(trip_id).unwrap_or(3);
+            let trip_shape = sd_trips.shape_idx(trip_id);
             let threshold = max_speed_kmh(route_type, config);
             let ws_join = ws_route_type
                 .get(trip_id)
                 .map(|&(rt, file)| (max_speed_kmh(rt, config), file));
-            let route = trip_to_route.get(trip_id).copied().unwrap_or(trip_id);
+            let route = sd_trips.route(trip_id).unwrap_or(trip_id);
             let route_label = route_short_sd.get(route).copied().unwrap_or(route);
-            let dir_sd = trip_direction.get(trip_id).copied().unwrap_or("-");
-            let svc_sd = trip_service.get(trip_id).copied().unwrap_or("-");
+            let dir_sd = sd_trips.direction(trip_id).unwrap_or("-");
+            let svc_sd = sd_trips.service(trip_id).unwrap_or("-");
             let dep_str = stimes
                 .first()
                 .and_then(|s| s.departure_time())
@@ -1717,7 +2440,7 @@ fn check_speed_and_duration<'a>(
             let dep_suffix = if dep_str.is_empty() {
                 String::new()
             } else {
-                format!(" {dep_str} kalkışlı")
+                format!(" departing {dep_str}")
             };
 
             // ── STM_007: departure < arrival at the same stop (moved from K2) ─────────────
@@ -1749,9 +2472,9 @@ fn check_speed_and_duration<'a>(
                     "stop_times.txt", Some(st.line as u64), Some("departure_time"),
                     Some(format!("{} < {}", format_hms(dep_s), format_hms(arr_s))),
                     Some(format!(">= {}", format_hms(arr_s))),
-                    format!("'{route_label}' hattı '{trip_id}'{dep_suffix} seferi: {name} durağında (sıra {seq}) kalkış {} < varış {} — kalkış varıştan önce. (yön {dir_sd})",
+                    format!("Route '{route_label}' trip '{trip_id}'{dep_suffix}: at {name} (sequence {seq}) departure {} < arrival {} — departure is before arrival. (direction {dir_sd})",
                         format_hms(dep_s), format_hms(arr_s)),
-                    "stop_times.txt'te kalkış zamanını varış zamanından sonra (veya eşit) ayarlayın.",
+                    "Set departure_time to be equal to or after arrival_time.",
                 );
                     let mut d = std::collections::BTreeMap::new();
                     d.insert("route".to_string(), route_label.to_string());
@@ -1801,7 +2524,7 @@ fn check_speed_and_duration<'a>(
                     let duration_sec = arr - dep;
                     // Separate threshold + Info severity for rail types: a train trip exceeding 24 hours
                     // is legitimate; the signal means "inspect, but do not panic".
-                    let rt = trip_route_type.get(trip_id).copied().unwrap_or(u32::MAX);
+                    let rt = sd_trips.route_type(trip_id).unwrap_or(u32::MAX);
                     let is_rail = is_rail_route_type(rt);
                     let max_sec = max_trip_duration_secs(rt, config);
 
@@ -1817,19 +2540,43 @@ fn check_speed_and_duration<'a>(
                         Some("arrival_time"),
                         Some(format_hms(duration_sec)),
                         Some(format_hms(max_sec)),
-                        format!("'{}' hattının{} seferinin toplam süresi {} — eşik {}.",
+                        format!("Route '{}' trip{} has a total duration of {} — threshold {}.",
                             route,
                             if dep_str.is_empty() { String::new() } else { format!(" {dep_str}") },
                             format_hms(duration_sec), format_hms(max_sec)),
                         // One message: the locale dictionary has ONE remediation key per rule; a conditional variant
                         // cannot be represented with --lang en/ja (see the i18n architecture).
-                        "İlk kalkış ve son varış saatlerini doğrulayın; uzun mesafe tarifelerinde bu süre olağandır, şehir içi hatlarda veri hatası işaretidir.",
+                        "Verify the first departure and last arrival times: this duration is normal for long-distance schedules but signals a data error on urban routes.",
                     );
                         if is_rail {
                             n.severity = gtfs_core::Severity::Bilgi;
                         }
                         if let (Some(first), Some(last)) = (stimes.first(), stimes.last()) {
-                            n.details = Some(trip_span_details(idx, first, last));
+                            let mut d = trip_span_details(idx, first, last);
+                            d.insert("stop_count".to_string(), stimes.len().to_string());
+                            if is_rail {
+                                d.insert("rail".to_string(), "1".to_string());
+                            }
+                            // Where the time goes: the longest step between consecutive timed stops.
+                            // A day rolled over by mistake (23:55 → 47:10) shows up here.
+                            if let Some((a, b, gap)) = longest_timed_gap(stimes) {
+                                d.insert("gap_stop_a".to_string(), idx.stop_id_of(a).to_string());
+                                d.insert("gap_stop_b".to_string(), idx.stop_id_of(b).to_string());
+                                if let Some(seq) = a.stop_sequence() {
+                                    d.insert("gap_a_sequence".to_string(), seq.to_string());
+                                }
+                                if let Some(seq) = b.stop_sequence() {
+                                    d.insert("gap_b_sequence".to_string(), seq.to_string());
+                                }
+                                if let Some(t) = a.departure_time().or(a.arrival_time()) {
+                                    d.insert("gap_from".to_string(), format_hms(hms_to_secs(t)));
+                                }
+                                if let Some(t) = b.arrival_time().or(b.departure_time()) {
+                                    d.insert("gap_to".to_string(), format_hms(hms_to_secs(t)));
+                                }
+                                d.insert("gap_seconds".to_string(), gap.to_string());
+                            }
+                            n.details = Some(d);
                         }
                         notices.push(n);
                     }
@@ -1846,14 +2593,27 @@ fn check_speed_and_duration<'a>(
                         Some("departure_time"),
                         Some(format!("{duration_sec}s")),
                         Some(format!("≥ {}s", config.min_trip_duration_sec)),
-                        format!("'{}' hattının{} seferinin toplam süresi {}sn — eşik {}sn.",
+                        format!("Route '{}' trip{} has a total duration of {}s — threshold {}s.",
                             route,
                             if dep_str.is_empty() { String::new() } else { format!(" {dep_str}") },
                             duration_sec, config.min_trip_duration_sec),
-                        "stop_times zaman değerlerini kontrol edin; sefer gerçekten bu kadar kısa olmamalı.",
+                        "Check stop_times time values; the trip should not be this short.",
                     );
                         if let (Some(first), Some(last)) = (stimes.first(), stimes.last()) {
-                            n.details = Some(trip_span_details(idx, first, last));
+                            let mut d = trip_span_details(idx, first, last);
+                            d.insert("stop_count".to_string(), stimes.len().to_string());
+                            d.insert("duration_seconds".to_string(), duration_sec.to_string());
+                            // Tells a real short shuttle (stops a few hundred metres apart) from
+                            // copied times (stops kilometres apart, all at one minute).
+                            if let (Some((la, lo)), Some((lb, lob))) =
+                                (coord_of(first), coord_of(last))
+                            {
+                                d.insert(
+                                    "distance_meters".to_string(),
+                                    format!("{:.0}", haversine_km(la, lo, lb, lob) * 1000.0),
+                                );
+                            }
+                            n.details = Some(d);
                         }
                         notices.push(n);
                     }
@@ -1862,15 +2622,20 @@ fn check_speed_and_duration<'a>(
 
             let mut same_run = 1usize;
             let mut max_same_run = 1usize;
+            // Index of the last row of the first longest run (planner context only).
+            let mut max_run_end = 0usize;
             let mut previous_time: Option<u32> = None;
-            for st in stimes.iter() {
+            for (i, st) in stimes.iter().enumerate() {
                 let event_time = st
                     .arrival_time()
                     .or_else(|| st.departure_time())
                     .map(hms_to_secs);
                 if event_time.is_some() && event_time == previous_time {
                     same_run += 1;
-                    max_same_run = max_same_run.max(same_run);
+                    if same_run > max_same_run {
+                        max_same_run = same_run;
+                        max_run_end = i;
+                    }
                 } else {
                     same_run = 1;
                 }
@@ -1878,15 +2643,26 @@ fn check_speed_and_duration<'a>(
             }
             if max_same_run >= 3 {
                 let first_line = stimes.first().map(|s| s.line as u64).unwrap_or(0);
-                let entry = stm053_routes.entry(route).or_insert((0, 0, trip_id, first_line));
+                let entry = stm053_routes
+                    .entry(route)
+                    .or_insert_with(|| (0, 0, trip_id, first_line, BTreeMap::new()));
                 entry.0 = entry.0.max(max_same_run);
                 entry.1 += 1;
                 // Representative = trip with the fewest rows. `by_trip` is an FxHashMap and FxHash
                 // depends on `usize` width: the "first seen" trip differed between 64-bit native and
                 // 32-bit WASM (same feed, different line/example_trip).
-                if (first_line == 0, first_line, trip_id) < (entry.3 == 0, entry.3, entry.2) {
+                if entry.4.is_empty()
+                    || (first_line == 0, first_line, trip_id) < (entry.3 == 0, entry.3, entry.2)
+                {
                     entry.2 = trip_id;
                     entry.3 = first_line;
+                    entry.4 = stm053_run_details(
+                        idx,
+                        stimes,
+                        trip_id,
+                        max_run_end + 1 - max_same_run,
+                        max_same_run,
+                    );
                 }
             }
 
@@ -1917,16 +2693,22 @@ fn check_speed_and_duration<'a>(
                             .get(idx.stop_id_of(st))
                             .copied()
                             .unwrap_or(idx.stop_id_of(st));
-                        let headsign = trip_headsign_sd.get(trip_id).copied().unwrap_or("");
+                        let headsign = sd_trips.headsign(trip_id).unwrap_or("");
                         let hs_sep = if headsign.is_empty() { "" } else { ", " };
+                        // One value, so the message template has no adjacent holes (issue #201).
+                        let dir_info = if headsign.is_empty() {
+                            dir_sd.to_string()
+                        } else {
+                            format!("{dir_sd}, {headsign}")
+                        };
                         let mut n = k6_notice(
                         ctr, "STM_008", EntityType::Trip,
                         Some(trip_id.to_string()), Some(trip_id.to_string()),
                         "stop_times.txt", Some(st.line as u64), Some("arrival_time"),
                         Some(format!("{arr_hms} < {dep_hms}")),
                         Some(format!(">= {dep_hms}")),
-                        format!("'{route_label}' hattı '{trip_id}'{dep_suffix} seferi: {name_a} durağından (sıra {seq_a}) kalkış {dep_hms}, {name_b} durağına (sıra {seq_b}) varış {arr_hms} — varış kalkıştan önce, zaman geriye gidiyor. (yön {dir_sd}{hs_sep}{headsign})"),
-                        "stop_times.txt zaman değerlerini gözden geçirin; seferler boyunca zamanlar monoton artmalıdır.",
+                        format!("Route '{route_label}' trip '{trip_id}'{dep_suffix}: departure {dep_hms} from {name_a} (sequence {seq_a}), arrival {arr_hms} at {name_b} (sequence {seq_b}) — arrival is before departure, time goes backwards. (direction {dir_info})"),
+                        "Review stop_times.txt time values; times must increase monotonically across trips.",
                     );
                         let mut d = std::collections::BTreeMap::new();
                         d.insert(
@@ -1970,11 +2752,13 @@ fn check_speed_and_duration<'a>(
             // ── STM_014 / OPR_008: speed anomaly ─────────────────────────────────
             // Per-trip coordinate buffer: query each stop once.
             coords_buf.clear();
-            coords_buf.extend(
-                stimes
-                    .iter()
-                    .map(|s| stop_coords.get(idx.stop_id_of(s)).copied()),
-            );
+            coords_buf.extend(stimes.iter().map(coord_of));
+            arc_buf.clear();
+            if let Some(shape) = trip_shape {
+                arc_buf.extend(
+                    stimes.iter().map(|s| arc_cache.get(&arc_key(shape, s.stop_idx)).copied()),
+                );
+            }
 
             // ── STM_061: impossible speed between a NON-CONSECUTIVE distant stop pair ────
             //
@@ -1988,34 +2772,43 @@ fn check_speed_and_duration<'a>(
             // measure — when neighboring distance is measured along the (long) shape, speed comes out low.
             // In run-32197267205, **20 feeds** produce distant-pair findings and NO neighboring findings (#168).
             //
+            // 📏 DISTANCE = the stop-to-stop path: the sum of straight-line legs between consecutive
+            // stops from i to j (MobilityData's `distanceToEndIdx`, 2026-11-13). The bird's-eye distance
+            // between the two endpoints undercounts on any winding route. A stop without coordinates
+            // contributes a zero leg, which can only lower the speed (no false positive).
+            //
             // ⚡ PERF: the naive form is O(n²) per trip; in VBB, 282k trips × ~22 stops is ~68M pairs.
-            // The bound here is NOT APPROXIMATE, but EXACT: `bbox_diag_km` is the MAXIMUM possible bird's-eye
-            // distance between two stops in the trip, so once `threshold * Δt >= bbox_diag_km`, no later `j`
-            // CAN violate the rule and the loop breaks. No finding is lost.
+            // The bound is EXACT: the path from i to any later j is at most `total - cum[i]`, so once
+            // `threshold * Δt >= total - cum[i]`, no later `j` CAN violate the rule and the loop breaks.
             {
-                let mut lo_lat = f64::INFINITY;
-                let mut hi_lat = f64::NEG_INFINITY;
-                let mut lo_lon = f64::INFINITY;
-                let mut hi_lon = f64::NEG_INFINITY;
-                for c in coords_buf.iter().flatten() {
-                    lo_lat = lo_lat.min(c.0);
-                    hi_lat = hi_lat.max(c.0);
-                    lo_lon = lo_lon.min(c.1);
-                    hi_lon = hi_lon.max(c.1);
+                cum_buf.clear();
+                cum_buf.push(0.0);
+                leg_buf.clear();
+                for k in 1..coords_buf.len() {
+                    let leg = match (coords_buf[k - 1], coords_buf[k]) {
+                        (Some((a1, o1)), Some((a2, o2))) => haversine_km(a1, o1, a2, o2),
+                        _ => 0.0,
+                    };
+                    leg_buf.push(leg);
+                    cum_buf.push(cum_buf[k - 1] + leg);
                 }
-                if lo_lat.is_finite() {
-                    let bbox_diag_km = haversine_km(lo_lat, lo_lon, hi_lat, hi_lon);
+                let total_km = cum_buf.last().copied().unwrap_or(0.0);
+                {
                     // The 10 km "distant" definition matches MobilityData; pairs below it
                     // belong to the neighboring-stop check and are measured there already.
-                    if bbox_diag_km > FAR_STOP_MIN_KM {
+                    if total_km > FAR_STOP_MIN_KM {
                         let mut worst: Option<(f64, f64, usize, usize)> = None;
                         for i in 0..stimes.len() {
-                            let Some((la1, lo1)) = coords_buf[i] else {
+                            if coords_buf[i].is_none() {
                                 continue;
-                            };
+                            }
                             let Some(dep) = stimes[i].departure_time().map(hms_to_secs) else {
                                 continue;
                             };
+                            let remaining_km = total_km - cum_buf[i];
+                            if remaining_km <= FAR_STOP_MIN_KM {
+                                break;
+                            }
                             for j in (i + 2)..stimes.len() {
                                 let Some(arr) = stimes[j].arrival_time().map(hms_to_secs) else {
                                     continue;
@@ -2025,13 +2818,13 @@ fn check_speed_and_duration<'a>(
                                 }
                                 let dt_h = (arr - dep) as f64 / 3600.0;
                                 // HARD BOUND: no later pair can violate the rule.
-                                if threshold * dt_h >= bbox_diag_km {
+                                if threshold * dt_h >= remaining_km {
                                     break;
                                 }
-                                let Some((la2, lo2)) = coords_buf[j] else {
+                                if coords_buf[j].is_none() {
                                     continue;
-                                };
-                                let dist_km = haversine_km(la1, lo1, la2, lo2);
+                                }
+                                let dist_km = cum_buf[j] - cum_buf[i];
                                 if dist_km <= FAR_STOP_MIN_KM {
                                     continue;
                                 }
@@ -2044,6 +2837,9 @@ fn check_speed_and_duration<'a>(
                         // Select the worst pair per trip, but DEFER EMISSION: reporting the same physical
                         // pair once per trip would scale findings with timetable frequency, not defect size.
                         if let Some((speed, dist_km, i, j)) = worst {
+                            let departure =
+                                stimes[i].departure_time().map(hms_to_secs).unwrap_or(0);
+                            let arrival = stimes[j].arrival_time().map(hms_to_secs).unwrap_or(0);
                             let pair = stm061_pairs
                                 .entry((
                                     route,
@@ -2061,7 +2857,24 @@ fn check_speed_and_duration<'a>(
                                     speed_min: speed,
                                     speed_max: speed,
                                     trips: Vec::new(),
+                                    example_trip: trip_id,
+                                    example_departure: departure,
+                                    example_arrival: arrival,
+                                    example_between: j - i - 1,
                                 });
+                            // `by_trip` order differs between native and WASM: the example is
+                            // the fastest trip, ties broken by trip_id. Its stop sequences go
+                            // with its times, so the card never mixes two trips' rows.
+                            if speed > pair.speed_max
+                                || (speed == pair.speed_max && trip_id < pair.example_trip)
+                            {
+                                pair.seq_a = stimes[i].stop_sequence().unwrap_or(0);
+                                pair.seq_b = stimes[j].stop_sequence().unwrap_or(0);
+                                pair.example_trip = trip_id;
+                                pair.example_departure = departure;
+                                pair.example_arrival = arrival;
+                                pair.example_between = j - i - 1;
+                            }
                             pair.speed_min = pair.speed_min.min(speed);
                             pair.speed_max = pair.speed_max.max(speed);
                             pair.line = pair.line.min(stimes[j].line as u64);
@@ -2079,7 +2892,34 @@ fn check_speed_and_duration<'a>(
             // Stop-ID pairs for all bad segments — each is drawn as a red line on the UI map.
             let mut bad_seg_stops: Vec<(SmolStr, SmolStr)> = Vec::new();
             // STM_020: the longest zero-travel-time segment per trip.
-            let mut worst_zero_seg: Option<(f64, u64, SmolStr, SmolStr, u32, u32)> = None;
+            let mut worst_zero_seg: Option<ZeroTravelSegment> = None;
+            let zero_travel_segment = |a_index: usize, b_index: usize, distance_km: f64| {
+                let a = &stimes[a_index];
+                let b = &stimes[b_index];
+                ZeroTravelSegment {
+                    distance_km,
+                    line: b.line as u64,
+                    stop_a: SmolStr::from(idx.stop_id_of(a)),
+                    stop_b: SmolStr::from(idx.stop_id_of(b)),
+                    sequence_a: a.stop_sequence().unwrap_or(0),
+                    sequence_b: b.stop_sequence().unwrap_or(0),
+                    section_start_secs: a
+                        .departure_time()
+                        .or(a.arrival_time())
+                        .map(hms_to_secs)
+                        .unwrap_or(0),
+                    section_end_secs: b
+                        .arrival_time()
+                        .or(b.departure_time())
+                        .map(hms_to_secs)
+                        .unwrap_or(0),
+                    stop_a_arrival_secs: a.arrival_time().map(hms_to_secs),
+                    stop_a_departure_secs: a.departure_time().map(hms_to_secs),
+                    stop_b_arrival_secs: b.arrival_time().map(hms_to_secs),
+                    stop_b_departure_secs: b.departure_time().map(hms_to_secs),
+                    intermediate_stop_count: b_index.saturating_sub(a_index + 1),
+                }
+            };
 
             for i in 0..stimes.len() - 1 {
                 let a = &stimes[i];
@@ -2118,10 +2958,10 @@ fn check_speed_and_duration<'a>(
                             "stop_times.txt", Some(b.line as u64), Some("arrival_time"),
                             Some(format!("duration=0s; distance={dist_km:.1}km")),
                             Some(format!("< {impossible_km:.1} km (within the same minute)")),
-                            format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arası geçiş süresi sıfır ama mesafe {dist_km:.1} km — aynı dakika içinde kapatılamaz (≥ {:.0} km/h gerekirdi, eşik {threshold:.0} km/h).",
+                            format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{}: zero travel time but a distance of {dist_km:.1} km — it cannot be covered within the same minute (≥ {:.0} km/h would be needed, threshold {threshold:.0} km/h).",
                                 a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0),
                                 dist_km * 60.0),
-                            "stop_times.txt zaman değerlerini doğrulayın; iki durak aynı dakikaya yazılmış ama aralarındaki mesafe bir dakikada alınamaz.",
+                            "Check the stop_times.txt times; two stops share the same minute but are too far apart to be covered in one minute.",
                         );
                             let mut details = stm012_details(
                                 idx.stop_id_of(a),
@@ -2154,16 +2994,11 @@ fn check_speed_and_duration<'a>(
                         continue;
                     }
                     if dist_km > 0.2 {
-                        let is_worse = worst_zero_seg.as_ref().is_none_or(|&(d, ..)| dist_km > d);
+                        let is_worse = worst_zero_seg
+                            .as_ref()
+                            .is_none_or(|segment| dist_km > segment.distance_km);
                         if is_worse {
-                            worst_zero_seg = Some((
-                                dist_km,
-                                b.line as u64,
-                                SmolStr::from(idx.stop_id_of(a)),
-                                SmolStr::from(idx.stop_id_of(b)),
-                                a.stop_sequence().unwrap_or(0),
-                                b.stop_sequence().unwrap_or(0),
-                            ));
+                            worst_zero_seg = Some(zero_travel_segment(i, i + 1, dist_km));
                         }
                     }
                     continue;
@@ -2179,27 +3014,16 @@ fn check_speed_and_duration<'a>(
                 // Distance: shape polyline projection when available, or Haversine fallback.
                 // Skip projection for rail (metro/train) trips: straight/tunnel routes are
                 // represented adequately by Haversine; winding shapes can produce false positives.
-                let (c1, c2) = match (coords_buf[i], coords_buf[i + 1]) {
-                    (Some(c1), Some(c2)) => (c1, c2),
-                    _ => continue,
-                };
-                let haver_km = haversine_km(c1.0, c1.1, c2.0, c2.1);
-                let dist_km = trip_shape_speed
-                    .get(trip_id)
-                    .and_then(|&sid| {
-                        let pts = shape_pts_speed.get(sid)?;
-                        let cum = shape_cum_speed.get(sid)?;
-                        if pts.len() < 2 {
-                            return None;
-                        }
-                        // (sid, stop_id) → arc cache: avoids repeated projection across trips/segments
-                        // using the same shape. The result is deterministic because stop_id maps to one coordinate.
-                        let arc_a = *arc_cache
-                            .entry((sid, idx.stop_id_of(a)))
-                            .or_insert_with(|| project_arc_km(pts, cum, c1.0, c1.1));
-                        let arc_b = *arc_cache
-                            .entry((sid, idx.stop_id_of(b)))
-                            .or_insert_with(|| project_arc_km(pts, cum, c2.0, c2.1));
+                if coords_buf[i].is_none() || coords_buf[i + 1].is_none() {
+                    continue;
+                }
+                let haver_km = leg_buf[i];
+                let dist_km = trip_shape
+                    .and_then(|_| {
+                        // Precomputed above for every stop with coordinates on a shape of >= 2
+                        // points; a missing entry is exactly the former "no projection" case.
+                        let arc_a = arc_buf[i]?;
+                        let arc_b = arc_buf[i + 1]?;
                         let d = (arc_b - arc_a).abs();
                         if d > 1e-6 {
                             Some(d)
@@ -2224,16 +3048,27 @@ fn check_speed_and_duration<'a>(
                 if dist_km < 1e-6 {
                     if idx.stop_id_of(a) == idx.stop_id_of(b) {
                         // STM_035: the same stop appears twice consecutively (terminal/circular route).
-                        notices.push(k6_notice(
+                        let mut n035 = k6_notice(
                         ctr, "STM_035", EntityType::Trip,
                         Some(trip_id.to_string()), Some(trip_id.to_string()),
                         "stop_times.txt", Some(b.line as u64), Some("stop_id"),
                         Some(idx.stop_id_of(a).to_string()),
                         None,
-                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arasında aynı durak ({}) ardışık iki kez ziyaret ediliyor.",
+                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{}: the same stop ({}) is visited twice in a row.",
                             a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0), idx.stop_id_of(a)),
-                        "Terminal veya döngü hattıysa beklenen bir durumdur. Değilse stop_times.txt'teki yinelenen satırı kaldırın.",
-                    ));
+                        "Expected for terminal or loop routes. Otherwise, remove the duplicate row in stop_times.txt.",
+                    );
+                        // Planner context: the two rows of the repeated stop with their sequence and
+                        // times, and the stops before and after them.
+                        let mut d = BTreeMap::new();
+                        d.insert("stop_id".to_string(), idx.stop_id_of(a).to_string());
+                        // Grouping key with stop_id: the route whose stop pattern repeats the stop.
+                        if let Some(route_id) = sd_trips.route(trip_id) {
+                            d.insert("route_id".to_string(), route_id.to_string());
+                        }
+                        add_segment_context(&mut d, idx, stimes, i);
+                        n035.details = Some(d.into());
+                        notices.push(n035);
                     } else {
                         // STM_021: different stop_ids at the same coordinates — a real data error.
                         let mut n = k6_notice(
@@ -2242,35 +3077,51 @@ fn check_speed_and_duration<'a>(
                         "stop_times.txt", Some(b.line as u64), Some("stop_id"),
                         Some(format!("{} → {}", idx.stop_id_of(a), idx.stop_id_of(b))),
                         Some("> 0 m".to_string()),
-                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arası mesafe 0: '{}' ve '{}' farklı duraklar ama aynı koordinatta.",
+                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{}: distance 0: '{}' and '{}' are different stops at the same coordinate.",
                             a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0), idx.stop_id_of(a), idx.stop_id_of(b)),
-                        "stops.txt'te durak koordinatlarını doğrulayın; ardışık farklı duraklar aynı konumda olmamalıdır.",
+                        "Verify stop coordinates in stops.txt; consecutive distinct stops should not be at the same location.",
                     );
                         let mut d = std::collections::BTreeMap::new();
                         d.insert("stop_a".to_string(), idx.stop_id_of(a).to_string());
                         d.insert("stop_b".to_string(), idx.stop_id_of(b).to_string());
+                        add_segment_context(&mut d, idx, stimes, i);
                         n.details = Some(d.into());
                         notices.push(n);
                     }
                     continue;
                 }
 
+                timed_segments += 1;
                 // STM_025: <10s is not an error by itself; speed rules assess physical consistency.
+                // Emission is deferred: one notice per (route, direction, stop pair).
                 if dt_sec < 10 {
-                    let mut n025 = k6_notice(
-                    ctr, "STM_025", EntityType::Trip,
-                    Some(trip_id.to_string()), Some(trip_id.to_string()),
-                    "stop_times.txt", Some(b.line as u64), Some("arrival_time"),
-                    Some(format!("{dt_sec}s")), Some("inceleyin".to_string()),
-                    format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arası planlı süre {dt_sec}s — kısa zamanlama sinyali.",
-                        a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0)),
-                    "Bu süre bilinçliyse işlem gerekmez; değilse stop_times.txt zaman değerlerini kontrol edin.",
-                );
-                    let mut d = std::collections::BTreeMap::new();
-                    d.insert("stop_a".to_string(), idx.stop_id_of(a).to_string());
-                    d.insert("stop_b".to_string(), idx.stop_id_of(b).to_string());
-                    n025.details = Some(d.into());
-                    notices.push(n025);
+                    let dt = dt_sec;
+                    let seg = stm025_segs
+                        .entry((route, dir_sd, idx.stop_id_of(a), idx.stop_id_of(b)))
+                        .or_insert_with(|| Stm025Seg {
+                            route_label,
+                            line: b.line as u64,
+                            duration_min: dt,
+                            duration_max: dt,
+                            distance_m: haver_km * 1000.0,
+                            segments: 0,
+                            trips: Vec::new(),
+                            example_trip: trip_id,
+                            example_index: i,
+                            example_seconds: dt,
+                        });
+                    if dt < seg.example_seconds
+                        || (dt == seg.example_seconds && trip_id < seg.example_trip)
+                    {
+                        seg.example_trip = trip_id;
+                        seg.example_index = i;
+                        seg.example_seconds = dt;
+                    }
+                    seg.duration_min = seg.duration_min.min(dt);
+                    seg.duration_max = seg.duration_max.max(dt);
+                    seg.line = seg.line.min(b.line as u64);
+                    seg.segments += 1;
+                    seg.trips.push(trip_id);
                 }
 
                 // STM_026: the distance between stops is too long — because shape arc projection can be wrong,
@@ -2287,13 +3138,21 @@ fn check_speed_and_duration<'a>(
                     Some(trip_id.to_string()), Some(trip_id.to_string()),
                     "stop_times.txt", Some(b.line as u64), Some("stop_id"),
                     Some(format!("{dist_km:.1} km")), Some(format!("<= {stm026_threshold:.0} km")),
-                    format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arası mesafe {dist_km:.1} km.",
+                    format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{}: distance {dist_km:.1} km.",
                         a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0)),
-                    "stops.txt koordinatlarını ve stop_times.txt sırasını doğrulayın.",
+                    "Verify stops.txt coordinates and stop_times.txt sequence.",
                 );
                     let mut d = std::collections::BTreeMap::new();
                     d.insert("stop_a".to_string(), idx.stop_id_of(a).to_string());
                     d.insert("stop_b".to_string(), idx.stop_id_of(b).to_string());
+                    // The decision uses the straight-line distance; carry it (observed_value
+                    // keeps the projected distance it always had).
+                    d.insert(
+                        "distance_meters".to_string(),
+                        format!("{:.0}", haver_km * 1000.0),
+                    );
+                    d.insert("threshold_km".to_string(), format!("{stm026_threshold:.0}"));
+                    add_segment_context(&mut d, idx, stimes, i);
                     n026.details = Some(d.into());
                     notices.push(n026);
                 }
@@ -2312,9 +3171,9 @@ fn check_speed_and_duration<'a>(
                     Some(trip_id.to_string()), Some(trip_id.to_string()),
                     "stop_times.txt", Some(b.line as u64), Some("arrival_time"),
                     Some(format!("{hav_speed:.0} km/h")), Some("<= 700 km/h".to_string()),
-                    format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{} arası hız {hav_speed:.0} km/h (kuş uçuşu alt sınır) — fiziksel olarak imkansız.",
+                    format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {}-{}: speed {hav_speed:.0} km/h (straight-line lower bound) — physically impossible.",
                         a.stop_sequence().unwrap_or(0), b.stop_sequence().unwrap_or(0)),
-                    "stop_times.txt zaman ve stops.txt koordinat verilerini doğrulayın.",
+                    "Check the stop_times.txt times and the stops.txt coordinates.",
                 );
                     let mut details = stm012_details(
                         idx.stop_id_of(a),
@@ -2444,19 +3303,14 @@ fn check_speed_and_duration<'a>(
                         && b.arrival_time().or(b.departure_time()).map(|(_, _, s)| s) == Some(0);
                     if whole && direct_km >= threshold / 60.0 {
                         // Lower speed bound: assume that one full minute elapsed (for OPR_008's maximum speed).
-                        Some((format!("{direct_km:.1} km / 0 dk"), direct_km * 60.0))
+                        Some((format!("{direct_km:.1} km / 0 min"), direct_km * 60.0))
                     } else {
                         if direct_km > 0.2
-                            && worst_zero_seg.as_ref().is_none_or(|&(d, ..)| direct_km > d)
+                            && worst_zero_seg
+                                .as_ref()
+                                .is_none_or(|segment| direct_km > segment.distance_km)
                         {
-                            worst_zero_seg = Some((
-                                direct_km,
-                                b.line as u64,
-                                SmolStr::from(idx.stop_id_of(a)),
-                                SmolStr::from(idx.stop_id_of(b)),
-                                seq_a,
-                                seq_b,
-                            ));
+                            worst_zero_seg = Some(zero_travel_segment(p, j, direct_km));
                         }
                         None
                     }
@@ -2470,8 +3324,8 @@ fn check_speed_and_duration<'a>(
                         Some(trip_id.to_string()), Some(trip_id.to_string()),
                         "stop_times.txt", Some(b.line as u64), Some("arrival_time"),
                         Some(observed.clone()), Some("<= 700 km/h".to_string()),
-                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {seq_a}-{seq_b} arası (aradaki duraklar saatsiz) {observed} — fiziksel olarak imkansız."),
-                        "stop_times.txt zaman ve stops.txt koordinat verilerini doğrulayın.",
+                        format!("trip_id '{trip_id}'{dep_suffix} stop_sequence {seq_a}-{seq_b} (stops between have no times): {observed} — physically impossible."),
+                        "Check the stop_times.txt times and the stops.txt coordinates.",
                     );
                     let mut details = stm012_details(
                         idx.stop_id_of(a),
@@ -2562,10 +3416,9 @@ fn check_speed_and_duration<'a>(
                 Some(format!("{trip_max_speed:.1} km/h")),
                 Some(format!("≤ {threshold:.0} km/h")),
                 format!(
-                    "'{route_label}' kodlu hattın {dir_sd} yönünde {svc_sd} çalışma takviminde \
-                    '{trip_id}'{dep_suffix} seferindeki {trip_bad_seg_count} bozuk segmentte en yüksek hız {trip_max_speed:.1} km/h — eşik {threshold:.0} km/h.",
+                    "Route '{route_label}' direction {dir_sd}, calendar {svc_sd}, trip '{trip_id}'{dep_suffix}: highest speed over {trip_bad_seg_count} bad segments is {trip_max_speed:.1} km/h — threshold {threshold:.0} km/h.",
                 ),
-                "stop_times zaman ve koordinat verilerini kontrol edin.",
+                "Check stop_times timing and coordinate data.",
             );
                 // All bad segment pairs → each is a red polyline in the UI.
                 // Also put the departure time (when present) in details → available to the EN/JA message template.
@@ -2595,7 +3448,7 @@ fn check_speed_and_duration<'a>(
             }
 
             // STM_020: longest zero-travel-time segment per trip (one notice per trip).
-            if let Some((dist_km, line, stop_a, stop_b, seq_a, seq_b)) = worst_zero_seg {
+            if let Some(segment) = worst_zero_seg {
                 let mut n = k6_notice(
                 ctr,
                 "STM_020",
@@ -2603,26 +3456,60 @@ fn check_speed_and_duration<'a>(
                 Some(trip_id.to_string()),
                 Some(trip_id.to_string()),
                 "stop_times.txt",
-                Some(line),
+                Some(segment.line),
                 Some("arrival_time"),
-                Some(format!("duration=0s; distance={:.0}m", dist_km * 1000.0)),
+                Some(format!(
+                    "duration=0s; distance={:.0}m",
+                    segment.distance_km * 1000.0
+                )),
                 Some("> 0s".to_string()),
                 format!(
-                    "'{}' hattının{} seferinde {}. ve {}. duraklar arası {:.0}m mesafe var ama geçiş süresi 0 girilmiş.",
+                    "Route '{}' trip{} has, between stops {} and {}, a distance of {:.0}m but a travel time of 0.",
                     route,
                     if dep_str.is_empty() { String::new() } else { format!(" {dep_str}") },
-                    seq_a, seq_b, dist_km * 1000.0,
+                    segment.sequence_a, segment.sequence_b, segment.distance_km * 1000.0,
                 ),
-                "Kalkış/varış zamanlarını doğrulayın; ardışık duraklar arasında geçiş süresi sıfır olamaz.",
+                "Verify departure/arrival times; travel time between consecutive stops cannot be zero.",
             );
-                n.details = Some(
-                    [
-                        ("stop_a".to_string(), stop_a.to_string()),
-                        ("stop_b".to_string(), stop_b.to_string()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
+                let mut details = BTreeMap::from([
+                    ("stop_a".to_string(), segment.stop_a.to_string()),
+                    ("stop_b".to_string(), segment.stop_b.to_string()),
+                    (
+                        "stop_a_sequence".to_string(),
+                        segment.sequence_a.to_string(),
+                    ),
+                    (
+                        "stop_b_sequence".to_string(),
+                        segment.sequence_b.to_string(),
+                    ),
+                    (
+                        "section_start_time".to_string(),
+                        format_hms(segment.section_start_secs),
+                    ),
+                    (
+                        "section_end_time".to_string(),
+                        format_hms(segment.section_end_secs),
+                    ),
+                    (
+                        "distance_meters".to_string(),
+                        format!("{:.0}", segment.distance_km * 1000.0),
+                    ),
+                    (
+                        "intermediate_stop_count".to_string(),
+                        segment.intermediate_stop_count.to_string(),
+                    ),
+                ]);
+                for (key, value) in [
+                    ("stop_a_arrival", segment.stop_a_arrival_secs),
+                    ("stop_a_departure", segment.stop_a_departure_secs),
+                    ("stop_b_arrival", segment.stop_b_arrival_secs),
+                    ("stop_b_departure", segment.stop_b_departure_secs),
+                ] {
+                    if let Some(value) = value {
+                        details.insert(key.to_string(), format_hms(value));
+                    }
+                }
+                n.details = Some(details.into());
                 notices.push(n);
             }
         }
@@ -2631,8 +3518,8 @@ fn check_speed_and_duration<'a>(
     let mut stm053_keys: Vec<&str> = stm053_routes.keys().copied().collect();
     stm053_keys.sort_unstable();
     for route in stm053_keys {
-        let &(max_same_run, affected_trips, example_trip, line) = &stm053_routes[route];
-        notices.push(k6_notice(
+        let (max_same_run, affected_trips, example_trip, line, ref details) = stm053_routes[route];
+        let mut n = k6_notice(
             ctr,
             "STM_053",
             EntityType::Route,
@@ -2649,10 +3536,12 @@ fn check_speed_and_duration<'a>(
             )),
             Some("no route-level repeated-time pattern".to_string()),
             format!(
-                "route_id '{route}' içinde {affected_trips} seferde ardışık duraklar aynı zaman değerini kullanıyor (en uzun seri: {max_same_run}; örnek: '{example_trip}')."
+                "In route_id '{route}', {affected_trips} trips use the same time value at consecutive stops (longest run: {max_same_run}; example: '{example_trip}')."
             ),
-            "Ardışık stop_times zamanlarını doğrulayın; gerçek bekleme ise zamanları açıklayıcı biçimde düzenleyin.",
-        ));
+            "Check the consecutive stop_times values; if the wait is real, write the times so they show it.",
+        );
+        n.details = Some(details.clone().into());
+        notices.push(n);
     }
 
     // ── STM_014: emit accumulated segments individually ─────────────────────
@@ -2691,15 +3580,12 @@ fn check_speed_and_duration<'a>(
             };
             let msg = if n_trips == 1 {
                 format!(
-                    "'{route_label}' kodlu hattın {dir} yönünde '{}' seferinde durak sırası {seq_a}-{seq_b} \
-                    arası hız {speed_max:.1} km/h — eşik {threshold:.0} km/h.",
+                    "Route '{route_label}' direction {dir}, trip '{}': speed between stop sequence {seq_a}-{seq_b} is {speed_max:.1} km/h — threshold {threshold:.0} km/h.",
                     trips[0]
                 )
             } else {
                 format!(
-                    "'{route_label}' kodlu hattın {dir} yönünde durak sırası {seq_a}-{seq_b} arası hız eşiği \
-                    {n_trips} seferde aşılıyor — {speed_min:.1}-{speed_max:.1} km/h, eşik {threshold:.0} km/h. \
-                    Tek segment, tek kök neden: seferler ayrı ayrı listelenmez."
+                    "Route '{route_label}' direction {dir}: the speed threshold between stop sequence {seq_a}-{seq_b} is exceeded on {n_trips} trips — {speed_min:.1}-{speed_max:.1} km/h, threshold {threshold:.0} km/h. One segment, one root cause: trips are not listed one by one."
                 )
             };
             let mut n = k6_notice(
@@ -2717,7 +3603,7 @@ fn check_speed_and_duration<'a>(
                 Some(observed),
                 Some(format!("≤ {threshold:.0} km/h")),
                 msg,
-                "Zaman damgalarını veya durak koordinatlarını doğrulayın; ardışık stop_times arasındaki hız eşiği aşıyor.",
+                "Verify timestamps or stop coordinates; the speed between consecutive stop_times exceeds the threshold.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("stop_a".to_string(), stop_a.to_string());
@@ -2743,7 +3629,7 @@ fn check_speed_and_duration<'a>(
                 .iter()
                 .find_map(|trip_id| idx.by_trip.get(trip_id).map(|stops| (*trip_id, *stops)));
             if let Some((sample_trip_id, stops)) = sample_trip {
-                if let Some(service_id) = trip_service.get(sample_trip_id).filter(|id| !id.is_empty()) {
+                if let Some(service_id) = sd_trips.service(sample_trip_id).filter(|id| !id.is_empty()) {
                     d.insert("sample_service_id".to_string(), (*service_id).to_string());
                 }
                 if let Some(departure) = idx.trip_first_dep.get(sample_trip_id) {
@@ -2790,6 +3676,192 @@ fn check_speed_and_duration<'a>(
         }
     }
 
+    // ── STM_012 / STM_026: one finding per (route, direction, stop pair) ────
+    // The same impossible segment repeats on every trip of a route that passes the two stops (one
+    // wrong coordinate or time pattern): corpus run 43302993350 had 422,303 STM_012 notices in one
+    // feed. The trip findings are grouped by stop pair as STM_025 is (2026-11-18): the first trip's
+    // finding is kept with all its context and identity, and it carries the group's trip count,
+    // segment count, every trip and `instance_count` (the score counts the segments, so it does not
+    // change). Its message is the first trip's, so every language still translates it.
+    // STM_026 (excessive distance between stops, 107,000 notices in one feed) has the same shape
+    // and is grouped the same way, per rule.
+    {
+        let _t = Timer::start("K6::sd::stm012_group");
+        type GroupKey = (&'static str, String, String, String, String);
+        let mut group_of: FxHashMap<GroupKey, usize> = FxHashMap::default();
+        let mut groups: Vec<Vec<usize>> = Vec::new(); // members, in emission order
+        for (i, n) in notices.iter().enumerate() {
+            let rule: &'static str = match n.rule_id.as_str() {
+                "STM_012" => "STM_012",
+                "STM_026" => "STM_026",
+                _ => continue,
+            };
+            let trip = n.entity_id.as_deref().unwrap_or("");
+            let detail = |k: &str| {
+                n.details
+                    .as_ref()
+                    .and_then(|d| d.get(k))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let route = sd_trips.route(trip).unwrap_or(trip).to_string();
+            let dir = sd_trips.direction(trip).unwrap_or("-").to_string();
+            let key = (rule, route, dir, detail("stop_a"), detail("stop_b"));
+            match group_of.get(&key) {
+                Some(&g) => groups[g].push(i),
+                None => {
+                    group_of.insert(key, groups.len());
+                    groups.push(vec![i]);
+                }
+            }
+        }
+        if !groups.is_empty() {
+            let mut drop = vec![false; notices.len()];
+            let mut keyed: Vec<(GroupKey, usize)> = group_of.into_iter().collect();
+            keyed.sort_unstable_by_key(|(_, g)| *g);
+            for ((_, route, dir, _, _), g) in keyed {
+                let members = &groups[g];
+                // Trips are visited in hash order, so "first emitted" is not deterministic: the
+                // representative is the finding earliest in stop_times.txt (smallest line).
+                let rep = members
+                    .iter()
+                    .copied()
+                    .min_by_key(|&m| (notices[m].line.unwrap_or(u64::MAX), notices[m].id.clone()))
+                    .expect("a group has members");
+                let mut trips: Vec<String> = members
+                    .iter()
+                    .filter_map(|&m| notices[m].entity_id.clone())
+                    .collect();
+                trips.sort_unstable();
+                trips.dedup();
+                let segments = members.len();
+                for &m in members.iter().filter(|&&m| m != rep) {
+                    drop[m] = true;
+                }
+                // The representative keeps its identity (trip entity, trip_id scope): STM_004/005/006
+                // block STM_012 by trip_id, and the pages read the trip from entity_id.
+                let n = &mut notices[rep];
+                let d = n.details.get_or_insert_with(Default::default);
+                d.insert("route_id".to_string(), route);
+                d.insert("direction_id".to_string(), dir);
+                d.insert("trip_count".to_string(), trips.len().to_string());
+                d.insert("segment_count".to_string(), segments.to_string());
+                d.insert("instance_count".to_string(), segments.to_string());
+                // Every trip, split on trip boundaries under MAX_NOTICE_VALUE_CHARS (as STM_025).
+                for (key, part) in trip_list_parts(&trips) {
+                    d.insert(key, part);
+                }
+            }
+            let mut i = 0;
+            notices.retain(|_| {
+                let keep = !drop[i];
+                i += 1;
+                keep
+            });
+        }
+    }
+
+    // ── STM_025: emit accumulated short segments individually ───────────────
+    // FxHashMap iteration is unordered → sort by key (golden determinism).
+    {
+        let _t = Timer::start("K6::sd::stm025_emit");
+        // More than half of the feed under 10 s is one cause, not a finding per stop pair: the stops
+        // are metres apart because the points of the road were written as stops (mdb-2865: 259,027
+        // pairs, a median of 19 m apart). Ordinary feeds stay under a third.
+        let short_segments: usize = stm025_segs.values().map(|seg| seg.segments).sum();
+        if stm025_segs.len() > STM025_SUMMARY_PAIRS
+            && short_segments * 2 > timed_segments
+            && stm025_median_distance(&stm025_segs) < STM025_SUMMARY_MAX_DISTANCE_M
+        {
+            notices.push(stm025_summary(
+                &stm025_segs,
+                short_segments,
+                timed_segments,
+                ctr,
+            ));
+            stm025_segs.clear();
+        }
+        let mut keys: Vec<(&str, &str, &str, &str)> = stm025_segs.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let seg = &stm025_segs[&key];
+            let (route, dir, stop_a, stop_b) = key;
+            let Stm025Seg {
+                route_label,
+                line,
+                duration_min,
+                duration_max,
+                distance_m,
+                segments,
+                example_trip,
+                example_index,
+                ..
+            } = *seg;
+            let mut trips: Vec<&str> = seg.trips.clone();
+            trips.sort_unstable();
+            trips.dedup();
+            let n_trips = trips.len();
+            let observed = if duration_min == duration_max {
+                format!("{duration_max}s")
+            } else {
+                format!("{duration_min}-{duration_max}s")
+            };
+            let msg = if n_trips == 1 {
+                format!(
+                    "Route '{route_label}' direction {dir}, trip '{}': the planned time {stop_a} → {stop_b} is {duration_max}s — a short timing signal.",
+                    trips[0]
+                )
+            } else {
+                format!(
+                    "Route '{route_label}' direction {dir}: the planned time {stop_a} → {stop_b} is under 10 seconds on {n_trips} trips ({duration_min}-{duration_max}s) — a short timing signal. One stop pair, one root cause: trips are not listed one by one."
+                )
+            };
+            let mut n = k6_notice(
+                ctr,
+                "STM_025",
+                EntityType::Route,
+                // entity_id identifies the segment UNIQUELY (dedup=Entity), like STM_014.
+                Some(format!("{route}:{dir}:{stop_a}→{stop_b}")),
+                Some(route.to_string()),
+                "stop_times.txt",
+                Some(line),
+                Some("arrival_time"),
+                Some(observed),
+                Some("review".to_string()),
+                msg,
+                "No action is needed if this timing is intentional; otherwise verify the stop_times.txt values.",
+            );
+            let mut d = std::collections::BTreeMap::new();
+            d.insert("stop_a".to_string(), stop_a.to_string());
+            d.insert("stop_b".to_string(), stop_b.to_string());
+            d.insert("route_id".to_string(), route.to_string());
+            d.insert("route_label".to_string(), route_label.to_string());
+            d.insert("direction_id".to_string(), dir.to_string());
+            d.insert("trip_count".to_string(), n_trips.to_string());
+            d.insert("segment_count".to_string(), segments.to_string());
+            d.insert("duration_min_seconds".to_string(), duration_min.to_string());
+            d.insert("duration_max_seconds".to_string(), duration_max.to_string());
+            // The example trip's own duration: the card's sentence and its rows describe it.
+            d.insert(
+                "duration_seconds".to_string(),
+                seg.example_seconds.to_string(),
+            );
+            d.insert("distance_meters".to_string(), format!("{distance_m:.0}"));
+            d.insert("example_trip_id".to_string(), example_trip.to_string());
+            if let Some(stops) = idx.by_trip.get(example_trip) {
+                add_segment_context(&mut d, idx, stops, example_index);
+            }
+            // Every trip, not a sample: the findings this replaces each named one trip. A notice
+            // value is capped at MAX_NOTICE_VALUE_CHARS (security limit), so the list is split on
+            // trip boundaries into `trips`, `trips_2`, `trips_3`… and `trips_parts` says how many.
+            for (key, part) in trip_list_parts(&trips) {
+                d.insert(key, part);
+            }
+            n.details = Some(d.into());
+            notices.push(n);
+        }
+    }
+
     // ── STM_061: emit accumulated distant stop pairs individually ───────────
     // Same pattern and rationale as STM_014: FxHashMap iteration is unordered,
     // so sort by key or the golden output varies between runs.
@@ -2824,17 +3896,12 @@ fn check_speed_and_duration<'a>(
             };
             let msg = if n_trips == 1 {
                 format!(
-                    "'{route_label}' kodlu hattın {dir} yönünde '{}' seferi: stop_sequence {seq_a} ile {seq_b} \
-                    arası {dist_km:.1} km kuş uçuşu mesafeyi {speed_max:.0} km/h ile kapatıyor (eşik {threshold:.0} km/h) \
-                    — duraklar ardışık değil, ara segmentler tek tek makul görünse de bütün imkânsız.",
+                    "Route '{route_label}' direction {dir}, trip '{}': between stop_sequence {seq_a} and {seq_b} it covers the {dist_km:.1} km measured stop by stop at {speed_max:.0} km/h (threshold {threshold:.0} km/h) — the stops are not consecutive; the segments between may each look plausible, but the whole is impossible.",
                     trips[0]
                 )
             } else {
                 format!(
-                    "'{route_label}' kodlu hattın {dir} yönünde stop_sequence {seq_a} ile {seq_b} arası \
-                    {dist_km:.1} km kuş uçuşu mesafe {n_trips} seferde imkânsız hızla kapatılıyor — \
-                    {speed_min:.0}-{speed_max:.0} km/h, eşik {threshold:.0} km/h. Tek durak çifti, tek kök neden: \
-                    seferler ayrı ayrı listelenmez."
+                    "Route '{route_label}' direction {dir}: between stop_sequence {seq_a} and {seq_b} the {dist_km:.1} km measured stop by stop is covered at an impossible speed on {n_trips} trips — {speed_min:.0}-{speed_max:.0} km/h, threshold {threshold:.0} km/h. One stop pair, one root cause: trips are not listed one by one."
                 )
             };
             let mut n = k6_notice(
@@ -2851,7 +3918,7 @@ fn check_speed_and_duration<'a>(
                 Some(observed),
                 Some(format!("<= {threshold:.0} km/h")),
                 msg,
-                "Uzak durak çifti arasındaki varış/kalkış saatlerini doğrulayın; genellikle bir zaman bloğu kaymış ya da gece yarısı aşımı yanlış yazılmıştır.",
+                "Check the arrival and departure times between the distant stop pair; usually a time block has shifted or a past-midnight time was written without the 24+ hour form.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("stop_a".to_string(), stop_a.to_string());
@@ -2863,6 +3930,22 @@ fn check_speed_and_duration<'a>(
             d.insert("dist_km".to_string(), format!("{dist_km:.1}"));
             d.insert("speed_min".to_string(), format!("{speed_min:.0}"));
             d.insert("speed_max".to_string(), format!("{speed_max:.0}"));
+            d.insert("stop_a_sequence".to_string(), seq_a.to_string());
+            d.insert("stop_b_sequence".to_string(), seq_b.to_string());
+            d.insert("threshold_kmh".to_string(), format!("{threshold:.0}"));
+            d.insert("example_trip_id".to_string(), pair.example_trip.to_string());
+            d.insert(
+                "stop_a_departure".to_string(),
+                format_hms(pair.example_departure),
+            );
+            d.insert(
+                "stop_b_arrival".to_string(),
+                format_hms(pair.example_arrival),
+            );
+            d.insert(
+                "between_stops".to_string(),
+                pair.example_between.to_string(),
+            );
             d.insert(
                 "trips".to_string(),
                 trips
@@ -2919,14 +4002,20 @@ fn check_frequency_headway(
                 "frequencies.txt",
                 Some(frq.line),
                 Some("headway_secs"),
-                Some(format!("{hw}s ({:.0}dk)", hw as f64 / 60.0)),
+                Some(format!("{hw}s ({:.0} min)", hw as f64 / 60.0)),
                 Some(format!("≤ {}s", max_secs)),
                 format!(
-                    "'{trip_id}' seferinde sefer aralığı {hw}sn — eşik {max_secs}sn ({} dk).",
+                    "Trip '{trip_id}' has a headway of {hw}s — threshold {max_secs}s ({} min).",
                     config.max_headway_warning_min
                 ),
-                "Seferler arası süreyi azaltın veya ek sefer ekleyin.",
+                "Reduce the gap between trips or add extra runs.",
             ));
+            if let Some(finding) = notices.last_mut() {
+                crate::k2::frequencies::add_frequency_row_context(
+                    std::slice::from_mut(finding),
+                    &frq.row,
+                );
+            }
         }
 
         // FRQ_010: very high-frequency service (below the bunching threshold) → info
@@ -2942,9 +4031,15 @@ fn check_frequency_headway(
                 Some("headway_secs"),
                 Some(format!("{hw}s")),
                 Some(format!("> {}s", bunching_secs)),
-                format!("'{trip_id}' seferinde sefer aralığı {hw}sn ≤ sıkışma eşiği {bunching_secs}sn — sıkışma riski."),
-                "Sefer programını gözden geçirin; bu headway gerçekten isteniyorsa dikkate almayın.",
+                format!("Trip '{trip_id}' has a headway of {hw}s ≤ the bunching threshold {bunching_secs}s — bunching risk."),
+                "Review the trip schedule; ignore if this headway is intentional.",
             ));
+            if let Some(finding) = notices.last_mut() {
+                crate::k2::frequencies::add_frequency_row_context(
+                    std::slice::from_mut(finding),
+                    &frq.row,
+                );
+            }
         }
     }
 }
@@ -2968,212 +4063,62 @@ fn is_regular_headway(gaps: &[u32]) -> bool {
 
 // ── WP-09b: Route headway (regular service) ──────────────────────────────────
 
-fn check_route_headway(
-    records: &EntityRecords,
-    config: &ValidatorConfig,
-    idx: &StopTimesIndex<'_>,
-    notices: &mut Vec<Notice>,
-    ctr: &mut u32,
+mod headway_calendar;
+mod frequency_schedule;
+mod distance_scale;
+mod opr005_calendar;
+use headway_calendar::check_route_headway;
+
+/// A departure time (seconds) and the trip leaving then.
+type Departure<'a> = (u32, &'a str);
+
+/// OPR_010 planner context: for the notice's field, how many of the route's trips say yes (1) and
+/// no (2), and the first trip of each (`yes_trips`, `no_trips`, `yes_trip_id`, `no_trip_id`).
+fn policy_details(
+    n: &mut Notice,
+    policy_trips: &FxHashMap<(&str, &str, u32), (u32, &str)>,
+    route_id: &str,
 ) {
-    let ti_hw = &records.trip_interns;
-    let route_short_hw: HashMap<&str, &str> = records
-        .routes
-        .iter()
-        .map(|r| {
-            let label = r
-                .route_short_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(r.route_id.as_str());
-            (r.route_id.as_str(), label)
-        })
-        .collect();
-
-    // Two separate pools because the rules measure different things:
-    //  • OPR_001 (sparse service / largest gap) uses the route's TOTAL frequency →
-    //    coarse key (route_id, direction_key, service_id).
-    //  • OPR_003 (bunching / smallest gap) is meaningful only between trips in the SAME
-    //    service pattern → the fine key includes (first_stop_id, pattern).
-    // Otherwise (a) trips leaving different terminals at about the same time or
-    // (b) trips from the same stop to different DESTINATIONS (e.g. B100: "Bedford Av" 3-stop
-    // stub vs "Mill Basin" 29-stop full run) produce a false "1-minute bunching" finding. pattern =
-    // shape_id (or the last stop); keep first_stop IN THE KEY because without a shape, trips
-    // from different origins to the same destination could merge and bring back a terminal FP.
-    // Splitting OPR_001 by first stop/pattern would instead incorrectly mark short-line variants
-    // that start service only at certain times as "sparse".
-    // direction_key: "0"/"1"/... when direction_id exists, otherwise "" (no separate bucket).
-    let mut route_departures: HashMap<(&str, &str, &str), Vec<u32>> = HashMap::new();
-    let mut route_stop_departures: HashMap<(&str, &str, &str, &str, &str), Vec<u32>> =
-        HashMap::new();
-
-    for trip in &records.trips {
-        let route_id = ti_hw.route_id(trip);
-        if route_id.is_empty() {
-            continue;
-        }
-        let direction_key: &str = match trip.direction_id {
-            Some(0) => "0",
-            Some(1) => "1",
-            Some(d) => {
-                // Unexpected value: normalize to an empty string (do not create a separate bucket).
-                let _ = d;
-                ""
-            }
-            None => "",
-        };
-        let service_id = ti_hw.service_id(trip);
-
-        let Some(&dep) = idx.trip_first_dep.get(trip.trip_id.as_str()) else {
-            continue;
-        };
-
-        let stops = idx.by_trip.get(trip.trip_id.as_str());
-        let first_stop: &str = stops
-            .and_then(|v| v.first())
-            .map(|s| idx.stop_id_of(s))
-            .unwrap_or("");
-        // Service pattern: use shape_id when present, otherwise the last stop (destination).
-        let pattern: &str = match ti_hw.shape_id(trip).filter(|s| !s.is_empty()) {
-            Some(s) => s,
-            None => stops
-                .and_then(|v| v.last())
-                .map(|s| idx.stop_id_of(s))
-                .unwrap_or(""),
-        };
-
-        route_departures
-            .entry((route_id, direction_key, service_id))
-            .or_default()
-            .push(dep);
-        route_stop_departures
-            .entry((route_id, direction_key, service_id, first_stop, pattern))
-            .or_default()
-            .push(dep);
-    }
-
-    let max_secs = config.max_headway_warning_min * 60;
-    let bunching_secs = config.bunching_threshold_min * 60;
-
-    // Split the OPR_001 threshold by route_type: hourly service is not expected on intercity rail
-    // — a 580-minute gap on Ankara-Sivas YHT is normal operation, not a gap to close. DO NOT TOUCH
-    // OPR_005: it already works RELATIVELY per route_type using median+MAD and has no fixed threshold.
-    // FRQ rules are also out of scope — frequencies.txt already declares regular frequency; a large
-    // headway there is a separate phenomenon.
-    let rail_routes_hw: FxHashSet<&str> = records
-        .routes
-        .iter()
-        .filter(|r| r.route_type.is_some_and(is_rail_route_type))
-        .map(|r| r.route_id.as_str())
-        .collect();
-    let max_secs_rail = config.max_headway_warning_min_rail * 60;
-    // Handle cases where the route is rail but is hidden only by whitespace in its ID (`mdb-1065`).
-    let routes_raw_hw: FxHashSet<&str> =
-        records.routes.iter().map(|r| r.route_id.as_str()).collect();
-    let rail_trimmed_hw: FxHashMap<&str, bool> = records
-        .routes
-        .iter()
-        .filter(|r| r.route_type.is_some_and(is_rail_route_type))
-        .map(|r| (r.route_id.trim(), r.route_id != r.route_id.trim()))
-        .collect();
-
-    // OPR_001: does the largest consecutive departure gap across the route exceed the threshold?
-    // HashMap iteration order changes between processes; sort by key so the dedup representative
-    // among findings with the same entity_id does not depend on it.
-    let mut route_departures: Vec<_> = route_departures.into_iter().collect();
-    route_departures.sort_unstable_by_key(|(k, _)| *k);
-    for ((route_id, direction_key, service_id), mut deps) in route_departures {
-        deps.sort_unstable();
-        deps.dedup();
-        if deps.len() < 2 {
-            continue;
-        }
-        let gaps: Vec<u32> = deps.windows(2).map(|w| w[1] - w[0]).collect();
-        let max_hw = gaps.iter().copied().max().unwrap_or(0);
-        // OPR_001 is emitted only when (a) the gap threshold is exceeded, (b) the route is NOT in
-        // the manual rural list, and (c) departure intervals are irregular (a real gap). Regular-
-        // sparse (low-CV) routes are treated as intentional rural service and silenced.
-        let hw_threshold = if rail_routes_hw.contains(route_id) {
-            max_secs_rail
-        } else {
-            max_secs
-        };
-        if max_hw > hw_threshold
-            && !config.rural_route_ids.iter().any(|r| r == route_id)
-            && !is_regular_headway(&gaps)
-        {
-            let dir_display = if direction_key.is_empty() {
-                "-"
-            } else {
-                direction_key
-            };
-            let route_label_hw = route_short_hw.get(route_id).copied().unwrap_or(route_id);
-            let mut n001 = k6_notice(
-                ctr,
-                "OPR_001",
-                EntityType::Route,
-                Some(route_id.to_string()),
-                Some(route_id.to_string()),
-                "stop_times.txt",
-                None,
-                None,
-                Some(format!("{:.0}", max_hw as f64 / 60.0)),
-                Some(format!("≤ {}", hw_threshold / 60)),
-                format!("'{route_label_hw}' kodlu hattın {dir_display} yönünde {service_id} çalışma takviminde maksimum sefer aralığı {:.0}dk — eşik {}dk.",
-                    max_hw as f64 / 60.0, hw_threshold / 60),
-                "Pik/saatdışı sefer sayısını artırın ya da büyük boşlukları kapatın.",
-            );
-            n001.service_id = Some(service_id.to_string());
-            if !routes_raw_hw.contains(route_id) && max_hw <= max_secs_rail {
-                if let Some(&padded) = rail_trimmed_hw.get(route_id.trim()) {
-                    let file = if padded { "routes.txt" } else { "trips.txt" };
-                    mark_whitespace_join(&mut n001, file);
-                }
-            }
-            notices.push(n001);
+    let Some(field) = n.field.clone() else {
+        return;
+    };
+    let details = n.details.get_or_insert_with(Default::default);
+    for (value, prefix) in [(1u32, "yes"), (2u32, "no")] {
+        if let Some(&(count, trip)) = policy_trips.get(&(route_id, field.as_str(), value)) {
+            details.insert(format!("{prefix}_trips"), count.to_string());
+            details.insert(format!("{prefix}_trip_id"), trip.to_string());
         }
     }
+}
 
-    // OPR_003: is the smallest positive interval between consecutive trips at the same first stop
-    // below the bunching threshold?
-    // HashMap iteration would make the dedup representative nondeterministic; sort by key.
-    let mut route_stop_departures: Vec<_> = route_stop_departures.into_iter().collect();
-    route_stop_departures.sort_unstable_by_key(|(k, _)| *k);
-    for ((route_id, direction_key, service_id, _first_stop, _pattern), mut deps) in
-        route_stop_departures
-    {
-        deps.sort_unstable();
-        // dedup suppresses cross-day repeated departure times for the same
-        // service_id; may also hide true parallel same-time trips (known tradeoff)
-        deps.dedup();
-        if deps.len() < 2 {
-            continue;
-        }
-        let min_hw = deps.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(0);
-        if min_hw < bunching_secs && min_hw > 0 {
-            let dir_display = if direction_key.is_empty() {
-                "-"
-            } else {
-                direction_key
-            };
-            let route_label_hw = route_short_hw.get(route_id).copied().unwrap_or(route_id);
-            let mut n = k6_notice(
-                ctr,
-                "OPR_003",
-                EntityType::Route,
-                Some(route_id.to_string()),
-                Some(route_id.to_string()),
-                "stop_times.txt",
-                None,
-                None,
-                Some(format!("{:.0}", min_hw as f64 / 60.0)),
-                Some(format!("> {}", config.bunching_threshold_min)),
-                format!("'{route_label_hw}' kodlu hattın {dir_display} yönünde {service_id} çalışma takviminde minimum sefer aralığı {:.0}dk ≤ sıkışma eşiği {}dk.",
-                    min_hw as f64 / 60.0, config.bunching_threshold_min),
-                "Sefer programını düzenleyin; çok sık gelen seferler sıkışmaya yol açabilir.",
-            );
-            n.service_id = Some(service_id.to_string());
-            notices.push(n);
-        }
+/// OPR_001 / OPR_003 planner context: the two departures around the gap (`gap_from`, `gap_to`,
+/// HH:MM), the trips leaving then (`trip_before`, `trip_after`; the smallest code when several
+/// leave at the same time), the direction and how many departure times the group has.
+fn headway_details(
+    n: &mut Notice,
+    trips: &[Departure],
+    from: u32,
+    to: u32,
+    direction: &str,
+    departures: usize,
+) {
+    let trip_at = |dep: u32| {
+        trips
+            .iter()
+            .filter(|&&(d, _)| d == dep)
+            .map(|&(_, t)| t)
+            .min()
+            .unwrap_or("")
+    };
+    let hm = |s: u32| format!("{:02}:{:02}", s / 3600, s / 60 % 60);
+    let details = n.details.get_or_insert_with(Default::default);
+    details.insert("gap_from", hm(from));
+    details.insert("gap_to", hm(to));
+    details.insert("trip_before", trip_at(from).to_string());
+    details.insert("trip_after", trip_at(to).to_string());
+    details.insert("departures", departures.to_string());
+    if !direction.is_empty() {
+        details.insert("direction_id", direction.to_string());
     }
 }
 
@@ -3188,6 +4133,22 @@ fn check_calendar_analytics(
     ctr: &mut u32,
 ) {
     let ti_cal = &records.trip_interns;
+    // A service defined only in calendar_dates.txt must not be reported against calendar.txt,
+    // which may not even exist in the feed (mdb-1077 ships calendar_dates.txt alone).
+    let base_calendar_ids: HashSet<&str> =
+        records.calendars.iter().map(|c| c.service_id.as_str()).collect();
+    let service_file = |ids: &[&str]| -> &'static str {
+        if !ids.is_empty() && ids.iter().all(|id| !base_calendar_ids.contains(id)) {
+            "calendar_dates.txt"
+        } else {
+            "calendar.txt"
+        }
+    };
+    let feed_calendar_file = if records.calendars.is_empty() {
+        "calendar_dates.txt"
+    } else {
+        "calendar.txt"
+    };
     let future_only_jp_date = gtfs_jp_future_only_date(records, derived, today_yyyymmdd);
     // CAL_021: how many trips use each service.
     let mut service_trip_counts: HashMap<&str, u32> = HashMap::new();
@@ -3257,30 +4218,37 @@ fn check_calendar_analytics(
                 (
                     format!("{total_days}"),
                     format!("> {gap_threshold}"),
-                    format!("'{service_id}' takviminde yalnızca {total_days} aktif gün var."),
+                    format!("Calendar '{service_id}' has only {total_days} active days."),
                 )
             } else {
                 let pct = total_days as f64 * 100.0 / feed_window_days as f64;
                 (
                     format!("{total_days}/{feed_window_days} days ({pct:.0}%)"),
                     format!("≥ %{:.0}", SHORT_FEED_ACTIVE_RATIO * 100.0),
-                    format!("'{service_id}' takvimi feed'in {feed_window_days} günlük yayın penceresinin yalnızca {total_days} gününde (%{pct:.0}) aktif."),
+                    format!("Calendar '{service_id}' is active on only {total_days} days ({pct:.0}%) of the feed's {feed_window_days}-day publication window."),
                 )
             };
-            notices.push(k6_notice(
+            let mut n = k6_notice(
                 ctr,
                 "CAL_010",
                 EntityType::Service,
                 Some(service_id.clone()),
                 Some(service_id.clone()),
-                "calendar.txt",
+                service_file(&[service_id.as_str()]),
                 None,
                 None,
                 Some(observed),
                 Some(expected),
                 msg,
-                "Servis takvimini genişletin ya da bu servisin kısa olduğunu belgeleyin.",
-            ));
+                "Enable more active days in the service calendar or document that limited operation is intentional.",
+            );
+            // Planner context: how many days and between which dates the calendar runs.
+            let details = n.details.get_or_insert_with(Default::default);
+            details.insert("active_days", total_days.to_string());
+            details.insert("first_active", sorted[0].to_string());
+            details.insert("last_active", sorted[sorted.len() - 1].to_string());
+            details.insert("feed_window_days", feed_window_days.to_string());
+            notices.push(n);
         }
 
         // CAL_007/012: a gap of >= big_gap_days between consecutive active dates for this service.
@@ -3317,20 +4285,31 @@ fn check_calendar_analytics(
                     .unwrap_or(0);
                 if !has_upcoming && trip_count > 0 {
                     let n = config.upcoming_service_days;
-                    notices.push(k6_notice(
+                    // Planner context: the next day the calendar runs again (after the window).
+                    let next_active = sorted
+                        .iter()
+                        .copied()
+                        .find(|&d| yyyymmdd_to_jdn(d) > window_end_jdn);
+                    let mut notice = k6_notice(
                         ctr,
                         "CAL_021",
                         EntityType::Service,
                         Some(service_id.clone()),
                         Some(service_id.clone()),
-                        "calendar.txt",
+                        service_file(&[service_id.as_str()]),
                         None,
                         None,
                         Some(format!("0 / {n}")),
                         Some(format!("≥ 1 / {n}")),
-                        format!("'{service_id}' servisi bugünü kapsıyor ama önümüzdeki {n} günde aktif günü yok ({trip_count} sefer etkileniyor)."),
-                        "Yakın günlerde sefer olmaması kasıtlıysa yok sayın; değilse calendar/calendar_dates ile yakın tarihlere aktif gün ekleyin.",
-                    ));
+                        format!("Service '{service_id}' covers today but has no active day in the next {n} days ({trip_count} trips affected)."),
+                        "If the lack of upcoming service is intentional, ignore; otherwise add near-term active days via calendar/calendar_dates.",
+                    );
+                    let details = notice.details.get_or_insert_with(Default::default);
+                    details.insert("window_days", n.to_string());
+                    if let Some(next) = next_active {
+                        details.insert("next_active", next.to_string());
+                    }
+                    notices.push(notice);
                 }
             }
         }
@@ -3350,9 +4329,9 @@ fn check_calendar_analytics(
         // Does the gap overlap today/the near future (today +30 days)?
         let near_future = b_jdn.saturating_sub(1) >= today_jdn && (a_jdn + 1) <= today_jdn + 30;
         let svc_suffix = if svcs.len() == 1 {
-            format!("'{}' servisinde", svcs[0])
+            format!("in service '{}'", svcs[0])
         } else {
-            format!("{} serviste: {}", svcs.len(), svcs.join(", "))
+            format!("in {} services: {}", svcs.len(), svcs.join(", "))
         };
         let entity = format!("{gap_from}-{gap_to}");
         let mut n = if near_future {
@@ -3362,13 +4341,13 @@ fn check_calendar_analytics(
                 EntityType::Feed,
                 Some(entity.clone()),
                 None,
-                "calendar.txt",
+                service_file(&svcs),
                 None,
                 None,
                 Some(format!("{gap_days}")),
                 Some(format!("< {big_gap_threshold}")),
-                format!("{gap_from}-{gap_to} arası {gap_days} günlük yakın dönem inaktif aralık {svc_suffix}."),
-                "Bu aralık planlıysa işlem gerekmez; değilse servis takvimini doğrulayın.",
+                format!("A near-term inactive range of {gap_days} days {svc_suffix} between {gap_from} and {gap_to}."),
+                "No action is needed if this inactive interval is planned; otherwise verify the service calendar.",
             )
         } else {
             k6_notice(
@@ -3377,13 +4356,13 @@ fn check_calendar_analytics(
                 EntityType::Feed,
                 Some(entity.clone()),
                 None,
-                "calendar.txt",
+                service_file(&svcs),
                 None,
                 None,
                 Some(format!("{gap_days}")),
                 Some(format!("< {big_gap_threshold}")),
-                format!("{gap_from}-{gap_to} arası {gap_days} günlük boşluk {svc_suffix}."),
-                "Boşluk kasıtlıysa calendar_dates ile açıklayın; değilse takvimi düzeltin.",
+                format!("A gap of {gap_days} days {svc_suffix} between {gap_from} and {gap_to}."),
+                "If the gap is intentional, document it with calendar_dates; otherwise fix the calendar.",
             )
         };
         n.details = Some({
@@ -3413,9 +4392,9 @@ fn check_calendar_analytics(
                     "calendar.txt", Some(cal.line), Some("end_date"),
                     Some(format!("{end_yyyymmdd}")),
                     Some(format!("< {}0101", today_year + config.max_calendar_future_years)),
-                    format!("'{}' takviminin end_date'i {end_yyyymmdd} — bugünden {} yıl veya daha fazla ileri; şüpheli/düşük-kaliteli veri (yer-tutucu tarih) olabilir.",
+                    format!("The end_date of calendar '{}' is {end_yyyymmdd} — {} years or more from today; it may be suspicious/low-quality data (a placeholder date).",
                         cal.service_id, config.max_calendar_future_years),
-                    "end_date'i gerçek servis bitiş tarihine güncelleyin; uzak-gelecek tarihler genelde yer-tutucu veya hatalıdır.",
+                    "Set end_date to the actual service end; far-future dates are usually placeholders or errors.",
                 ));
             }
             // CAL_008: expires soon (end_date is in the future and within the warning threshold).
@@ -3426,7 +4405,7 @@ fn check_calendar_analytics(
             let end_jdn = yyyymmdd_to_jdn(end_yyyymmdd);
             let today_jdn = yyyymmdd_to_jdn(today_yyyymmdd);
             if end_jdn > today_jdn && end_jdn - today_jdn <= warning_days {
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr,
                     "CAL_008",
                     EntityType::Service,
@@ -3438,12 +4417,17 @@ fn check_calendar_analytics(
                     Some(format!("{end_yyyymmdd}")),
                     Some(format!("> {}", warning_days)),
                     format!(
-                        "'{}' takvimi {end_yyyymmdd} tarihinde bitiyor — {} gün kaldı.",
+                        "Calendar '{}' ends on {end_yyyymmdd} — {} days left.",
                         cal.service_id,
                         end_jdn - today_jdn
                     ),
-                    "Feed'i güncellemeyi planlayın.",
-                ));
+                    "Plan to update the feed before it expires.",
+                );
+                // Planner context: days left until the calendar ends.
+                n.details
+                    .get_or_insert_with(Default::default)
+                    .insert("days_left", (end_jdn - today_jdn).to_string());
+                notices.push(n);
             }
         }
     }
@@ -3489,17 +4473,15 @@ fn check_calendar_analytics(
                     EntityType::Service,
                     Some(service_id.to_string()),
                     Some(service_id.to_string()),
-                    "calendar.txt",
+                    service_file(&[service_id]),
                     None,
                     Some("feed_start_date|feed_end_date"),
                     Some(format!("{first}..{last}")),
                     Some(format!("{fs_yyyymmdd}..{fe_yyyymmdd}")),
                     format!(
-                        "'{service_id}' servisinin aktif tarihleri ({first}–{last}) feed_info'nun yetkili dönemi \
-                         ({fs_yyyymmdd}–{fe_yyyymmdd}) dışına taşıyor: {days_before} gün önce, {days_after} gün sonra."
+                        "The active dates of service '{service_id}' ({first}–{last}) extend outside feed_info's authoritative period ({fs_yyyymmdd}–{fe_yyyymmdd}): {days_before} days before, {days_after} days after."
                     ),
-                    "Spec bu dönem dışındaki veriyi olası servis bilgisi olarak tavsiye eder; tüketiciler onu yetkili \
-                     saymaz. Dönem bilinçliyse işlem gerekmez, değilse feed_start_date/feed_end_date'i güncelleyin.",
+                    "GTFS recommends publishing schedule data outside this period as likely future service; consumers treat it as non-authoritative. No action is needed if the period is intentional; otherwise update feed_start_date/feed_end_date.",
                 );
                 let mut d = std::collections::BTreeMap::new();
                 d.insert("days_before".to_string(), days_before.to_string());
@@ -3510,10 +4492,29 @@ fn check_calendar_analytics(
         }
     }
 
+    // CAL_026: the feed_info period extends more than 14 days beyond the total service window
+    // (first/last active day over services with trips) — the opposite direction of CAL_014.
+    // Same definition as MD 8.0 `feed_valid_beyond_total_service_window` (deprecated in MD, so
+    // this is a project Quality rule, not Interop parity). Each feed date is checked on its own
+    // when present. INFO, one feed notice. Corpus: 32 of 711 feeds (many GTFS-JP fiscal year ends).
+    if let Some(n) = cal_026_feed_period_beyond_service(records, derived, &service_trip_counts, ctr) {
+        notices.push(n);
+    }
+
     // CLD_007: many calendar_dates exceptions for the same service_id (> half of total active days).
     // exception_count = raw valid row count (CalendarDateIndex semantics).
     // CLD_007 prerequisite: does the feed have a base schedule in calendar.txt?
     let has_base_calendar = !records.calendars.is_empty();
+    // The old lookup scanned all calendar rows for every calendar_dates service. Large feeds
+    // such as mdb-2904 can have hundreds of thousands of both, turning this into an effectively
+    // quadratic pass. Preserve `.find(...)`'s first-match semantics while making the lookup O(1).
+    let mut weekly_base_by_service: HashMap<&str, bool> =
+        HashMap::with_capacity(records.calendars.len());
+    for cal in &records.calendars {
+        weekly_base_by_service
+            .entry(cal.service_id.as_str())
+            .or_insert(cal.days.contains(&Some(1)));
+    }
     for (service_id, &count) in &records.calendar_dates.exception_count {
         let service_id = service_id.as_str();
         let active = derived
@@ -3522,11 +4523,9 @@ fn check_calendar_analytics(
             .get(service_id)
             .map(|s| s.len() as u32)
             .unwrap_or(0);
-        let has_weekly_base = records
-            .calendars
-            .iter()
-            .find(|cal| cal.service_id == service_id)
-            .map(|cal| cal.days.contains(&Some(1)))
+        let has_weekly_base = weekly_base_by_service
+            .get(service_id)
+            .copied()
             .unwrap_or(false);
         // CAL_013 (expired) was removed from here → calculated once for all services in the CAL_017
         // loop from combined active_dates (prevents double emission).
@@ -3551,8 +4550,8 @@ fn check_calendar_analytics(
                 None,
                 Some(format!("{count} exception")),
                 None,
-                format!("'{service_id}' takviminde {count} özel gün tanımı — temel programdan çok sapma."),
-                "calendar.txt base schedule'ı güncellemeyi tercih edin; calendar_dates'i istisnalar için kullanın.",
+                format!("Calendar '{service_id}' defines {count} special days — many deviations from the base schedule."),
+                "Prefer updating the calendar.txt base schedule; use calendar_dates for exceptions only.",
             ));
         }
     }
@@ -3567,20 +4566,22 @@ fn check_calendar_analytics(
             .min();
         if let Some(first) = min_date {
             if first > today_yyyymmdd {
+                let days_until =
+                    yyyymmdd_to_jdn(first).saturating_sub(yyyymmdd_to_jdn(today_yyyymmdd));
                 let mut notice = k6_notice(
                     ctr, "CAL_015", EntityType::Feed,
-                    None, None, "calendar.txt", None, None,
+                    None, None, feed_calendar_file, None, None,
                     Some(format!("{first}")), Some(format!("≤ {today_yyyymmdd}")),
-                    format!("Feed'in en erken servis tarihi {first}; bu tarih henüz gelmedi — seferler bugün için mevcut değil."),
-                    "Feed yayınlama zamanlamasını gözden geçirin ya da calendar.txt'i düzeltin.",
+                    format!("The feed's earliest service date is {first}; that date has not come yet — no trips exist for today."),
+                    "Review the feed publishing schedule or fix calendar.txt.",
                 );
                 if future_only_jp_date == Some(first) {
                     notice.severity = gtfs_core::Severity::Bilgi;
                     notice.message = format!(
-                        "Yaklaşan servis veri kümesi — GTFS-JP feed'indeki tüm aktif servis tarihleri gelecekte başlıyor ({first}); bu beklenen yayınlama deseni kalite skorunu etkilemez."
+                        "Upcoming service dataset — every active service date in the GTFS-JP feed starts in the future ({first}); this expected publication pattern does not affect the quality score."
                     );
                     notice.remediation =
-                        "İşlem gerekmez; servis başlangıç tarihinden önce bu GTFS-JP veri kümesini yayınlayın."
+                        "No action needed; publish this GTFS-JP dataset before the service start date."
                             .to_string().into();
                     // Without `message_variant`, the en/ja/fr template printed the generic CAL_015
                     // text ("fix the calendar"); non-Turkish users could not see the correction.
@@ -3593,6 +4594,10 @@ fn check_calendar_analytics(
                         .collect(),
                     );
                 }
+                // Planner context: the first service date and the days until it.
+                let details = notice.details.get_or_insert_with(Default::default);
+                details.insert("first_service_date", first.to_string());
+                details.insert("days_until", days_until.to_string());
                 notices.push(notice);
             }
         }
@@ -3643,10 +4648,10 @@ fn check_calendar_analytics(
                 notices.push(k6_notice(
                     ctr, "CAL_017", EntityType::Service,
                     Some(service_id.to_string()), Some(service_id.to_string()),
-                    "calendar.txt", None, Some("start_date"),
+                    service_file(&[service_id]), None, Some(if service_file(&[service_id]) == "calendar.txt" { "start_date" } else { "date" }),
                     Some(format!("{min_svc}")), Some(format!("≤ {today_yyyymmdd}")),
-                    format!("'{service_id}' takvimi henüz başlamamış; en erken aktif tarih {min_svc}. Feed'de bugün aktif olan hiçbir servis yok."),
-                    "Takvim başlangıç tarihini veya calendar_dates.txt girişlerini gözden geçirin.",
+                    format!("Calendar '{service_id}' has not started yet; the earliest active date is {min_svc}. No service in the feed is active today."),
+                    "Review the calendar start date or calendar_dates.txt entries.",
                 ));
             }
         }
@@ -3656,9 +4661,9 @@ fn check_calendar_analytics(
             svcs.sort_unstable();
             svcs.dedup();
             let msg = if svcs.len() == 1 {
-                format!("'{}' takviminin süresi dolmuş (son aktif tarih: {max_svc}) — bu servise ait seferler bugün için bulunamaz.", svcs[0])
+                format!("Calendar '{}' has expired (last active date: {max_svc}) — no trips of this service can be found for today.", svcs[0])
             } else {
-                format!("Son aktif tarihi {max_svc} olan {} servisin süresi dolmuş: {} — bu servislere ait seferler bugün için bulunamaz.", svcs.len(), svcs.join(", "))
+                format!("{} services with last active date {max_svc} have expired: {} — no trips of these services can be found for today.", svcs.len(), svcs.join(", "))
             };
             let mut n = k6_notice(
                 ctr,
@@ -3666,13 +4671,13 @@ fn check_calendar_analytics(
                 EntityType::Feed,
                 Some(format!("{max_svc}")),
                 None,
-                "calendar.txt",
+                service_file(&svcs),
                 None,
-                Some("end_date"),
+                Some(if service_file(&svcs) == "calendar.txt" { "end_date" } else { "date" }),
                 Some(format!("{max_svc}")),
                 Some(format!("≥ {today_yyyymmdd}")),
                 msg,
-                "Feed'i yeni geçerlilik tarihleriyle güncelleyin veya servisleri silin.",
+                "Update the feed with current validity dates or remove the service.",
             );
             n.details = Some({
                 let mut d = std::collections::BTreeMap::new();
@@ -3694,13 +4699,27 @@ fn check_calendar_analytics(
         if let Some(last) = max_date {
             let last_jdn = yyyymmdd_to_jdn(last);
             if last_jdn > far_future_jdn {
-                notices.push(k6_notice(
+                let mut notice = k6_notice(
                     ctr, "CAL_016", EntityType::Feed,
-                    None, None, "calendar.txt", None, None,
+                    None, None, feed_calendar_file, None, None,
                     Some(format!("{last}")), Some("≤ +2 years".to_string()),
-                    format!("Feed'in en son servis tarihi {last} — bugünden 2 yıldan fazla ileride; bu veri bozuk olabilir."),
-                    "Servis takvimini gerçekçi bir bitiş tarihiyle sınırlandırın.",
-                ));
+                    format!("The feed's latest service date is {last} — more than 2 years from today; this data may be broken."),
+                    "Limit the service calendar to a realistic end date.",
+                );
+                // Planner context: the calendars running beyond two years from today.
+                let mut far: Vec<&str> = derived
+                    .calendar_bitmap
+                    .active_dates
+                    .iter()
+                    .filter(|(_, dates)| dates.iter().any(|&d| yyyymmdd_to_jdn(d) > far_future_jdn))
+                    .map(|(service, _)| service.as_str())
+                    .collect();
+                far.sort_unstable();
+                notice
+                    .details
+                    .get_or_insert_with(Default::default)
+                    .insert("services", far.join(","));
+                notices.push(notice);
             }
         }
     }
@@ -3740,8 +4759,35 @@ fn check_geo_stop_analytics(
             .collect();
         sorted_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+        // Per stop, looked up once instead of once per compared pair.
+        let parents: Vec<Option<&str>> = sorted_stops
+            .iter()
+            .map(|(_, _, s)| {
+                s.row
+                    .get("parent_station")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .collect();
+        // run_end[k]: end of the run of consecutive entries with exactly the coordinates of
+        // entry k. Lets a stop that already has its STP_016 skip the rest of an identical
+        // cluster in one step.
+        let mut run_end = vec![0usize; sorted_stops.len()];
+        for k in (0..sorted_stops.len()).rev() {
+            let same_as_next = k + 1 < sorted_stops.len()
+                && sorted_stops[k + 1].0 == sorted_stops[k].0
+                && sorted_stops[k + 1].1 == sorted_stops[k].1;
+            run_end[k] = if same_as_next { run_end[k + 1] } else { k + 1 };
+        }
+
+        // K7 dedups STP_016 and STP_017 per stop (Entity) and keeps the FIRST emitted notice
+        // (stable sort on a key equal for all of a stop's pairs). Emitting only that first
+        // notice per rule gives the same report while avoiding n² notices: 10,000 stops at
+        // one point produced ~50M pair notices and 7.6 GB before dedup (2026-11 review).
         for i in 0..sorted_stops.len() {
             let (la_i, lo_i, sa) = sorted_stops[i];
+            let mut emitted_016 = false;
+            let mut emitted_017 = false;
             // Skip Null Island (|lat|<0.1 ∧ |lon|<0.1): the coordinate is a placeholder and the
             // root cause belongs to GEO_016 (reports per stop). Comparing here causes both duplicate
             // reporting and a QUADRATIC explosion — VlakEShop: 983 stops at (0,0) produced 482,653
@@ -3749,10 +4795,23 @@ fn check_geo_stop_analytics(
             if la_i.abs() < 0.1 && lo_i.abs() < 0.1 {
                 continue;
             }
-            for &(la_j, lo_j, sb) in sorted_stops.iter().skip(i + 1) {
+            let mut j = i + 1;
+            while j < sorted_stops.len() {
+                if emitted_016 && emitted_017 {
+                    break;
+                }
+                let (la_j, lo_j, sb) = sorted_stops[j];
                 if la_j - la_i > lat_band {
                     break;
                 }
+                // Same point as `sa` with its STP_016 already out: the rest of this identical
+                // run could only repeat STP_016, which dedup drops.
+                if emitted_016 && la_j == la_i && lo_j == lo_i {
+                    j = run_end[j];
+                    continue;
+                }
+                let pb = parents[j];
+                j += 1;
                 // Compare only BOARDABLE stops (empty/0 location_type): the station skeleton
                 // (entrance=2, node=3, boarding area=4) is not a stop. Placing an entrance at
                 // the same coordinates as a street stop is a modeling choice, not a data error
@@ -3767,16 +4826,7 @@ fn check_geo_stop_analytics(
                 }
                 // Parent/child exception: a child stop may be at the same or very near location as
                 // its parent station — this is normal GTFS modeling; do not produce an FP.
-                let pa = sa
-                    .row
-                    .get("parent_station")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty());
-                let pb = sb
-                    .row
-                    .get("parent_station")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty());
+                let pa = parents[i];
                 if pa == Some(sb.stop_id.as_str()) || pb == Some(sa.stop_id.as_str()) {
                     continue;
                 }
@@ -3787,8 +4837,19 @@ fn check_geo_stop_analytics(
                     continue;
                 }
                 let dist_km = haversine_km(la_i, lo_i, la_j, lo_j);
+                // Planner context: the other stop of the pair (and their distance, STP_017).
+                let pair_details = |dist_m: f64| {
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert("other_stop_id".to_string(), sb.stop_id.clone());
+                    d.insert("distance_m".to_string(), format!("{dist_m:.1}"));
+                    d
+                };
                 if dist_km == 0.0 {
-                    notices.push(k6_notice(
+                    if emitted_016 {
+                        continue;
+                    }
+                    emitted_016 = true;
+                    let mut n016 = k6_notice(
                         ctr,
                         "STP_016",
                         EntityType::Stop,
@@ -3800,15 +4861,21 @@ fn check_geo_stop_analytics(
                         Some(format!("({la_i}, {lo_i}) == '{}'", sb.stop_id)),
                         None,
                         format!(
-                            "'{}' (kod: '{}') ve '{}' (kod: '{}') tam olarak aynı koordinatta ({la_i:.5}, {lo_i:.5}).",
+                            "'{}' (code: '{}') and '{}' (code: '{}') are at exactly the same coordinate ({la_i:.5}, {lo_i:.5}).",
                             sa.stop_name.as_deref().unwrap_or(sa.stop_id.as_str()), sa.stop_id,
                             sb.stop_name.as_deref().unwrap_or(sb.stop_id.as_str()), sb.stop_id,
                         ),
-                        "İki durak aynı konumdaysa birleştirin; farklı duraklar ise koordinatları düzeltin.",
-                    ));
+                        "Merge the two stops if they share a location; otherwise fix the coordinates.",
+                    );
+                    n016.details = Some(pair_details(0.0).into());
+                    notices.push(n016);
                 } else if dist_km < too_close_km {
+                    if emitted_017 {
+                        continue;
+                    }
+                    emitted_017 = true;
                     let dist_m = dist_km * 1000.0;
-                    let n = k6_notice(
+                    let mut n = k6_notice(
                         ctr,
                         "STP_017",
                         EntityType::Stop,
@@ -3819,12 +4886,13 @@ fn check_geo_stop_analytics(
                         Some("stop_lat|stop_lon"),
                         Some(format!("{dist_m:.1}m → '{}'", sb.stop_id)),
                         Some(format!("> {:.0}m", config.stop_too_close_m)),
-                        format!("'{}' (kod: '{}') ile '{}' (kod: '{}') arası {dist_m:.1}m — eşik {:.0}m.",
+                        format!("'{}' (code: '{}') and '{}' (code: '{}') are {dist_m:.1}m apart — threshold {:.0}m.",
                             sa.stop_name.as_deref().unwrap_or(sa.stop_id.as_str()), sa.stop_id,
                             sb.stop_name.as_deref().unwrap_or(sb.stop_id.as_str()), sb.stop_id,
                             config.stop_too_close_m),
-                        "Durakları birleştirin ya da konumlarını doğrulayın.",
+                        "Merge the stops or verify their locations.",
                     );
+                    n.details = Some(pair_details(dist_m).into());
                     notices.push(n);
                 }
             }
@@ -3833,6 +4901,218 @@ fn check_geo_stop_analytics(
         let _ = derived.spatial_index.cell_deg;
     }
     drop(_tstp17);
+
+    // STP_046: a boardable stop (location_type 0/empty) with an empty parent_station that lies
+    // under 2 m from a station (location_type=1). Likely the station's platform with the link
+    // missing (upstream gtfs-validator PR #2218, `stop_too_close_to_non_parent_station`, which
+    // also counts stops that have another parent; that branch is left to a separate review).
+    // A fixed 2 m — not `stop_too_close_m`. One finding per stop, for the nearest station; a tie
+    // is broken by station_id. Null Island is skipped (GEO_016). Stations are sorted by latitude
+    // and only the ±2 m band is scanned, so the cost is O(n log n).
+    let _tstp46 = Timer::start("K6::geo::stp_046");
+    {
+        const STP_046_M: f64 = 2.0;
+        let band = STP_046_M / 1000.0 / 111.0;
+        let null_island = |la: f64, lo: f64| la.abs() < 0.1 && lo.abs() < 0.1;
+        fn parent_of(s: &crate::k2::stops::StopRecord) -> Option<&str> {
+            s.row
+                .get("parent_station")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        }
+        let mut stations: Vec<(f64, f64, &crate::k2::stops::StopRecord)> = records
+            .stops
+            .iter()
+            .filter(|s| s.location_type == Some(1))
+            .filter_map(|s| recoverable_stop_coord(s).map(|(la, lo)| (la, lo, s)))
+            .filter(|&(la, lo, _)| !null_island(la, lo))
+            .collect();
+        if !stations.is_empty() {
+            stations.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Stations with at least one physical (location_type 0/empty) child.
+            let with_platforms: HashSet<&str> = records
+                .stops
+                .iter()
+                .filter(|s| s.location_type.unwrap_or(0) == 0)
+                .filter_map(parent_of)
+                .collect();
+            let used = &records.stop_times_index.stop_id_set;
+            for s in &records.stops {
+                if s.location_type.unwrap_or(0) != 0 || parent_of(s).is_some() {
+                    continue;
+                }
+                let Some((la, lo)) = recoverable_stop_coord(s) else {
+                    continue;
+                };
+                if null_island(la, lo) {
+                    continue;
+                }
+                let from = stations.partition_point(|t| t.0 < la - band);
+                let mut nearest: Option<(f64, &crate::k2::stops::StopRecord)> = None;
+                for &(sla, slo, station) in &stations[from..] {
+                    if sla > la + band {
+                        break;
+                    }
+                    let dist_m = haversine_km(la, lo, sla, slo) * 1000.0;
+                    if dist_m >= STP_046_M {
+                        continue;
+                    }
+                    let closer = nearest.is_none_or(|(best_m, best)| {
+                        dist_m < best_m || (dist_m == best_m && station.stop_id < best.stop_id)
+                    });
+                    if closer {
+                        nearest = Some((dist_m, station));
+                    }
+                }
+                let Some((dist_m, station)) = nearest else {
+                    continue;
+                };
+                let mut n = k6_notice(
+                    ctr,
+                    "STP_046",
+                    EntityType::Stop,
+                    Some(s.stop_id.clone()),
+                    Some(s.stop_id.clone()),
+                    "stops.txt",
+                    Some(s.line),
+                    Some("parent_station"),
+                    Some(format!("{dist_m:.1}m → '{}'", station.stop_id)),
+                    None,
+                    format!(
+                        "Stop '{}' (code: '{}') has no parent_station but is {dist_m:.1}m from station '{}' (code: '{}').",
+                        s.stop_name.as_deref().unwrap_or(s.stop_id.as_str()),
+                        s.stop_id,
+                        station.stop_name.as_deref().unwrap_or(station.stop_id.as_str()),
+                        station.stop_id,
+                    ),
+                    "If this stop belongs to this station, fill in parent_station; otherwise check the coordinates and whether the record is needed.",
+                );
+                let mut d = std::collections::BTreeMap::new();
+                d.insert("station_id".to_string(), station.stop_id.clone());
+                d.insert("distance_m".to_string(), format!("{dist_m:.1}"));
+                d.insert(
+                    "station_has_platforms".to_string(),
+                    with_platforms
+                        .contains(station.stop_id.as_str())
+                        .to_string(),
+                );
+                d.insert(
+                    "stop_used".to_string(),
+                    used.contains(s.stop_id.as_str()).to_string(),
+                );
+                n.details = Some(d.into());
+                notices.push(n);
+            }
+        }
+    }
+    drop(_tstp46);
+
+    // STP_047: two station records for the same place. A physical child of station A lies under
+    // 2 m from another station B, and A and B are between `stop_too_close_m` (STP_016/017 own the
+    // closer station pairs) and 150 m apart. Measured on the corpus (2026-11-18): 863 station
+    // pairs in 88 feeds, mostly one place recorded twice ("PEPINIERE" / "Pépinière"). The unit is
+    // the station pair; one finding per pair, on the station whose child sits on the other, in
+    // file order. Null Island is skipped (GEO_016).
+    let _tstp47 = Timer::start("K6::geo::stp_047");
+    {
+        const STP_047_NEAR_M: f64 = 2.0;
+        const STP_047_MAX_M: f64 = 150.0;
+        let min_m = config.stop_too_close_m;
+        let band = STP_047_NEAR_M / 1000.0 / 111.0;
+        let null_island = |la: f64, lo: f64| la.abs() < 0.1 && lo.abs() < 0.1;
+        let mut by_id: HashMap<&str, (f64, f64, &crate::k2::stops::StopRecord)> = HashMap::new();
+        let mut stations: Vec<(f64, f64, &crate::k2::stops::StopRecord)> = Vec::new();
+        for s in records.stops.iter().filter(|s| s.location_type == Some(1)) {
+            if let Some((la, lo)) =
+                recoverable_stop_coord(s).filter(|&(la, lo)| !null_island(la, lo))
+            {
+                by_id.insert(s.stop_id.as_str(), (la, lo, s));
+                stations.push((la, lo, s));
+            }
+        }
+        if stations.len() > 1 {
+            stations.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
+            for s in records
+                .stops
+                .iter()
+                .filter(|s| s.location_type.unwrap_or(0) == 0)
+            {
+                let Some(parent) = s
+                    .row
+                    .get("parent_station")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                else {
+                    continue;
+                };
+                let Some(&(ala, alo, station_a)) = by_id.get(parent) else {
+                    continue;
+                };
+                let Some((la, lo)) =
+                    recoverable_stop_coord(s).filter(|&(la, lo)| !null_island(la, lo))
+                else {
+                    continue;
+                };
+                let from = stations.partition_point(|t| t.0 < la - band);
+                for &(bla, blo, station_b) in &stations[from..] {
+                    if bla > la + band {
+                        break;
+                    }
+                    if station_b.stop_id == station_a.stop_id {
+                        continue;
+                    }
+                    let stop_m = haversine_km(la, lo, bla, blo) * 1000.0;
+                    if stop_m >= STP_047_NEAR_M {
+                        continue;
+                    }
+                    let pair_m = haversine_km(ala, alo, bla, blo) * 1000.0;
+                    if pair_m < min_m || pair_m > STP_047_MAX_M {
+                        continue;
+                    }
+                    let (x, y) = (station_a.stop_id.as_str(), station_b.stop_id.as_str());
+                    if !seen_pairs.insert(if x < y { (x, y) } else { (y, x) }) {
+                        continue;
+                    }
+                    let name = |r: &crate::k2::stops::StopRecord| {
+                        r.stop_name
+                            .as_deref()
+                            .unwrap_or(r.stop_id.as_str())
+                            .to_string()
+                    };
+                    let mut n = k6_notice(
+                        ctr,
+                        "STP_047",
+                        EntityType::Stop,
+                        Some(station_a.stop_id.clone()),
+                        Some(station_a.stop_id.clone()),
+                        "stops.txt",
+                        Some(station_a.line),
+                        Some("stop_lat|stop_lon"),
+                        Some(format!("{pair_m:.1}m → '{}'", station_b.stop_id)),
+                        None,
+                        format!(
+                            "Stations '{}' (code: '{}') and '{}' (code: '{}') are {pair_m:.1}m apart, and stop '{}' of the first lies {stop_m:.1}m from the second — likely one place recorded twice.",
+                            name(station_a),
+                            station_a.stop_id,
+                            name(station_b),
+                            station_b.stop_id,
+                            s.stop_id,
+                        ),
+                        "Merge the two station records if they are one place, or move them apart; check the coordinates.",
+                    );
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert("other_station_id".to_string(), station_b.stop_id.clone());
+                    d.insert("distance_m".to_string(), format!("{pair_m:.1}"));
+                    d.insert("example_stop_id".to_string(), s.stop_id.clone());
+                    d.insert("stop_to_other_m".to_string(), format!("{stop_m:.1}"));
+                    n.details = Some(d.into());
+                    notices.push(n);
+                }
+            }
+        }
+    }
+    drop(_tstp47);
 
     // GEO_002: stop coordinates are outside the bounding box (feed-wide statistical anomaly).
     // Calculate the median coordinate of all stops in the feed and flag those far away.
@@ -3900,11 +5180,11 @@ fn check_geo_stop_analytics(
                     "stops.txt",
                     Some(stop.line),
                     Some("stop_lat|stop_lon"),
-                    Some(format!("({lat:.5},{lon:.5}) — median'dan {d:.0}km")),
-                    Some(format!("≤ {threshold_km:.0}km (feed medianından)")),
-                    format!("'{}' durağı (kod: '{}') feed medianından {d:.0}km uzakta (eşik {threshold_km:.0}km) — koordinat hatası olabilir.",
+                    Some(format!("({lat:.5},{lon:.5}) — {d:.0}km")),
+                    Some(format!("≤ {threshold_km:.0}km (from feed median)")),
+                    format!("Stop '{}' (code: '{}') is {d:.0}km from the feed median (threshold {threshold_km:.0}km) — it may be a coordinate error.",
                         stop.stop_name.as_deref().unwrap_or(stop.stop_id.as_str()), stop.stop_id),
-                    "stop_lat ve stop_lon değerlerini doğrulayın.",
+                    "Verify stop_lat and stop_lon values.",
                 );
                 // Map reference: the rule says "distance from the median", but without the median
                 // coordinate in the notice, the UI drew one pin and left "far from what?" unanswered.
@@ -3932,7 +5212,7 @@ fn check_geo_stop_analytics(
         let span_km = haversine_km(min_lat, min_lon, max_lat, max_lon);
         if span_km > 500.0 {
             // Very wide feed → informational notice.
-            notices.push(k6_notice(
+            let mut n = k6_notice(
                 ctr,
                 "GEO_014",
                 EntityType::Feed,
@@ -3943,9 +5223,55 @@ fn check_geo_stop_analytics(
                 None,
                 Some(format!("{span_km:.0} km")),
                 None,
-                format!("Feed coğrafi kapsamı geniş: {span_km:.0}km köşegen (bbox: {min_lat:.3},{min_lon:.3} → {max_lat:.3},{max_lon:.3})."),
-                "Bu bilgi notu; büyük ağlar için beklenen bir durumdur.",
-            ));
+                format!("The feed covers a wide area: {span_km:.0}km diagonal (bbox: {min_lat:.3},{min_lon:.3} → {max_lat:.3},{max_lon:.3})."),
+                "Informational notice; expected for large networks.",
+            );
+            // Planner context: the extent both ways and the stops farthest from the network's
+            // median point — the ones to check when the network is not meant to be this wide.
+            let real: Vec<(f64, f64)> = coords
+                .iter()
+                .copied()
+                .filter(|(la, lo)| !(la.abs() < 0.1 && lo.abs() < 0.1))
+                .collect();
+            let (ns_km, ew_km) = stop_extent_km(if real.is_empty() { &coords } else { &real });
+            let mut lats: Vec<f64> = coords.iter().map(|c| c.0).collect();
+            let mut lons: Vec<f64> = coords.iter().map(|c| c.1).collect();
+            lats.sort_by(f64::total_cmp);
+            lons.sort_by(f64::total_cmp);
+            let (med_lat, med_lon) = (lats[lats.len() / 2], lons[lons.len() / 2]);
+            let mut far: Vec<(f64, &str)> = records
+                .stops
+                .iter()
+                .filter(|s| !s.stop_id.is_empty())
+                .filter_map(|s| {
+                    let (la, lo) = recoverable_stop_coord(s)?;
+                    // A placeholder at 0,0 is GEO_016's finding, not a far stop.
+                    (!(la.abs() < 0.1 && lo.abs() < 0.1))
+                        .then(|| (haversine_km(med_lat, med_lon, la, lo), s.stop_id.as_str()))
+                })
+                .collect();
+            far.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+            // Only the stops that are actually far: at least half the farthest one's distance.
+            let cut = far.first().map(|f| f.0 / 2.0).unwrap_or(0.0);
+            far.retain(|f| f.0 >= cut);
+            far.truncate(GEO_LISTED_STOPS / 2);
+            let ids: Vec<&str> = far.iter().map(|f| f.1).collect();
+            let kms: Vec<String> = far.iter().map(|f| format!("{:.0}", f.0)).collect();
+            n.details = Some(
+                [
+                    ("span_km".to_string(), format!("{span_km:.0}")),
+                    ("ns_km".to_string(), format!("{ns_km:.1}")),
+                    ("ew_km".to_string(), format!("{ew_km:.1}")),
+                    ("med_lat".to_string(), format!("{med_lat:.6}")),
+                    ("med_lon".to_string(), format!("{med_lon:.6}")),
+                    ("example_stop_ids".to_string(), ids.join(",")),
+                    ("example_km".to_string(), kms.join(",")),
+                ]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<String, String>>()
+                .into(),
+            );
+            notices.push(n);
         }
     }
     // GEO_015: Japan coordinate bounds — when feed_lang=ja, stop coordinates must be in Japan.
@@ -3976,9 +5302,9 @@ fn check_geo_stop_analytics(
                         Some(stop.stop_id.clone()), Some(stop.stop_id.clone()),
                         "stops.txt", Some(stop.line), Some("stop_lat|stop_lon"),
                         Some(format!("{lat:.6},{lon:.6}")), None,
-                        format!("'{}' durağının koordinatları ({lat:.6},{lon:.6}) Japonya sınırları dışında (lat: 20.25–45.33, lon: 122.56–153.59).",
+                        format!("The coordinates of stop '{}' ({lat:.6},{lon:.6}) are outside Japan (lat: 20.25–45.33, lon: 122.56–153.59).",
                             name),
-                        "stop_lat ve stop_lon değerlerinin doğru olduğunu kontrol edin.",
+                        "Verify the stop coordinates; all stops in a Japanese feed (feed_lang: ja) must be within Japan.",
                     ));
                 }
             }
@@ -4004,8 +5330,8 @@ fn check_geo_stop_analytics(
                 Some(stop.stop_id.clone()), Some(stop.stop_id.clone()),
                 "stops.txt", Some(stop.line), Some("stop_lat|stop_lon"),
                 Some(format!("{lat:.6},{lon:.6}")), None,
-                format!("'{name}' durağının koordinatları ({lat:.6},{lon:.6}) Null Island yakınında — olası koordinat hatası."),
-                "stop_lat ve stop_lon değerlerinin gerçek konuma karşılık geldiğini doğrulayın.",
+                format!("The coordinates of stop '{name}' ({lat:.6},{lon:.6}) are near Null Island — a possible coordinate error."),
+                "Correct the stop_lat and stop_lon values; (0,0) is in the Gulf of Guinea — likely a missing coordinate.",
             ));
         }
     }
@@ -4027,8 +5353,8 @@ fn check_geo_stop_analytics(
                 Some(stop.stop_id.clone()), Some(stop.stop_id.clone()),
                 "stops.txt", Some(stop.line), Some("stop_lat"),
                 Some(format!("{lat:.6}")), None,
-                format!("'{name}' durağının enlemi ({lat:.6}) kutba aşırı yakın — olası koordinat hatası."),
-                "stop_lat değerinin gerçek konuma karşılık geldiğini doğrulayın.",
+                format!("The latitude of stop '{name}' ({lat:.6}) is extremely close to a pole — a possible coordinate error."),
+                "Verify that stop_lat reflects the real location.",
             ));
         }
     }
@@ -4059,15 +5385,37 @@ fn check_geo_stop_analytics(
                 .fold(f64::NEG_INFINITY, f64::max);
             let span_km = haversine_km(min_lat, min_lon, max_lat, max_lon);
             if span_km < 0.2 {
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr, "GEO_018", EntityType::Feed,
                     None, None, "", None, None,
                     Some(format!("{:.0}m", span_km * 1000.0)),
                     Some("≥200m".to_string()),
-                    format!("Feed'deki tüm {} durak {}m'lik bir alan içinde — test/yer tutucu veri olabilir.",
+                    format!("All {} stops in the feed are within an area of {}m — it may be test/placeholder data.",
                         coords.len(), (span_km * 1000.0) as u64),
-                    "Gerçek durak koordinatlarını stops.txt'e ekleyin.",
-                ));
+                    "Replace placeholder stop coordinates with real geographic locations.",
+                );
+                // Planner context: how many stops, the area's middle, and the first stops (their
+                // trips and routes are added in the shared stop context step).
+                let ids: Vec<&str> = records
+                    .stops
+                    .iter()
+                    .filter(|s| !s.stop_id.is_empty() && recoverable_stop_coord(s).is_some())
+                    .map(|s| s.stop_id.as_str())
+                    .take(GEO_LISTED_STOPS)
+                    .collect();
+                let det = n.details.get_or_insert_with(Default::default);
+                det.insert("stop_count".to_string(), coords.len().to_string());
+                det.insert("span_m".to_string(), format!("{:.0}", span_km * 1000.0));
+                det.insert(
+                    "mid_lat".to_string(),
+                    format!("{:.6}", (min_lat + max_lat) / 2.0),
+                );
+                det.insert(
+                    "mid_lon".to_string(),
+                    format!("{:.6}", (min_lon + max_lon) / 2.0),
+                );
+                det.insert("example_stop_ids".to_string(), ids.join(","));
+                notices.push(n);
             }
         }
     }
@@ -4097,8 +5445,8 @@ fn check_geo_stop_analytics(
                 Some(stop.stop_id.clone()), Some(stop.stop_id.clone()),
                 "stops.txt", Some(stop.line), Some("stop_lat|stop_lon"),
                 Some(format!("{:.0},{:.0}", lat, lon)), None,
-                format!("'{name}' durağının koordinatları ({:.0},{:.0}) tam sayı — düşük hassasiyetli veya yer tutucu veri.", lat, lon),
-                "stop_lat ve stop_lon değerlerini en az 5 ondalık basamakla güncelleyin.",
+                format!("The coordinates of stop '{name}' ({:.0},{:.0}) are integers — low-precision or placeholder data.", lat, lon),
+                "Update stop_lat and stop_lon with at least 5 decimal places of precision.",
             ));
         }
     }
@@ -4126,12 +5474,13 @@ fn check_geo_shape_analytics(
         // Threshold per shape: simplified long straight sections are legitimate on rail routes.
         let max_jump_km = shape_jump_threshold_km(shape_id, rail_shapes, config);
         let severe_km = max_jump_km * 3.0;
-        for (i, &dist) in seg.segment_distances_km.iter().enumerate() {
+        for &(i, dist) in &seg.jumps {
+            let i = i as usize;
             if dist > severe_km {
                 continue; // → GEO_007
             }
             if dist > max_jump_km {
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr,
                     "GEO_006",
                     EntityType::Shape,
@@ -4142,38 +5491,62 @@ fn check_geo_shape_analytics(
                     Some("shape_pt_lat|shape_pt_lon"),
                     Some(format!("{dist:.2} km (segment {i}→{})", i + 1)),
                     Some(format!("≤ {max_jump_km} km")),
-                    format!("'{shape_id}' güzergahının {i}→{}. segmentinde {dist:.2}km atlama — eşik {max_jump_km}km.",
+                    format!("Shape '{shape_id}' jumps {dist:.2}km in segment {i}→{} — threshold {max_jump_km}km.",
                         i + 1),
-                    "Aralarında koordinat eksik olan güzergah noktalarını ekleyin.",
-                ));
+                    "Add intermediate shape points to close the large gap.",
+                );
+                // Planner context: which stretch of the drawing (its two points are added in
+                // the shared context step) and how long it is against the threshold.
+                n.details = Some(shape_jump_details(i, dist, max_jump_km).into());
+                notices.push(n);
             }
         }
     }
 
     drop(_tg6);
 
-    // GEO_017: shape point near Null Island — at most one notice per shape.
+    // GEO_017: shape point near Null Island — at most one notice per shape, on its first such
+    // row (file order); the notice counts the shape's points at (0,0) and names the first one's
+    // order number (the points around it are added in the shared context step).
     {
-        let mut flagged: HashSet<u32> = HashSet::new();
-        for pt in &records.shapes {
-            if flagged.contains(&pt.shape_idx()) {
-                continue;
-            }
+        let mut first: Vec<(u32, usize)> = Vec::new();
+        let mut count: HashMap<u32, usize> = HashMap::new();
+        for (i, pt) in records.shapes.iter().enumerate() {
             let (Some(lat), Some(lon)) = (pt.shape_pt_lat(), pt.shape_pt_lon()) else {
                 continue;
             };
             if lat.abs() < 0.1 && lon.abs() < 0.1 {
-                flagged.insert(pt.shape_idx());
-                let sid = records.shape_interns.id(pt);
-                notices.push(k6_notice(
-                    ctr, "GEO_017", EntityType::Shape,
-                    Some(sid.to_string()), Some(sid.to_string()),
-                    "shapes.txt", Some(pt.line as u64), Some("shape_pt_lat|shape_pt_lon"),
-                    Some(format!("{lat:.6},{lon:.6}")), None,
-                    format!("'{sid}' şeklinde Null Island yakınında nokta bulundu ({lat:.6},{lon:.6}) — GPS veri hatası olabilir."),
-                    "shapes.txt'deki sıfır değerli koordinatları kontrol edin.",
-                ));
+                let c = count.entry(pt.shape_idx()).or_insert(0);
+                if *c == 0 {
+                    first.push((pt.shape_idx(), i));
+                }
+                *c += 1;
             }
+        }
+        for (sidx, i) in first {
+            let pt = &records.shapes[i];
+            let (lat, lon) = (
+                pt.shape_pt_lat().unwrap_or_default(),
+                pt.shape_pt_lon().unwrap_or_default(),
+            );
+            let sid = records.shape_interns.id(pt);
+            let mut n = k6_notice(
+                ctr, "GEO_017", EntityType::Shape,
+                Some(sid.to_string()), Some(sid.to_string()),
+                "shapes.txt", Some(pt.line as u64), Some("shape_pt_lat|shape_pt_lon"),
+                Some(format!("{lat:.6},{lon:.6}")), None,
+                format!("A point near Null Island was found in shape '{sid}' ({lat:.6},{lon:.6}) — it may be a GPS data error."),
+                "Check shapes.txt for rows with shape_pt_lat=0 and shape_pt_lon=0; these are likely GPS dropouts.",
+            );
+            let det = n.details.get_or_insert_with(Default::default);
+            det.insert(
+                "null_point_count".to_string(),
+                count.get(&sidx).copied().unwrap_or(1).to_string(),
+            );
+            if let Some(seq) = pt.shape_pt_sequence() {
+                det.insert("shape_pt_sequence".to_string(), seq.to_string());
+            }
+            notices.push(n);
         }
     }
 }
@@ -4234,15 +5607,21 @@ fn check_geo_shape_trip_analytics(
             }
             let count = shape_counts.get(shape_idx).copied().unwrap_or(0);
             if count >= 2 {
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr, "GEO_020", EntityType::Shape,
                     Some(shape_id.to_string()), Some(shape_id.to_string()),
                     // The violation is in the coordinate pair.
                     "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                     Some(format!("{lat:.6},{lon:.6}")), None,
-                    format!("'{shape_id}' şeklinin tüm {count} noktası ({lat:.6},{lon:.6}) koordinatında — dejenere geometri."),
-                    "shapes.txt'deki koordinatları gerçek güzergaha karşılık gelecek şekilde düzeltin.",
-                ));
+                    format!("All {count} points of shape '{shape_id}' are at coordinate ({lat:.6},{lon:.6}) — degenerate geometry."),
+                    "Correct the shape coordinates in shapes.txt to follow the actual route path.",
+                );
+                // Planner context: how many points and where they all are.
+                let det = n.details.get_or_insert_with(Default::default);
+                det.insert("point_count".to_string(), count.to_string());
+                det.insert("lat".to_string(), lat.to_string());
+                det.insert("lon".to_string(), lon.to_string());
+                notices.push(n);
             }
         }
     }
@@ -4253,6 +5632,8 @@ fn check_geo_shape_trip_analytics(
         // (lt=1) and child platform is NORMAL (hierarchy); counting them creates a false
         // "systematic coordinate problem" in feeds modeling stations/platforms such as Tokyo Toei.
         let mut coord_counts: HashMap<(i64, i64), u32> = HashMap::new();
+        // Planner context: the stops at each shared position (file order).
+        let mut coord_stops: HashMap<(i64, i64), Vec<&str>> = HashMap::new();
         for stop in &records.stops {
             if stop.location_type.unwrap_or(0) != 0 {
                 continue;
@@ -4262,6 +5643,10 @@ fn check_geo_shape_trip_analytics(
             };
             let key = ((lat * 1e6).round() as i64, (lon * 1e6).round() as i64);
             *coord_counts.entry(key).or_default() += 1;
+            coord_stops
+                .entry(key)
+                .or_default()
+                .push(stop.stop_id.as_str());
         }
         let total_stops = records
             .stops
@@ -4277,13 +5662,28 @@ fn check_geo_shape_trip_analytics(
             .sum();
         if total_stops >= 5 && shared as f64 / total_stops as f64 > 0.3 {
             let pct = shared as f64 / total_stops as f64 * 100.0;
-            notices.push(k6_notice(
+            let mut n = k6_notice(
                 ctr, "GEO_021", EntityType::Feed,
                 None, None, "stops.txt", None, None,
                 Some(format!("{pct:.0}%")), Some("≤30%".to_string()),
-                format!("{shared}/{total_stops} durak ({pct:.0}%) koordinatını başka bir durakla paylaşıyor — sistematik koordinat sorunu."),
-                "stops.txt'deki tekrar eden koordinatları düzeltin.",
-            ));
+                format!("{shared}/{total_stops} stops ({pct:.0}%) share their coordinate with another stop — a systematic coordinate problem."),
+                "Fix duplicate stop coordinates in stops.txt; each physical stop should have a unique location.",
+            );
+            // Planner context: the counts and the most crowded shared positions with their stops.
+            let mut groups: Vec<(&(i64, i64), &Vec<&str>)> =
+                coord_stops.iter().filter(|(_, v)| v.len() > 1).collect();
+            groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+            let det = n.details.get_or_insert_with(Default::default);
+            det.insert("shared_stops".to_string(), shared.to_string());
+            det.insert("total_stops".to_string(), total_stops.to_string());
+            for (i, ((la, lo), ids)) in groups.into_iter().take(GEO_LISTED_STOPS / 2).enumerate() {
+                det.insert(format!("group_{i}_lat"), format!("{:.6}", *la as f64 / 1e6));
+                det.insert(format!("group_{i}_lon"), format!("{:.6}", *lo as f64 / 1e6));
+                det.insert(format!("group_{i}_count"), ids.len().to_string());
+                let listed: Vec<&str> = ids.iter().copied().take(GEO_LISTED_STOPS / 2).collect();
+                det.insert(format!("group_{i}_stops"), listed.join(","));
+            }
+            notices.push(n);
         }
     }
 
@@ -4295,8 +5695,8 @@ fn check_geo_shape_trip_analytics(
                 ctr, "STM_044", EntityType::Feed,
                 None, None, "stop_times.txt", None, None,
                 Some(format!("{total_st}")), Some("≤2.000.000".to_string()),
-                format!("stop_times.txt'de {total_st} satır var — WASM tüketicileri için ciddi bellek/performans riski."),
-                "Büyük feed'leri zaman veya coğrafi bölgeye göre parçalara bölün.",
+                format!("stop_times.txt has {total_st} rows — a serious memory/performance risk for WASM consumers."),
+                "Split the feed into smaller geographic or time-based partitions.",
             ));
         }
     }
@@ -4324,7 +5724,7 @@ fn check_geo_shape_trip_analytics(
             } else {
                 max_dep_h
             };
-            for st in stops {
+            for (i, st) in stops.iter().enumerate() {
                 let Some((h, m, s)) = st.departure_time() else {
                     continue;
                 };
@@ -4334,16 +5734,21 @@ fn check_geo_shape_trip_analytics(
                         Some(trip_id.to_string()), Some(trip_id.to_string()),
                         "stop_times.txt", Some(st.line as u64), Some("departure_time"),
                         Some(format!("{h:02}:{m:02}:{s:02}")), Some(format!("≤{max_dep_h}:00:00")),
-                        format!("'{trip_id}' seferinde {h:02}:{m:02}:{s:02} kalkış saati — servis günü penceresini ({max_dep_h} saat) aşıyor."),
-                        "departure_time ve service_day_start_hour ayarını kontrol edin; bu pencereyi aşan değerler genellikle veri hatasıdır.",
+                        format!("Trip '{trip_id}' has a departure time of {h:02}:{m:02}:{s:02} — it exceeds the service day window ({max_dep_h} hours)."),
+                        "Check stop_times.txt and service_day_start_hour for this trip; departure times beyond the service day window usually indicate a data error.",
                     );
-                    // Let the planner see which stop has the departure beyond the window.
+                    // Let the planner see which stop has the departure beyond the window, with
+                    // its sequence and times and the previous and next row.
                     let mut d = std::collections::BTreeMap::new();
                     d.insert(
                         "stop_id".to_string(),
                         records.stop_times_index.stop_id_of(st).to_string(),
                     );
-                    n.details = Some(d.into());
+                    let mut d: gtfs_core::NoticeDetails = d.into();
+                    records
+                        .stop_times_index
+                        .add_row_neighbours(stops, i, &mut d);
+                    n.details = Some(d);
                     notices.push(n);
                     break; // one notice per trip is enough
                 }
@@ -4371,16 +5776,46 @@ fn check_geo_shape_trip_analytics(
                 let dep_suffix = stops
                     .first()
                     .and_then(|s| s.departure_time())
-                    .map(|(h, m, _)| format!(" {h:02}:{m:02} kalkışlı"))
+                    .map(|(h, m, _)| format!(" departing {h:02}:{m:02}"))
                     .unwrap_or_default();
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr, "STM_043", EntityType::Trip,
                     Some((*trip_id).to_string()), Some((*trip_id).to_string()),
                     "stop_times.txt", None, None,
                     Some(count.to_string()), Some("≤200".to_string()),
-                    format!("'{trip_id}'{dep_suffix} seferinde {count} durak var — olası veri birleştirme hatası."),
-                    "Bu sefer için stop_times.txt'i gözden geçirin; seferler mantıksal segmentlere ayrılabilir.",
-                ));
+                    format!("Trip '{trip_id}'{dep_suffix} has {count} stops — a possible data merge error."),
+                    "Review stop_times.txt for this trip; consider splitting into logical segments if routes share a single trip_id.",
+                );
+                // Planner context: the trip's ends and how many distinct stops it visits (a trip
+                // that passes the same stops again is the usual sign of merged trips).
+                if let (Some(first), Some(last)) = (stops.first(), stops.last()) {
+                    // Same keys as trip_span_details (STM_028/029), read from the K2 index here.
+                    let idx = &records.stop_times_index;
+                    let mut d = gtfs_core::NoticeDetails::new();
+                    d.insert(
+                        "first_stop_id".to_string(),
+                        idx.stop_id_of(first).to_string(),
+                    );
+                    if let Some(seq) = first.stop_sequence() {
+                        d.insert("first_stop_sequence".to_string(), seq.to_string());
+                    }
+                    if let Some(dep) = first.departure_time() {
+                        d.insert("first_departure".to_string(), format_hms(hms_to_secs(dep)));
+                    }
+                    d.insert("last_stop_id".to_string(), idx.stop_id_of(last).to_string());
+                    if let Some(seq) = last.stop_sequence() {
+                        d.insert("last_stop_sequence".to_string(), seq.to_string());
+                    }
+                    if let Some(arr) = last.arrival_time() {
+                        d.insert("last_arrival".to_string(), format_hms(hms_to_secs(arr)));
+                    }
+                    d.insert("stop_count".to_string(), count.to_string());
+                    let distinct: FxHashSet<&str> =
+                        stops.iter().map(|s| idx.stop_id_of(s)).collect();
+                    d.insert("distinct_stops".to_string(), distinct.len().to_string());
+                    n.details = Some(d);
+                }
+                notices.push(n);
             }
         }
     }
@@ -4395,14 +5830,19 @@ fn check_geo_shape_trip_analytics(
         }
         for (shape_id, count) in &shape_counts {
             if *count > config.max_shape_points {
-                notices.push(k6_notice(
+                let mut n026 = k6_notice(
                     ctr, "SHP_026", EntityType::Shape,
                     Some((*shape_id).to_string()), Some((*shape_id).to_string()),
                     "shapes.txt", None, None,
                     Some(count.to_string()), Some("≤5000".to_string()),
-                    format!("'{shape_id}' şeklinde {count} nokta var — harita render performansını olumsuz etkiler."),
-                    "shapes.txt'i basitleştirmek için Douglas-Peucker vb. bir algoritma kullanın.",
-                ));
+                    format!("Shape '{shape_id}' has {count} points — it hurts map rendering performance."),
+                    "Simplify shapes.txt using a path simplification algorithm (e.g., Douglas-Peucker) to reduce the point count.",
+                );
+                // Planner context: the point count against the limit.
+                let d = n026.details.get_or_insert_with(Default::default);
+                d.insert("point_count".to_string(), count.to_string());
+                d.insert("limit".to_string(), config.max_shape_points.to_string());
+                notices.push(n026);
             }
         }
     }
@@ -4456,9 +5896,9 @@ fn check_operational_analytics(
                 Some("≥ 2".to_string()),
                 {
                     let r = trip_to_route.get(trip_id).copied().unwrap_or(trip_id);
-                    format!("'{r}' hattının seferinde yalnızca {count} durak var — işlevsel sefer için en az 2 durak gerekli.")
+                    format!("A trip of route '{r}' has only {count} stops — a working trip needs at least 2 stops.")
                 },
-                "En az 2 durak içeren bir sefer tanımlayın.",
+                "Define a trip with at least 2 stops.",
             ));
         }
     }
@@ -4529,9 +5969,9 @@ fn check_operational_analytics(
                     None,
                     Some(format!("{count}× repeat")),
                     None,
-                    format!("'{}' hattının {}seferinde '{}' durağı (kod: '{}') {}× geçiyor — tekrarlayan operasyon deseni.",
+                    format!("On route '{}', the {}trip passes stop '{}' (code: '{}') {}× — a repeating operation pattern.",
                         route, dep, stop_name, dup_stop, count),
-                    "Bu rota deseni bilinçliyse işlem gerekmez; değilse stop_times.txt durak sırasını doğrulayın.",
+                    "No action is needed if this route pattern is intentional; otherwise verify the stop order.",
                 );
                 // Ordered stop list + repeated stop for the map.
                 let stop_list: Vec<&str> = stimes
@@ -4579,8 +6019,8 @@ fn check_operational_analytics(
                     Some("service_id"),
                     Some("0".to_string()),
                     Some("≥ 1".to_string()),
-                    format!("'{svc}' takviminde hiçbir aktif gün yok — bu takvimi kullanan seferler çalışmayacak."),
-                    "calendar.txt veya calendar_dates.txt'de geçerli aktif günler tanımlayın.",
+                    format!("Calendar '{svc}' has no active day — trips using this calendar will not run."),
+                    "Define active service dates in calendar.txt or calendar_dates.txt.",
                 ));
             }
         }
@@ -4606,8 +6046,8 @@ fn check_operational_analytics(
                     None,
                     Some("0".to_string()),
                     Some("≥ 1".to_string()),
-                    "Feed'deki hiçbir service_id aktif takvim günü içermiyor — tüm seferler pasif.".to_string(),
-                    "calendar.txt veya calendar_dates.txt'de en az bir servis için aktif gün tanımlayın.",
+                    "No service_id in the feed has an active calendar day — every trip is inactive.".to_string(),
+                    "Define at least one active day for a service in calendar.txt or calendar_dates.txt.",
                 ));
             }
         }
@@ -4623,13 +6063,27 @@ fn check_operational_analytics(
             })
         });
         if !active_in_7days {
-            notices.push(k6_notice(
+            let mut n023 = k6_notice(
                 ctr, "TRP_023", EntityType::Feed,
                 None, None, "calendar.txt", None, None,
                 Some("0".to_string()), None,
-                "Önümüzdeki 7 günde aktif sefer bulunamadı — feed yakında devre dışı kalabilir.".to_string(),
-                "calendar.txt veya calendar_dates.txt'i güncelleyin ya da yeni bir feed yayınlayın.",
-            ));
+                "No active trips in the next 7 days — the feed may soon go out of service.".to_string(),
+                "Update calendar.txt or calendar_dates.txt, or publish a new feed.",
+            );
+            // Planner context: the next day any calendar runs, when there is one.
+            let next = derived
+                .calendar_bitmap
+                .active_dates
+                .values()
+                .flat_map(|dates| dates.iter().copied())
+                .filter(|&d| yyyymmdd_to_jdn(d) >= today_jdn + 7)
+                .min();
+            if let Some(next) = next {
+                n023.details
+                    .get_or_insert_with(Default::default)
+                    .insert("next_active", next.to_string());
+            }
+            notices.push(n023);
         }
     }
 
@@ -4640,27 +6094,33 @@ fn check_operational_analytics(
         let today_jdn = yyyymmdd_to_jdn(today_yyyymmdd);
         // service_id → (affected trip count, first trip row)
         let mut inactive_by_service: FxHashMap<&str, (u32, u64)> = FxHashMap::default();
+        // service_id → inactive in the next 7 days; once per calendar, not once per trip.
+        let mut inactive: FxHashMap<&str, bool> = FxHashMap::default();
         for trip in &records.trips {
             if trip.trip_id.is_empty() {
                 continue;
             }
-            let dates = derived.calendar_bitmap.active_dates.get(ti_opr.service_id(trip));
-            let active_in_7 = dates
-                .map(|dates| {
-                    dates.iter().any(|&d| {
-                        let djdn = yyyymmdd_to_jdn(d);
-                        djdn >= today_jdn && djdn < today_jdn + 7
+            let service = ti_opr.service_id(trip);
+            let is_inactive = *inactive.entry(service).or_insert_with(|| {
+                let dates = derived.calendar_bitmap.active_dates.get(service);
+                let active_in_7 = dates
+                    .map(|dates| {
+                        dates.iter().any(|&d| {
+                            let djdn = yyyymmdd_to_jdn(d);
+                            djdn >= today_jdn && djdn < today_jdn + 7
+                        })
                     })
-                })
-                .unwrap_or(false);
-            // A service not yet started (first active day after today) is not a defect:
-            // it is the timetable for a future period in the same dataset (e.g. Goshogawara's
-            // winter service). Same rationale as CAL_017; if the entire feed is future, the
-            // condition is already reported by CAL_015/CAL_017/TRP_023.
-            let not_started = dates
-                .and_then(|dates| dates.iter().copied().min())
-                .is_some_and(|first| first > today_yyyymmdd);
-            if !active_in_7 && !not_started {
+                    .unwrap_or(false);
+                // A service not yet started (first active day after today) is not a defect:
+                // it is the timetable for a future period in the same dataset (e.g. Goshogawara's
+                // winter service). Same rationale as CAL_017; if the entire feed is future, the
+                // condition is already reported by CAL_015/CAL_017/TRP_023.
+                let not_started = dates
+                    .and_then(|dates| dates.iter().copied().min())
+                    .is_some_and(|first| first > today_yyyymmdd);
+                !active_in_7 && !not_started
+            });
+            if is_inactive {
                 let e = inactive_by_service
                     .entry(ti_opr.service_id(trip))
                     .or_insert((0, trip.line));
@@ -4671,14 +6131,33 @@ fn check_operational_analytics(
         let mut services: Vec<(&str, (u32, u64))> = inactive_by_service.into_iter().collect();
         services.sort_by(|a, b| a.0.cmp(b.0));
         for (service_id, (count, line)) in services {
-            notices.push(k6_notice(
+            let mut notice = k6_notice(
                 ctr, "CAL_024", EntityType::Service,
                 Some(service_id.to_string()), Some(service_id.to_string()),
                 "trips.txt", Some(line), Some("service_id"),
                 Some(count.to_string()), None,
-                format!("'{service_id}' takvimi önümüzdeki 7 günde aktif değil — {count} sefer etkileniyor."),
-                "calendar.txt veya calendar_dates.txt'i güncelleyin ya da yeni bir feed yayınlayın.",
-            ));
+                format!("Calendar '{service_id}' is not active in the next 7 days — {count} trips affected."),
+                "Update the service calendar or publish a new feed.",
+            );
+            // Planner context: the next day the calendar runs again, when there is one.
+            let next_active = derived
+                .calendar_bitmap
+                .active_dates
+                .get(service_id)
+                .and_then(|dates| {
+                    dates
+                        .iter()
+                        .copied()
+                        .filter(|&d| yyyymmdd_to_jdn(d) >= today_jdn + 7)
+                        .min()
+                });
+            if let Some(next) = next_active {
+                notice
+                    .details
+                    .get_or_insert_with(Default::default)
+                    .insert("next_active", next.to_string());
+            }
+            notices.push(notice);
         }
     }
 
@@ -4701,9 +6180,9 @@ fn check_operational_analytics(
                     Some(trip.trip_id.to_string()), Some(trip.trip_id.to_string()),
                     "trips.txt", Some(trip.line), Some("service_id"),
                     Some(svc.to_string()), None,
-                    format!("service_id '{}' için geçerli hizmet tarihi yok; '{}' seferi hiçbir zaman çalışmayacak.",
+                    format!("service_id '{}' has no valid service date; trip '{}' will never run.",
                         svc, trip.trip_id),
-                    "service_id'nin calendar.txt veya calendar_dates.txt'te aktif tarihlere sahip olduğundan emin olun.",
+                    "Ensure the service_id has active dates in calendar.txt or calendar_dates.txt.",
                 ));
             }
         }
@@ -4722,25 +6201,48 @@ fn check_operational_analytics(
                 .iter()
                 .filter(|t| !t.trip_id.is_empty() && t.wheelchair_accessible.unwrap_or(0) == 0)
                 .count();
+            // Planner context: the first trips (file order) without wheelchair information.
+            let mut unset_trips: Vec<(u64, &str)> = records
+                .trips
+                .iter()
+                .filter(|t| !t.trip_id.is_empty() && t.wheelchair_accessible.unwrap_or(0) == 0)
+                .map(|t| (t.line, t.trip_id.as_str()))
+                .collect();
+            unset_trips.sort_unstable();
+            let unset_examples: Vec<&str> = unset_trips
+                .iter()
+                .take(TRP_WHEELCHAIR_EXAMPLES)
+                .map(|&(_, t)| t)
+                .collect();
+            let wheelchair_details = |n: &mut Notice| {
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("missing_trips", unset.to_string());
+                details.insert("trip_count", total.to_string());
+                details.insert("example_trips", unset_examples.join(","));
+            };
             if unset == total {
-                notices.push(k6_notice(
+                let mut n029 = k6_notice(
                     ctr, "TRP_029", EntityType::Feed,
                     None, None,
                     "trips.txt", None, Some("wheelchair_accessible"),
                     Some(format!("{total}")), Some("1 or 2".to_string()),
-                    format!("{total} seferin hiçbirinde wheelchair_accessible bilgisi girilmemiş."),
-                    "Tekerlekli sandalye erişilebilirliğini wheelchair_accessible alanıyla bildirin (1=erişilebilir, 2=erişilemez).",
-                ));
+                    format!("None of the {total} trips has wheelchair_accessible information."),
+                    "Report wheelchair accessibility using the wheelchair_accessible field (1=accessible, 2=not accessible).",
+                );
+                wheelchair_details(&mut n029);
+                notices.push(n029);
             } else if unset > 0 {
-                notices.push(k6_notice(
+                let mut n028 = k6_notice(
                     ctr, "TRP_028", EntityType::Feed,
                     None, None,
                     "trips.txt", None, Some("wheelchair_accessible"),
                     Some(format!("{unset}/{total}")), Some("0".to_string()),
-                    format!("{total} seferin {unset} tanesinde wheelchair_accessible bilgisi eksik ({:.0}%).",
+                    format!("wheelchair_accessible is missing on {unset} of {total} trips ({:.0}%).",
                         unset as f64 / total as f64 * 100.0),
-                    "Tüm seferlerin wheelchair_accessible alanını doldurun (1=erişilebilir, 2=erişilemez).",
-                ));
+                    "Fill the wheelchair_accessible field for all trips (1=accessible, 2=not accessible).",
+                );
+                wheelchair_details(&mut n028);
+                notices.push(n028);
             }
         }
     }
@@ -4764,25 +6266,81 @@ fn check_operational_analytics(
                         && matches!(s.wheelchair_boarding, None | Some(0))
                 })
                 .count();
+            // Planner context: the stops without the information that most trips call at (the
+            // ones riders meet most), with their trip counts.
+            let mut calls: Vec<u32> = vec![0; records.stop_times_index.stop_intern.len()];
+            for st in &records.stop_times_index.rows {
+                if let Some(c) = calls.get_mut(st.stop_idx as usize) {
+                    *c += 1;
+                }
+            }
+            let mut busiest: Vec<(u32, &str)> = records
+                .stops
+                .iter()
+                .filter(|s| {
+                    !s.stop_id.is_empty()
+                        && matches!(s.location_type, None | Some(0))
+                        && matches!(s.wheelchair_boarding, None | Some(0))
+                })
+                .map(|s| {
+                    let n = records
+                        .stop_times_index
+                        .stop_id_to_idx
+                        .get(s.stop_id.as_str())
+                        .and_then(|&i| calls.get(i as usize).copied())
+                        .unwrap_or(0);
+                    (n, s.stop_id.as_str())
+                })
+                .collect();
+            busiest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+            busiest.truncate(STP037_EXAMPLES);
+            let wheelchair_stop_details = |n: &mut Notice| {
+                let mut d = std::collections::BTreeMap::new();
+                d.insert("missing_stops".to_string(), unset.to_string());
+                d.insert("stop_count".to_string(), total.to_string());
+                if !busiest.is_empty() {
+                    d.insert(
+                        "example_stops".to_string(),
+                        busiest
+                            .iter()
+                            .map(|(_, id)| *id)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    d.insert(
+                        "example_stop_calls".to_string(),
+                        busiest
+                            .iter()
+                            .map(|(c, _)| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+                n.details = Some(d.into());
+            };
             if unset == total {
-                notices.push(k6_notice(
+                let mut n038 = k6_notice(
                     ctr, "STP_038", EntityType::Feed,
                     None, None,
                     "stops.txt", None, Some("wheelchair_boarding"),
                     Some(format!("{total}")), Some("1 or 2".to_string()),
-                    format!("{total} fiziksel durağın hiçbirinde wheelchair_boarding bilgisi girilmemiş."),
-                    "Durakların tekerlekli sandalye erişilebilirliğini wheelchair_boarding ile bildirin (1=erişilebilir, 2=erişilemez).",
-                ));
+                    format!("None of the {total} physical stops has wheelchair_boarding information."),
+                    "Report stop wheelchair accessibility using wheelchair_boarding (1=accessible, 2=not accessible).",
+                );
+                wheelchair_stop_details(&mut n038);
+                notices.push(n038);
             } else if unset > 0 {
-                notices.push(k6_notice(
+                let mut n037 = k6_notice(
                     ctr, "STP_037", EntityType::Feed,
                     None, None,
                     "stops.txt", None, Some("wheelchair_boarding"),
                     Some(format!("{unset}/{total}")), Some("0".to_string()),
-                    format!("{total} fiziksel durağın {unset} tanesinde wheelchair_boarding bilgisi eksik ({:.0}%).",
+                    format!("wheelchair_boarding information is missing on {unset} of {total} physical stops ({:.0}%).",
                         unset as f64 / total as f64 * 100.0),
-                    "Eksik duraklarda wheelchair_boarding alanını 1 (erişilebilir) veya 2 (erişilemez) olarak doldurun.",
-                ));
+                    "Fill wheelchair_boarding (1=accessible, 2=not accessible) on the stops that are missing it.",
+                );
+                wheelchair_stop_details(&mut n037);
+                notices.push(n037);
             }
         }
     }
@@ -4849,10 +6407,10 @@ fn check_operational_analytics(
             let n = trips.len();
             let type_list: Vec<String> = types.iter().map(|t| t.to_string()).collect();
             let msg = if n == 1 {
-                format!("block_id '{bid}' içinde farklı rota tipleri: '{first_trip}' tip-{first_type} ve '{}' tip-{}.",
+                format!("Different route types within block_id '{bid}': '{first_trip}' type-{first_type} and '{}' type-{}.",
                     trips[0], type_list[0])
             } else {
-                format!("block_id '{bid}' içinde farklı rota tipleri: '{first_trip}' tip-{first_type}, ayrıca {n} seferde tip-{}. Tek blok, tek kök neden: seferler ayrı ayrı listelenmez.",
+                format!("Different route types within block_id '{bid}': '{first_trip}' type-{first_type}, plus type-{} on {n} trips. One block, one root cause: trips are not listed one by one.",
                     type_list.join("/"))
             };
             let mut notice = k6_notice(
@@ -4867,7 +6425,7 @@ fn check_operational_analytics(
                 Some(format!("route_type={}", type_list.join("/"))),
                 Some(format!("route_type={first_type}")),
                 msg,
-                "Aynı block içindeki tüm seferlerin aynı rota tipine sahip olmasını sağlayın.",
+                "Ensure all trips in the same block have the same route type.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("block_id".to_string(), bid.to_string());
@@ -4957,15 +6515,25 @@ fn check_operational_analytics(
                                 continue;
                             }
                         }
-                        notices.push(k6_notice(
+                        let mut n022 = k6_notice(
                             ctr, "TRP_022", EntityType::Trip,
                             Some(tid_a.to_string()), Some(tid_a.to_string()),
                             "trips.txt", None, Some("block_id"),
                             Some(format!("{tid_a} / {tid_b}")),
                             None,
-                            format!("block_id '{block_id}' içinde '{tid_a}' ve '{tid_b}' seferlerinin saatleri çakışıyor."),
-                            "Aynı araç bloğundaki seferlerin saatlerini örtüşmeyecek şekilde düzenleyin.",
-                        ));
+                            format!("Within block_id '{block_id}', the times of trips '{tid_a}' and '{tid_b}' overlap."),
+                            "Arrange trips in the same vehicle block so their times do not overlap.",
+                        );
+                        // Planner context: the block, the other trip and both trips' start and end.
+                        let hm = |s: u32| format!("{:02}:{:02}", s / 3600, s / 60 % 60);
+                        let details = n022.details.get_or_insert_with(Default::default);
+                        details.insert("block_id", block_id.to_string());
+                        details.insert("other_trip_id", tid_b.to_string());
+                        details.insert("start", hm(dep_a));
+                        details.insert("end", hm(arr_a));
+                        details.insert("other_start", hm(dep_b));
+                        details.insert("other_end", hm(arr_b));
+                        notices.push(n022);
                     }
                 }
             }
@@ -4991,15 +6559,34 @@ fn check_operational_analytics(
             // trigger also triggered TRP_025 (100% > 80%), producing two INFO notices for the same
             // feed-level fact. Now TRP_025 = 80–99%, TRP_029 = 100%.
             if ratio > 0.80 && unknown < total {
-                notices.push(k6_notice(
+                let mut n025 = k6_notice(
                     ctr, "TRP_025", EntityType::Feed,
                     None, None, "trips.txt", None, Some("wheelchair_accessible"),
                     Some(format!("{:.0}%", ratio * 100.0)),
                     Some("≤ 80%".to_string()),
-                    format!("Seferlerin %{:.0}'ında wheelchair_accessible bilgisi eksik veya bilinmiyor (0) — erişilebilirlik verisi yetersiz.",
+                    format!("wheelchair_accessible is missing or unknown (0) on {:.0}% of trips — accessibility data is insufficient.",
                         ratio * 100.0),
-                    "trips.txt'deki wheelchair_accessible alanını 1 (erişilebilir) veya 2 (erişilemez) olarak doldurun.",
-                ));
+                    "Fill the wheelchair_accessible field in trips.txt with 1 (accessible) or 2 (not accessible).",
+                );
+                // Planner context: counts and the first trips (file order) without the information.
+                let mut unknown_trips: Vec<(u64, &str)> = records
+                    .trips
+                    .iter()
+                    .filter(|t| !t.trip_id.is_empty())
+                    .filter(|t| matches!(t.wheelchair_accessible, None | Some(0)))
+                    .map(|t| (t.line, t.trip_id.as_str()))
+                    .collect();
+                unknown_trips.sort_unstable();
+                let examples: Vec<&str> = unknown_trips
+                    .iter()
+                    .take(TRP_WHEELCHAIR_EXAMPLES)
+                    .map(|&(_, t)| t)
+                    .collect();
+                let details = n025.details.get_or_insert_with(Default::default);
+                details.insert("missing_trips", unknown.to_string());
+                details.insert("trip_count", total.to_string());
+                details.insert("example_trips", examples.join(","));
+                notices.push(n025);
             }
         }
     }
@@ -5013,6 +6600,34 @@ fn check_operational_analytics(
 /// time, or that the trip has no times at all.
 /// STM_028/029: total duration is measured from the trip edges; show the first departure and last
 /// arrival stops with their times to the planner.
+/// STM_028: the longest step between consecutive timed stops of a trip (departure of the earlier
+/// stop, or its arrival, to arrival of the later one, or its departure); `None` with fewer than
+/// two timed stops.
+fn longest_timed_gap(
+    stimes: &[CompactStopTime],
+) -> Option<(&CompactStopTime, &CompactStopTime, u32)> {
+    let mut best: Option<(&CompactStopTime, &CompactStopTime, u32)> = None;
+    let mut previous: Option<(&CompactStopTime, u32)> = None;
+    for row in stimes {
+        let Some(arrival) = row.arrival_time().or(row.departure_time()).map(hms_to_secs) else {
+            continue;
+        };
+        if let Some((before, from)) = previous {
+            let gap = arrival.saturating_sub(from);
+            if best.is_none_or(|(_, _, g)| gap > g) {
+                best = Some((before, row, gap));
+            }
+        }
+        let leave = row
+            .departure_time()
+            .or(row.arrival_time())
+            .map(hms_to_secs)
+            .unwrap_or(arrival);
+        previous = Some((row, leave));
+    }
+    best
+}
+
 fn trip_span_details(
     idx: &StopTimesIndex<'_>,
     first: &CompactStopTime,
@@ -5020,10 +6635,16 @@ fn trip_span_details(
 ) -> gtfs_core::NoticeDetails {
     let mut d = gtfs_core::NoticeDetails::new();
     d.insert("first_stop_id".to_string(), idx.stop_id_of(first).to_string());
+    if let Some(seq) = first.stop_sequence() {
+        d.insert("first_stop_sequence".to_string(), seq.to_string());
+    }
     if let Some(dep) = first.departure_time() {
         d.insert("first_departure".to_string(), format_hms(hms_to_secs(dep)));
     }
     d.insert("last_stop_id".to_string(), idx.stop_id_of(last).to_string());
+    if let Some(seq) = last.stop_sequence() {
+        d.insert("last_stop_sequence".to_string(), seq.to_string());
+    }
     if let Some(arr) = last.arrival_time() {
         d.insert("last_arrival".to_string(), format_hms(hms_to_secs(arr)));
     }
@@ -5059,6 +6680,72 @@ fn edge_time_details(
     d
 }
 
+/// Add the two rows immediately following the first stop. These keys are separate from
+/// `next_*`, which keeps its existing meaning: the nearest following row that has a time.
+fn add_stm015_following_rows(
+    details: &mut gtfs_core::NoticeDetails,
+    idx: &StopTimesIndex<'_>,
+    stimes: &[CompactStopTime],
+) {
+    for (prefix, row) in [("following", stimes.get(1)), ("following2", stimes.get(2))] {
+        let Some(row) = row else { continue };
+        details.insert(format!("{prefix}_stop_id"), idx.stop_id_of(row).to_string());
+        if let Some(sequence) = row.stop_sequence() {
+            details.insert(format!("{prefix}_stop_sequence"), sequence.to_string());
+        }
+        if let Some(arrival) = row.arrival_time() {
+            details.insert(
+                format!("{prefix}_arrival"),
+                format_hms(hms_to_secs(arrival)),
+            );
+        }
+        if let Some(departure) = row.departure_time() {
+            details.insert(
+                format!("{prefix}_departure"),
+                format_hms(hms_to_secs(departure)),
+            );
+        }
+    }
+}
+
+/// Add the two rows immediately preceding the last stop. These keys are separate from
+/// `prev_*`, which keeps its existing meaning: the nearest preceding row that has a time.
+fn add_stm016_preceding_rows(
+    details: &mut gtfs_core::NoticeDetails,
+    idx: &StopTimesIndex<'_>,
+    stimes: &[CompactStopTime],
+) {
+    let rows = [
+        (
+            "preceding",
+            stimes.len().checked_sub(2).and_then(|i| stimes.get(i)),
+        ),
+        (
+            "preceding2",
+            stimes.len().checked_sub(3).and_then(|i| stimes.get(i)),
+        ),
+    ];
+    for (prefix, row) in rows {
+        let Some(row) = row else { continue };
+        details.insert(format!("{prefix}_stop_id"), idx.stop_id_of(row).to_string());
+        if let Some(sequence) = row.stop_sequence() {
+            details.insert(format!("{prefix}_stop_sequence"), sequence.to_string());
+        }
+        if let Some(arrival) = row.arrival_time() {
+            details.insert(
+                format!("{prefix}_arrival"),
+                format_hms(hms_to_secs(arrival)),
+            );
+        }
+        if let Some(departure) = row.departure_time() {
+            details.insert(
+                format!("{prefix}_departure"),
+                format_hms(hms_to_secs(departure)),
+            );
+        }
+    }
+}
+
 fn check_stoptimes_derived(idx: &StopTimesIndex<'_>, notices: &mut Vec<Notice>, ctr: &mut u32) {
     // STM_015 / STM_016: required time fields for the first/last stop.
     for (&trip_id, stimes) in &idx.by_trip {
@@ -5066,7 +6753,7 @@ fn check_stoptimes_derived(idx: &StopTimesIndex<'_>, notices: &mut Vec<Notice>, 
         let dep_suffix = stimes
             .first()
             .and_then(|s| s.departure_time())
-            .map(|(h, m, _)| format!(" {h:02}:{m:02} kalkışlı"))
+            .map(|(h, m, _)| format!(" departing {h:02}:{m:02}"))
             .unwrap_or_default();
         // Flex guard: the spec FORBIDS arrival_time/departure_time when
         // `start_pickup_drop_off_window` or `end_pickup_drop_off_window` is defined
@@ -5105,10 +6792,15 @@ fn check_stoptimes_derived(idx: &StopTimesIndex<'_>, notices: &mut Vec<Notice>, 
                     Some("arrival_time"),
                     None,
                     Some("HH:MM:SS".to_string()),
-                    format!("trip_id '{trip_id}' seferinin ilk durağında arrival_time eksik."),
-                    "İlk stop_times satırına arrival_time girin.",
+                    format!("arrival_time is missing at the first stop of trip_id '{trip_id}'."),
+                    "Enter an arrival_time for the first stop_times row.",
                 );
-                n.details = Some(edge_time_details(idx, stimes, first, "next"));
+                let mut details = edge_time_details(idx, stimes, first, "next");
+                if let Some(sequence) = first.stop_sequence() {
+                    details.insert("stop_sequence".to_string(), sequence.to_string());
+                }
+                add_stm015_following_rows(&mut details, idx, stimes);
+                n.details = Some(details);
                 notices.push(n);
             }
         }
@@ -5127,10 +6819,15 @@ fn check_stoptimes_derived(idx: &StopTimesIndex<'_>, notices: &mut Vec<Notice>, 
                     Some(trip_id.to_string()), Some(trip_id.to_string()),
                     "stop_times.txt", Some(last.line as u64),
                     Some("arrival_time"), None, Some("HH:MM:SS".to_string()),
-                    format!("trip_id '{trip_id}'{dep_suffix} seferinin son durağında arrival_time eksik."),
-                    "Son stop_times satırına arrival_time girin.",
+                    format!("arrival_time is missing at the last stop of trip_id '{trip_id}'{dep_suffix}."),
+                    "Enter an arrival_time for the last stop_times row.",
                 );
-                n.details = Some(edge_time_details(idx, stimes, last, "prev"));
+                let mut details = edge_time_details(idx, stimes, last, "prev");
+                if let Some(sequence) = last.stop_sequence() {
+                    details.insert("stop_sequence".to_string(), sequence.to_string());
+                }
+                add_stm016_preceding_rows(&mut details, idx, stimes);
+                n.details = Some(details);
                 notices.push(n);
             }
         }
@@ -5207,10 +6904,16 @@ fn check_route_trip_quality(
                 None,
                 {
                     let rname = route_short.get(*route_id).copied().unwrap_or(route_id);
-                    format!("'{rname}' hattında yalnızca 1 sefer var — düşük frekans sinyali.")
+                    format!("Route '{rname}' has only 1 trip — a low frequency signal.")
                 },
-                "Bu rotaya ek seferler ekleyin ya da frekans bazlı tanım kullanın.",
+                "Add more trips to this route or use frequency-based definitions.",
             );
+            // Planner context: the route's one trip.
+            if let Some(trip) = trips.first() {
+                n013.details
+                    .get_or_insert_with(Default::default)
+                    .insert("example_trip_id", trip.trip_id.to_string());
+            }
             // The single trip's service calendar (if any) — fills R2's "Service Calendar" column.
             if let Some(svc) = trips
                 .first()
@@ -5236,7 +6939,7 @@ fn check_route_trip_quality(
                 .unwrap_or(false)
         });
         if !has_active {
-            notices.push(k6_notice(
+            let mut n016 = k6_notice(
                 ctr,
                 "RTS_016",
                 EntityType::Route,
@@ -5249,10 +6952,25 @@ fn check_route_trip_quality(
                 None,
                 {
                     let rname = route_short.get(*route_id).copied().unwrap_or(route_id);
-                    format!("'{rname}' hattının hiçbir seferinde aktif takvim günü yok.")
+                    format!("No trip of route '{rname}' has an active calendar day.")
                 },
-                "calendar.txt veya calendar_dates.txt'deki servis tanımlarını düzeltin.",
-            ));
+                "Fix service definitions in calendar.txt or calendar_dates.txt.",
+            );
+            // Planner context: the calendars the route's trips are on.
+            let mut services: Vec<&str> = trips
+                .iter()
+                .map(|t| ti_rtq.service_id(t))
+                .filter(|s| !s.is_empty())
+                .collect();
+            services.sort_unstable();
+            services.dedup();
+            services.truncate(RTS016_SERVICES);
+            if !services.is_empty() {
+                n016.details
+                    .get_or_insert_with(Default::default)
+                    .insert("services", services.join(","));
+            }
+            notices.push(n016);
         }
     }
     drop(_t3);
@@ -5299,10 +7017,10 @@ fn check_route_trip_quality(
                 {
                     let rid = ti_rtq.route_id(trip);
                     let rname = route_short.get(rid).copied().unwrap_or(rid);
-                    let dep = trip_first_dep.get(trip.trip_id.as_str()).map(|s| format!(" {} kalkışlı", s)).unwrap_or_default();
-                    format!("'{}' hattının{dep} seferinde yön adı (trip_headsign) ve kısa ad girilmemiş — yolcu bilgisi yok.", rname)
+                    let dep = trip_first_dep.get(trip.trip_id.as_str()).map(|s| format!(" departing {}", s)).unwrap_or_default();
+                    format!("Route '{}' trip{dep} has no direction name (trip_headsign) or short name — no rider information.", rname)
                 },
-                "trip_headsign veya trip_short_name alanını doldurun.",
+                "Fill in trip_headsign or trip_short_name.",
             ));
         }
     }
@@ -5461,9 +7179,9 @@ fn check_route_trip_quality(
                     .unwrap_or(ti_rtq.route_id(trip));
                 let dep = trip_first_dep
                     .get(trip.trip_id.as_str())
-                    .map(|s| format!(" {} kalkışlı", s))
+                    .map(|s| format!(" departing {}", s))
                     .unwrap_or_default();
-                notices.push(k6_notice(
+                let mut n020 = k6_notice(
                     ctr,
                     "TRP_020",
                     EntityType::Trip,
@@ -5475,11 +7193,19 @@ fn check_route_trip_quality(
                     Some(headsign.to_string()),
                     None,
                     format!(
-                        "'{}' hattının{dep} seferinde yön adı '{}' terminal durak değil, ara durak adıyla eşleşiyor.",
+                        "Route '{}' trip{dep} has direction name '{}' that matches an intermediate stop, not the terminal.",
                         rname, headsign
                     ),
-                    "Headsign bilinçli bir ana hedefi gösteriyorsa işlem gerekmez; değilse yön adını doğrulayın.",
-                ));
+                    "No action is needed if the headsign intentionally names a major destination; otherwise verify the direction label.",
+                );
+                // Planner context: the intermediate stop the headsign names and the real last stop.
+                let details = n020.details.get_or_insert_with(Default::default);
+                details.insert("stop_id", idx.stop_id_of(st).to_string());
+                if let Some(seq) = st.stop_sequence() {
+                    details.insert("stop_sequence", seq.to_string());
+                }
+                details.insert("last_stop_id", terminal_stop_id.to_string());
+                notices.push(n020);
                 // #15: TRP_020 is Entity-scoped (trip_id) → dedup reduces it to one per trip.
                 // Emitting for EVERY matching intermediate stop (on a large feed) created and then
                 // discarded hundreds of thousands of intermediate notices; stop at the first match (same result).
@@ -5543,10 +7269,10 @@ fn check_route_trip_quality(
                         Some(route_url.to_string()),
                         None,
                         format!(
-                            "'{}' hattının route_url değeri acente URL'siyle aynı: '{route_url}'.",
+                            "The route_url of route '{}' is the same as the agency URL: '{route_url}'.",
                             rname
                         ),
-                        "route_url'yi bu hata özgü bir sayfaya yönlendirin ya da boş bırakın.",
+                        "Point route_url to a route-specific page or leave it empty.",
                     ));
                 }
             }
@@ -5573,7 +7299,21 @@ fn check_route_trip_quality(
             // short="5A", long="5A Line" → fires;
             // short="5", long="Route 5A" → no word boundary, does not fire.
             let names_equal = short.to_lowercase() == long.to_lowercase();
-            if names_equal || (short.chars().count() >= 2 && contains_as_word(long, short)) {
+            // One-character short names (2026-11-13): MobilityData's prefix form only. The long
+            // name starts with the short name and the next character is a space, '-', '(' or ')'
+            // ("1 - Benidorm", "P - Pink Route"). Inside the name a single letter stays out
+            // ("Bus to a park" must not match short "A"). Corpus 43302993350: 47 feeds where
+            // MD reported more, 62 of the sampled short names one character long.
+            let one_char_prefix = short.chars().count() == 1 && {
+                let (s, l) = (short.to_lowercase(), long.to_lowercase());
+                l.strip_prefix(s.as_str())
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '-' | '(' | ')'))
+            };
+            if names_equal
+                || one_char_prefix
+                || (short.chars().count() >= 2 && contains_as_word(long, short))
+            {
                 notices.push(k6_notice(
                     ctr,
                     "RTS_022",
@@ -5586,10 +7326,10 @@ fn check_route_trip_quality(
                     Some(long.to_string()),
                     None,
                     format!(
-                        "'{}' hattının uzun adı '{}', kısa adı '{}' zaten içeriyor.",
+                        "The long name of route '{}', '{}', already contains the short name '{}'.",
                         route.route_id, long, short
                     ),
-                    "route_long_name'i kısa adı tekrar etmeyecek şekilde düzenleyin.",
+                    "Edit route_long_name so it does not repeat the short name.",
                 ));
             }
         }
@@ -5664,16 +7404,33 @@ fn check_route_trip_quality(
                     Some(representative.stop_id.clone()), Some(representative.stop_id.clone()),
                     "stops.txt", Some(representative.line), Some("stop_url"),
                     Some(raw_url.to_string()), None,
-                    format!("'{}' durağının stop_url değeri bir {message_name} URL'siyle aynı; {count} durak aynı URL'yi kullanıyor: '{raw_url}'.", representative.stop_id, count = stop_indices.len()),
-                    "stop_url'yi bu durağa özgü bir sayfaya yönlendirin ya da boş bırakın.",
+                    format!("The stop_url of stop '{}' is the same as a {message_name} URL; {count} stops use the same URL: '{raw_url}'.", representative.stop_id, count = stop_indices.len()),
+                    "Point stop_url to a stop-specific page or leave it empty.",
                 );
                 notice.details = Some(details.into());
+                // Planner context (STP_035): the routes whose web address the stops repeat.
+                if rule_id == "STP_035" {
+                    let mut routes: Vec<&str> = records
+                        .routes
+                        .iter()
+                        .filter(|r| {
+                            r.route_url.as_deref().and_then(normalize_web_url).as_ref()
+                                == Some(normalized)
+                        })
+                        .map(|r| r.route_id.as_str())
+                        .collect();
+                    routes.sort_unstable();
+                    routes.truncate(5);
+                    if let Some(d) = notice.details.as_mut() {
+                        d.insert("route_ids".to_string(), routes.join(","));
+                    }
+                }
                 notices.push(notice);
             }
         };
 
-        emit_url_matches("STP_034", &mut agency_matches, "acente", ctr, notices);
-        emit_url_matches("STP_035", &mut route_matches, "hat", ctr, notices);
+        emit_url_matches("STP_034", &mut agency_matches, "agency", ctr, notices);
+        emit_url_matches("STP_035", &mut route_matches, "route", ctr, notices);
     }
 
     // ── PDW_006: overlapping pickup/drop-off windows in the same trip+zone ───
@@ -5741,9 +7498,15 @@ fn check_route_trip_quality(
                     Some(trip_id.to_string()), Some(trip_id.to_string()),
                     "stop_times.txt", Some(cl), Some("start_pickup_drop_off_window"),
                     None, None,
-                    format!("trip_id '{}' için zone '{}' içinde aynı biniş/iniş rolüyle örtüşen pickup/drop-off pencereleri var.", trip_id, zone),
-                    "Aynı trip+zone içinde biniş (veya iniş) açık satırların zaman pencerelerinin örtüşmediğinden emin olun.",
+                    format!("trip_id '{}' has overlapping pickup/drop-off windows with the same boarding/alighting role in zone '{}'.", trip_id, zone),
+                    "Ensure rows open for pickup (or for drop-off) in the same trip+zone do not have overlapping time windows.",
                 ));
+                // Planner context: the zone whose windows overlap.
+                if let Some(last) = notices.last_mut() {
+                    last.details
+                        .get_or_insert_with(Default::default)
+                        .insert("zone".to_string(), zone.to_string());
+                }
             }
         }
     }
@@ -5872,9 +7635,9 @@ fn check_data_quality(
                 None,
                 Some("source_url"),
                 Some(source_url.to_string()),
-                Some("kalıcı URL .../dosya.zip".to_string()),
-                format!("GTFS yayın URL'si bir .zip dosya adıyla bitmiyor: '{source_url}'."),
-                "Feed'i kalıcı ve açık bir .zip dosya adı içeren URL'de yayımlayın.",
+                Some("permanent URL .../file.zip".to_string()),
+                format!("The GTFS publication URL does not end with a .zip file name: '{source_url}'."),
+                "Publish the feed at a permanent URL that ends with an explicit .zip filename.",
             ));
         }
     }
@@ -5897,8 +7660,8 @@ fn check_data_quality(
                 notices.push(k6_notice(ctr, "STP_040", EntityType::Stop, Some(stop.stop_id.clone()),
                     Some(stop.stop_id.clone()), "stops.txt", Some(stop.line), Some("stop_name"),
                     Some(name.to_string()), None,
-                    format!("stop_id '{}' adı gereksiz genel 'stop/station' sözcüğü içeriyor: '{}'.", stop.stop_id, name),
-                    "Genel sözcüğü kaldırın; sözcük resmi adın parçasıysa bu opt-in profili kapatın."));
+                    format!("The name of stop_id '{}' contains an unnecessary generic word 'stop/station': '{}'.", stop.stop_id, name),
+                    "Remove the generic word; if it is part of the official name, turn this opt-in profile off."));
             }
             if let Some(parent_id) = stop
                 .row
@@ -5910,11 +7673,16 @@ fn check_data_quality(
                     .and_then(|p| p.stop_name.as_deref())
                 {
                     if !lower.contains(&parent_name.to_lowercase()) {
-                        notices.push(k6_notice(ctr, "STP_041", EntityType::Stop, Some(stop.stop_id.clone()),
+                        let mut n041 = k6_notice(ctr, "STP_041", EntityType::Stop, Some(stop.stop_id.clone()),
                             Some(stop.stop_id.clone()), "stops.txt", Some(stop.line), Some("stop_name"),
-                            Some(name.to_string()), Some(format!("{} içermeli", parent_name)),
-                            format!("Alt durak '{}' adı üst istasyon '{}' adını içermiyor.", name, parent_name),
-                            "Alt durak adında üst istasyon adını kullanın; yerel adlandırma farklıysa profili kapatın."));
+                            Some(name.to_string()), Some(format!("must contain {}", parent_name)),
+                            format!("The name of child stop '{}' does not contain the parent station name '{}'.", name, parent_name),
+                            "Use the parent station name inside the child stop name, or turn the profile off if local naming differs.");
+                        // Planner context: the station the stop belongs to.
+                        let mut d = std::collections::BTreeMap::new();
+                        d.insert("parent_station".to_string(), parent_id.trim().to_string());
+                        n041.details = Some(d.into());
+                        notices.push(n041);
                     }
                 }
             }
@@ -5943,9 +7711,31 @@ fn check_data_quality(
             None,
             None,
             None,
-            "Feed'de bugün itibarıyla aktif seferi olan servis bulunamadı.".to_string(),
-            "calendar.txt veya calendar_dates.txt verilerini güncelleyin.",
+            "No service in the feed has active trips as of today.".to_string(),
+            "Update calendar.txt or calendar_dates.txt data.",
         ));
+        // Planner context: how many calendars exist and the last day any of them runs (tie → the
+        // smallest service_id, so native and WASM agree on the shown calendar).
+        let last = derived
+            .calendar_bitmap
+            .active_dates
+            .iter()
+            .filter_map(|(service, dates)| dates.iter().max().map(|&d| (d, service.as_str())))
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
+        if let Some(n) = notices.last_mut() {
+            let details = n.details.get_or_insert_with(Default::default);
+            details.insert(
+                "service_count".to_string(),
+                derived.calendar_bitmap.active_dates.len().to_string(),
+            );
+            if today_yyyymmdd > 0 {
+                details.insert("today".to_string(), today_yyyymmdd.to_string());
+            }
+            if let Some((date, service)) = last {
+                details.insert("last_active_date".to_string(), date.to_string());
+                details.insert("last_service_id".to_string(), service.to_string());
+            }
+        }
     }
 
     // DQ_006: ratio of trips without a shape is too high (>80%).
@@ -5976,10 +7766,18 @@ fn check_data_quality(
                 None,
                 Some(format!("{:.0}%", ratio * 100.0)),
                 Some("≤ %80".to_string()),
-                format!("Seferlerin %{:.0}'ında shape_id eksik — harita gösterimi ve coğrafi analiz kısıtlı.",
+                format!("shape_id is missing on {:.0}% of trips — map display and geographic analysis are limited.",
                     ratio * 100.0),
-                "shapes.txt dosyasını oluşturun ve trips.txt'deki shape_id alanlarını doldurun.",
+                "Create shapes.txt and populate the shape_id fields in trips.txt.",
             ));
+            if let Some(n) = notices.last_mut() {
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("shapeless_trips".to_string(), shapeless.to_string());
+                details.insert("fixed_trips".to_string(), fixed_trips.to_string());
+                for (key, value) in dq006_route_details(records, &zone_only) {
+                    details.insert(key, value);
+                }
+            }
         }
     }
 
@@ -6000,9 +7798,15 @@ fn check_data_quality(
             None,
             Some("0".to_string()),
             None,
-            "Feed'de sefer var ancak hiç stop_times kaydı yok.".to_string(),
-            "stop_times.txt dosyasını oluşturun ve doldurun.",
+            "The feed has trips but no stop_times records.".to_string(),
+            "Create and populate stop_times.txt.",
         ));
+        if let Some(n) = notices.last_mut() {
+            let details = n.details.get_or_insert_with(Default::default);
+            for (key, value) in trip_example_details(records) {
+                details.insert(key, value);
+            }
+        }
     }
 
     // DQ_011: too few stops in the feed (< 2) — not functional transit data.
@@ -6018,9 +7822,24 @@ fn check_data_quality(
             None,
             Some("1".to_string()),
             Some("≥ 2".to_string()),
-            "Feed'de yalnızca 1 durak var — işlevsel transit verisi oluşturulamaz.".to_string(),
-            "stops.txt'e en az 2 durak ekleyin.",
+            "The feed has only 1 stop — it cannot form usable transit data.".to_string(),
+            "Add at least 2 stops to stops.txt.",
         ));
+        // The one stop, so the planner sees which record it is and where it sits on the map.
+        if let (Some(n), Some(stop)) = (notices.last_mut(), records.stops.first()) {
+            let details = n.details.get_or_insert_with(Default::default);
+            details.insert("stop_id".to_string(), stop.stop_id.clone());
+            for (key, value) in [
+                ("stop_name", stop.stop_name.clone()),
+                ("stop_lat", stop.stop_lat.map(|v| v.to_string())),
+                ("stop_lon", stop.stop_lon.map(|v| v.to_string())),
+                ("location_type", stop.location_type.map(|v| v.to_string())),
+            ] {
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    details.insert(key.to_string(), value);
+                }
+            }
+        }
     }
 
     // DQ_012: too many agencies in the feed and agency_id is not used.
@@ -6043,11 +7862,26 @@ fn check_data_quality(
                 None,
                 None,
                 format!(
-                    "Feed'de {} işletici var ancak hiçbir rotada agency_id atanmamış.",
+                    "The feed has {} agencies but no route has an agency_id.",
                     records.agencies.len()
                 ),
-                "routes.txt'deki agency_id sütununu doldurun.",
+                "Fill in the agency_id column in routes.txt.",
             ));
+            // Planner context: the counts and the first agencies in file order.
+            if let Some(n) = notices.last_mut() {
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("agency_count", records.agencies.len().to_string());
+                details.insert("route_count", records.routes.len().to_string());
+                let mut agencies: Vec<_> = records.agencies.iter().collect();
+                agencies.sort_by_key(|a| a.line);
+                for (i, ag) in agencies.into_iter().take(DQ012_AGENCIES).enumerate() {
+                    details.insert(
+                        format!("example_{i}_agency_id"),
+                        ag.agency_id.clone().unwrap_or_default(),
+                    );
+                    details.insert(format!("example_{i}_agency_name"), ag.agency_name.clone());
+                }
+            }
         }
     }
 
@@ -6062,14 +7896,21 @@ fn check_data_quality(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(r.route_id.as_str());
-                notices.push(k6_notice(
+                let mut n025 = k6_notice(
                     ctr, "RTS_025", EntityType::Route,
                     Some(r.route_id.to_string()), Some(r.route_id.to_string()),
                     "routes.txt", Some(r.line), Some("agency_id"),
                     None, None,
-                    format!("'{label}' hattında agency_id boş — önerilen alan; tek işletici olsa bile doldurulması iyi uygulamadır."),
-                    "routes.txt'teki agency_id sütununu işleten ajansın agency_id'siyle doldurun.",
-                ));
+                    format!("agency_id is empty on route '{label}' — a recommended field; filling it is good practice even with one agency."),
+                    "Fill the agency_id column in routes.txt with the operating agency's agency_id.",
+                );
+                // Planner context: the feed's one agency, the route's only possible operator.
+                if let Some(agency) = records.agencies.first() {
+                    n025.details
+                        .get_or_insert_with(Default::default)
+                        .insert("agency_name", agency.agency_name.clone());
+                }
+                notices.push(n025);
             }
         }
     }
@@ -6082,9 +7923,15 @@ fn check_data_quality(
                 ctr, "DQ_013", EntityType::Feed,
                 None, None, "trips.txt", None, None,
                 Some(format!("{trip_count}")), Some("≥ 3".to_string()),
-                format!("Feed'de yalnızca {trip_count} sefer var — işlevsel transit veri için en az 3 sefer önerilir."),
-                "trips.txt'e daha fazla sefer ekleyin.",
+                format!("The feed has only {trip_count} trips — at least 3 trips are recommended for usable transit data."),
+                "Add more trips to trips.txt.",
             ));
+            if let Some(n) = notices.last_mut() {
+                let details = n.details.get_or_insert_with(Default::default);
+                for (key, value) in trip_example_details(records) {
+                    details.insert(key, value);
+                }
+            }
         }
     }
 
@@ -6119,8 +7966,8 @@ fn check_data_quality(
                     Some(route.route_id.clone()), Some(route.route_id.clone()),
                     "routes.txt", Some(route.line), Some("route_desc"),
                     Some(route.route_id.clone()), None,
-                    format!("'{}' ({}) hattında route_desc alanı boş; kullanıcılar hat hakkında ek bilgi alamıyor.", route.route_id, label),
-                    "routes.txt'e route_desc açıklaması ekleyin.",
+                    format!("route_desc is empty on route '{}' ({}); riders get no extra information about the route.", route.route_id, label),
+                    "Add route_desc descriptions to routes.txt.",
                 ));
             }
         }
@@ -6149,8 +7996,8 @@ fn check_data_quality(
                     Some(route.route_id.clone()), Some(route.route_id.clone()),
                     "routes.txt", Some(route.line), Some("route_url"),
                     Some(route.route_id.clone()), None,
-                    format!("'{}' ({}) hattında route_url alanı boş; yolcular hat web sayfasına yönlendirilemiyor.", route.route_id, label),
-                    "routes.txt'e route_url bağlantısı ekleyin.",
+                    format!("route_url is empty on route '{}' ({}); riders cannot be sent to the route web page.", route.route_id, label),
+                    "Add route_url links to routes.txt.",
                 ));
             }
         }
@@ -6172,12 +8019,37 @@ fn check_data_quality(
                 ctr, "DQ_017", EntityType::Feed,
                 None, None, "stops.txt", None, Some("stop_lat/stop_lon"),
                 Some(format!("{suspicious}")), None,
-                format!("{suspicious} durağın koordinatı (0°, 0°) civarında — bu Afrika kıyısı açıklarıdır; muhtemelen yanlış değer."),
-                "Durak koordinatlarını gerçek konuma göre düzeltin.",
+                format!("{suspicious} stops have a coordinate near (0°, 0°) — that is off the coast of Africa; probably a wrong value."),
+                "Correct stop coordinates to the actual location.",
             ));
+            // Planner context: the first such stops in file order with the written position.
+            if let Some(n) = notices.last_mut() {
+                let details = n.details.get_or_insert_with(Default::default);
+                let mut stops: Vec<_> = records
+                    .stops
+                    .iter()
+                    .filter(|s| !s.stop_id.is_empty())
+                    .filter(|s| {
+                        matches!((s.stop_lat, s.stop_lon), (Some(lat), Some(lon))
+                            if lat.abs() < 1.0 && lon.abs() < 1.0)
+                    })
+                    .collect();
+                stops.sort_by_key(|s| s.line);
+                for (i, stop) in stops.into_iter().take(DQ017_EXAMPLES).enumerate() {
+                    details.insert(format!("example_{i}_stop_id"), stop.stop_id.clone());
+                    if let Some(name) = stop.stop_name.as_deref().filter(|v| !v.is_empty()) {
+                        details.insert(format!("example_{i}_stop_name"), name);
+                    }
+                    if let (Some(lat), Some(lon)) = (stop.stop_lat, stop.stop_lon) {
+                        details.insert(format!("example_{i}_stop_lat"), lat.to_string());
+                        details.insert(format!("example_{i}_stop_lon"), lon.to_string());
+                    }
+                }
+            }
         }
     }
 
+    let fin_dates_start = notices.len();
     // FIN_010: feed validity period has expired.
     if feed_info_usable && today_yyyymmdd > 0 {
         if let Some(fi) = records.feed_info.first() {
@@ -6189,8 +8061,8 @@ fn check_data_quality(
                         None, None, "feed_info.txt", None, Some("feed_end_date"),
                         Some(format!("{y}-{m:02}-{d:02}")),
                         Some("≥ today".to_string()),
-                        format!("Feed'in geçerlilik süresi {y}-{m:02}-{d:02} tarihinde dolmuş; mevcut veriler güncel değil."),
-                        "feed_info.txt'deki feed_end_date'i güncel tutun ve yeni bir feed yayınlayın.",
+                        format!("The feed's validity ended on {y}-{m:02}-{d:02}; the current data is out of date."),
+                        "Update the feed with current validity dates or publish a new feed.",
                     ));
                 }
             }
@@ -6207,8 +8079,8 @@ fn check_data_quality(
                         None, None, "feed_info.txt", None, Some("feed_start_date"),
                         Some(format!("{sy}-{sm:02}-{sd:02}")),
                         Some("≤ today".to_string()),
-                        format!("feed_start_date ({sy}-{sm:02}-{sd:02}) henüz gelmedi — feed bugün için aktif değil."),
-                        "feed_start_date'i geçmiş veya bugüne ayarlayın ya da feed'i doğru zamanda yayınlayın.",
+                        format!("feed_start_date ({sy}-{sm:02}-{sd:02}) has not come yet — the feed is not active today."),
+                        "Set feed_start_date to today or an earlier date, or publish the feed at the right time.",
                     ));
                 }
             }
@@ -6224,8 +8096,8 @@ fn check_data_quality(
                         None, None, "feed_info.txt", None, Some("feed_end_date"),
                         Some(format!("{ey}-{em:02}-{ed:02}")),
                         Some("≤ +2 years".to_string()),
-                        format!("feed_end_date ({ey}-{em:02}-{ed:02}) bugünden 2 yıldan fazla ileride — muhtemelen yanlış değer."),
-                        "feed_end_date'i gerçekçi bir bitiş tarihiyle güncelleyin.",
+                        format!("feed_end_date ({ey}-{em:02}-{ed:02}) is more than 2 years from today — probably a wrong value."),
+                        "Set feed_end_date to a realistic end date (within 2 years).",
                     ));
                 }
             }
@@ -6247,8 +8119,8 @@ fn check_data_quality(
                     ctr, "FIN_018", EntityType::Feed,
                     None, None, "feed_info.txt", None, Some("feed_contact_email"),
                     None, None,
-                    "feed_info.txt'te teknik iletişim bilgisi yok (feed_contact_email veya feed_contact_url).".to_string(),
-                    "Öneri: feed_info.txt'e feed_contact_email veya feed_contact_url ekleyin. Bu alanlar GTFS Spec'te isteğe bağlıdır.",
+                    "feed_info.txt has no technical contact (feed_contact_email or feed_contact_url).".to_string(),
+                    "Recommended: add feed_contact_email or feed_contact_url to feed_info.txt. These fields are optional in the GTFS Spec.",
                 ));
             }
 
@@ -6269,14 +8141,18 @@ fn check_data_quality(
                         // not EXPIRED — the feed is valid today, not tomorrow — so it belongs here.
                         // The `end >= today_yyyymmdd` outer condition already excludes negative days_left;
                         // the two rules remain disjoint.
-                        if days_left <= warning_days {
+                        // `<`, not `<=` (2026-11-13): feed_end_date is inclusive, so an end date
+                        // exactly `warning_days` ahead still covers the whole window. mdb-3611 ends
+                        // 7 days after the validation date; MobilityData's FeedExpirationDateValidator
+                        // ("last day of the period is not included") stays silent there, and so do we.
+                        if days_left < warning_days {
                             let mut notice = k6_notice(
                                 ctr, "FIN_019", EntityType::Feed,
                                 None, None, "feed_info.txt", None, Some("feed_end_date"),
                                 Some(format!("{ey}-{em:02}-{ed:02}")),
                                 Some(format!("> +{warning_days}")),
-                                format!("Feed'in geçerlilik süresi {ey}-{em:02}-{ed:02} tarihinde doluyor — {days_left} gün kaldı (uyarı eşiği: {warning_days} gün)."),
-                                "Yeni bir feed versiyonu yayınlamaya hazırlanın.",
+                                format!("The feed's validity ends on {ey}-{em:02}-{ed:02} — {days_left} days left (warning threshold: {warning_days} days)."),
+                                "Plan to publish an updated feed before the current one expires.",
                             );
                             notice.details = Some(
                                 [
@@ -6307,13 +8183,15 @@ fn check_data_quality(
                         ctr, "FIN_020", EntityType::Feed,
                         None, None, "feed_info.txt", None, None,
                         Some(format!("{span_days}")), Some("≥7".to_string()),
-                        format!("Feed geçerlilik penceresi yalnızca {span_days} gün ({sy}-{sm:02}-{sd:02} → {ey}-{em:02}-{ed:02}) — operasyonel kullanım için çok kısa."),
-                        "feed_start_date ve feed_end_date değerlerini gerçek hizmet dönemiyle güncelleyin.",
+                        format!("The feed validity window is only {span_days} days ({sy}-{sm:02}-{sd:02} → {ey}-{em:02}-{ed:02}) — too short for operational use."),
+                        "Extend the feed validity window to cover at least one full service cycle.",
                     ));
                 }
             }
         }
     }
+
+    fin_date_context(&mut notices[fin_dates_start..], records, derived);
 
     // CAL_020: feed validity window > 5 years (about 1,825 days).
     if feed_info_usable {
@@ -6324,14 +8202,43 @@ fn check_data_quality(
                 let end_jdn = yyyymmdd_to_jdn(ey * 10000 + em * 100 + ed);
                 let span_days = end_jdn.saturating_sub(start_jdn);
                 if span_days > 1825 {
-                    notices.push(k6_notice(
+                    let mut notice = k6_notice(
                         ctr, "CAL_020", EntityType::Feed,
                         None, None, "feed_info.txt", None, None,
                         Some(format!("{} years", span_days / 365)), Some("≤5 years".to_string()),
-                        format!("Feed geçerlilik penceresi {} gün (~{} yıl) — gerçekçi olmayan zaman dilimi.",
+                        format!("The feed validity window is {} days (~{} years) — an unrealistic time span.",
                             span_days, span_days / 365),
-                        "feed_start_date ve feed_end_date değerlerini gerçekçi hizmet dönemine göre düzenleyin.",
-                    ));
+                        "Limit feed_start_date and feed_end_date to a realistic service period (typically 1–2 years).",
+                    );
+                    // Planner context: the validity window as written and its length.
+                    let details = notice.details.get_or_insert_with(Default::default);
+                    details.insert("feed_start_date", (sy * 10000 + sm * 100 + sd).to_string());
+                    details.insert("feed_end_date", (ey * 10000 + em * 100 + ed).to_string());
+                    details.insert("span_days", span_days.to_string());
+                    // The period the calendars really run: the first and last active day of any
+                    // calendar, and the calendar that sets each (smallest code on a tie).
+                    let mut first: Option<(u32, &str)> = None;
+                    let mut last: Option<(u32, &str)> = None;
+                    for (service, dates) in &derived.calendar_bitmap.active_dates {
+                        let (Some(&lo), Some(&hi)) = (dates.iter().min(), dates.iter().max())
+                        else {
+                            continue;
+                        };
+                        let service = service.as_str();
+                        if first.is_none_or(|(d, s)| lo < d || (lo == d && service < s)) {
+                            first = Some((lo, service));
+                        }
+                        if last.is_none_or(|(d, s)| hi > d || (hi == d && service < s)) {
+                            last = Some((hi, service));
+                        }
+                    }
+                    if let (Some((lo, lo_service)), Some((hi, hi_service))) = (first, last) {
+                        details.insert("service_first", lo.to_string());
+                        details.insert("service_first_calendar", lo_service.to_string());
+                        details.insert("service_last", hi.to_string());
+                        details.insert("service_last_calendar", hi_service.to_string());
+                    }
+                    notices.push(notice);
                 }
             }
         }
@@ -6360,9 +8267,25 @@ fn check_data_quality(
                         None, None, "stops.txt", None, Some("stop_name"),
                         Some(format!("{:.0}%", most_count as f64 / total_named as f64 * 100.0)),
                         Some("≤80%".to_string()),
-                        format!("Durakların {most_count}/{total_named} tanesinin adı '{most_common_name}' — yer tutucu veya test verisi olabilir."),
-                        "Her durağa gerçek konumunu yansıtan benzersiz bir stop_name verin.",
+                        format!("{most_count}/{total_named} stops are named '{most_common_name}' — it may be placeholder or test data."),
+                        "Assign unique, descriptive stop_name values to each stop.",
                     ));
+                    // Planner context: the shared name, the counts and the first stops carrying it.
+                    if let Some(n) = notices.last_mut() {
+                        let details = n.details.get_or_insert_with(Default::default);
+                        details.insert("common_name", most_common_name);
+                        details.insert("common_count", most_count.to_string());
+                        details.insert("named_count", total_named.to_string());
+                        let mut stops: Vec<_> = records
+                            .stops
+                            .iter()
+                            .filter(|s| s.stop_name.as_deref() == Some(most_common_name))
+                            .collect();
+                        stops.sort_by_key(|s| s.line);
+                        for (i, stop) in stops.into_iter().take(DQ022_EXAMPLES).enumerate() {
+                            details.insert(format!("example_{i}_stop_id"), stop.stop_id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -6383,7 +8306,44 @@ fn check_data_quality(
             }
             dups
         }
+        // Planner context for a repeated key: the file lines of every row carrying it. One scan
+        // per file, only for the repeated keys (usually none), so large feeds pay nothing extra.
+        fn dup_lines<'a>(
+            notices: &mut [Notice],
+            rule_start: usize,
+            rows: impl Iterator<Item = (&'a str, u64)>,
+        ) {
+            let added = &mut notices[rule_start..];
+            if added.is_empty() {
+                return;
+            }
+            let mut lines: HashMap<String, Vec<u64>> = added
+                .iter()
+                .filter_map(|n| n.entity_id.clone())
+                .map(|id| (id, Vec::new()))
+                .collect();
+            for (id, line) in rows {
+                if let Some(v) = lines.get_mut(id) {
+                    v.push(line);
+                }
+            }
+            for n in added.iter_mut() {
+                let Some(found) = n.entity_id.as_deref().and_then(|id| lines.get(id)) else {
+                    continue;
+                };
+                let text = found
+                    .iter()
+                    .take(DQ021_LINES)
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                n.details
+                    .get_or_insert_with(Default::default)
+                    .insert("lines", text);
+            }
+        }
 
+        let start = notices.len();
         for dup_id in find_dups(
             records
                 .stops
@@ -6403,10 +8363,18 @@ fn check_data_quality(
                 Some("stop_id"),
                 Some(dup_id.clone()),
                 None,
-                format!("stop_id '{dup_id}' stops.txt'de birden fazla kez tanımlanmış."),
-                "stops.txt'de benzersiz stop_id değerleri kullanın.",
+                format!("stop_id '{dup_id}' is defined more than once in stops.txt."),
+                "Use unique stop_id values in stops.txt.",
             ));
         }
+        if stops_usable {
+            dup_lines(
+                notices,
+                start,
+                records.stops.iter().map(|x| (x.stop_id.as_str(), x.line)),
+            );
+        }
+        let start = notices.len();
         for dup_id in find_dups(
             records
                 .routes
@@ -6426,10 +8394,18 @@ fn check_data_quality(
                 Some("route_id"),
                 Some(dup_id.clone()),
                 None,
-                format!("route_id '{dup_id}' routes.txt'de birden fazla kez tanımlanmış."),
-                "routes.txt'de benzersiz route_id değerleri kullanın.",
+                format!("route_id '{dup_id}' is defined more than once in routes.txt."),
+                "Use unique route_id values in routes.txt.",
             ));
         }
+        if routes_usable {
+            dup_lines(
+                notices,
+                start,
+                records.routes.iter().map(|x| (x.route_id.as_str(), x.line)),
+            );
+        }
+        let start = notices.len();
         for dup_id in find_dups(
             records
                 .trips
@@ -6449,9 +8425,16 @@ fn check_data_quality(
                 Some("trip_id"),
                 Some(dup_id.clone()),
                 None,
-                format!("trip_id '{dup_id}' trips.txt'de birden fazla kez tanımlanmış."),
-                "trips.txt'de benzersiz trip_id değerleri kullanın.",
+                format!("trip_id '{dup_id}' is defined more than once in trips.txt."),
+                "Use unique trip_id values in trips.txt.",
             ));
+        }
+        if trips_usable {
+            dup_lines(
+                notices,
+                start,
+                records.trips.iter().map(|x| (x.trip_id.as_str(), x.line)),
+            );
         }
         // attributions.txt (attribution_id) — spec type `Unique ID`, the file's primary key.
         // Because the field is Optional, ATR_001 (missing) is Quality; UNIQUENESS is normative
@@ -6476,9 +8459,9 @@ fn check_data_quality(
                 Some(dup_id.clone()),
                 None,
                 format!(
-                    "attribution_id '{dup_id}' attributions.txt'de birden fazla kez tanımlanmış."
+                    "attribution_id '{dup_id}' is defined more than once in attributions.txt."
                 ),
-                "attributions.txt'de benzersiz attribution_id değerleri kullanın.",
+                "Use unique attribution_id values in attributions.txt.",
             ));
         }
         // route_networks.txt (route_id) — spec primary key and explicit rule:
@@ -6495,8 +8478,8 @@ fn check_data_quality(
             notices.push(k6_notice(ctr, "DQ_021", EntityType::Route,
                 Some(dup_id.clone()), Some(dup_id.clone()),
                 "route_networks.txt", None, Some("route_id"), Some(dup_id.clone()), None,
-                format!("route_id '{dup_id}' route_networks.txt'de birden fazla kez tanımlanmış — bir hat yalnız bir ağa ait olabilir."),
-                "Her hattı yalnız bir network_id ile eşleştirin."));
+                format!("route_id '{dup_id}' is defined more than once in route_networks.txt — a route can belong to one network only."),
+                "Link each route to only one network_id."));
         }
 
         // ── COMPOSITE primary keys ───────────────────────────────────────────
@@ -6557,7 +8540,7 @@ fn check_data_quality(
                 "fare_leg_rules.txt", None, Some("network_id|from_area_id|to_area_id|from_timeframe_group_id|to_timeframe_group_id|fare_product_id"),
                 Some(dup.clone()), None,
                 format!("fare_leg_rules.txt'de birincil anahtar yineleniyor: ({dup})."),
-                "Bileşik birincil anahtarın (network_id, from_area_id, to_area_id, from_timeframe_group_id, to_timeframe_group_id, fare_product_id) her satırda benzersiz olmasını sağlayın."));
+                "Make the composite primary key (network_id, from_area_id, to_area_id, from_timeframe_group_id, to_timeframe_group_id, fare_product_id) unique on every row."));
         }
 
         // fare_leg_join_rules.txt — the spec primary key is all FOUR fields. A blank value is
@@ -6582,7 +8565,7 @@ fn check_data_quality(
                 Some("from_network_id|to_network_id|from_stop_id|to_stop_id"),
                 Some(dup.clone()), None,
                 format!("fare_leg_join_rules.txt'de birincil anahtar yineleniyor: ({dup})."),
-                "Bileşik birincil anahtarın (from_network_id, to_network_id, from_stop_id, to_stop_id) her satırda benzersiz olmasını sağlayın."));
+                "Make the composite primary key (from_network_id, to_network_id, from_stop_id, to_stop_id) unique on every row."));
         }
 
         for dup in composite_dups(
@@ -6605,7 +8588,7 @@ fn check_data_quality(
                 "fare_transfer_rules.txt", None, Some("from_leg_group_id|to_leg_group_id|fare_product_id|transfer_count|duration_limit"),
                 Some(dup.clone()), None,
                 format!("fare_transfer_rules.txt'de birincil anahtar yineleniyor: ({dup})."),
-                "Bileşik birincil anahtarın (from_leg_group_id, to_leg_group_id, fare_product_id, transfer_count, duration_limit) her satırda benzersiz olmasını sağlayın."));
+                "Make the composite primary key (from_leg_group_id, to_leg_group_id, fare_product_id, transfer_count, duration_limit) unique on every row."));
         }
 
         for dup_id in find_dups(
@@ -6619,8 +8602,8 @@ fn check_data_quality(
             notices.push(k6_notice(ctr, "DQ_021", EntityType::Row,
                 Some(dup_id.clone()), Some(dup_id.clone()),
                 "location_groups.txt", None, Some("location_group_id"), Some(dup_id.clone()), None,
-                format!("location_group_id '{dup_id}' location_groups.txt'de birden fazla kez tanımlanmış."),
-                "location_groups.txt'de benzersiz location_group_id değerleri kullanın."));
+                format!("location_group_id '{dup_id}' is defined more than once in location_groups.txt."),
+                "Use unique location_group_id values in location_groups.txt."));
         }
 
         for dup in composite_dups(
@@ -6634,8 +8617,8 @@ fn check_data_quality(
                 Some(format!("location_group_stops.txt: {dup}")), None,
                 "location_group_stops.txt", None, Some("location_group_id|stop_id"),
                 Some(dup.clone()), None,
-                format!("location_group_stops.txt'de aynı satır yineleniyor: ({dup})."),
-                "location_group_stops.txt'de her (location_group_id, stop_id) çifti yalnız bir kez bulunmalıdır."));
+                format!("The same row repeats in location_group_stops.txt: ({dup})."),
+                "Each (location_group_id, stop_id) pair must appear only once in location_group_stops.txt."));
         }
 
         // stop_areas.txt (*) and fare_rules.txt (*) — the spec defines the primary key as ALL
@@ -6660,8 +8643,8 @@ fn check_data_quality(
                 Some("area_id|stop_id"),
                 Some(dup.clone()),
                 None,
-                format!("stop_areas.txt'de aynı satır yineleniyor: ({dup})."),
-                "stop_areas.txt'de her (area_id, stop_id) çifti yalnız bir kez bulunmalıdır.",
+                format!("The same row repeats in stop_areas.txt: ({dup})."),
+                "Each (area_id, stop_id) pair must appear only once in stop_areas.txt.",
             ));
         }
 
@@ -6685,7 +8668,7 @@ fn check_data_quality(
                 "fare_rules.txt", None, Some("fare_id|route_id|origin_id|destination_id|contains_id"),
                 Some(dup.clone()), None,
                 format!("fare_rules.txt'de birincil anahtar yineleniyor: ({dup})."),
-                "Aynı ücret kuralını iki kez yazmayın; tekrar eden satır ücret eşleşmesinde çift sayıma yol açar."));
+                "Do not write the same fare rule twice; a repeated row is counted twice in fare matching."));
         }
 
         // calendar_dates.txt (service_id, date) — ⚠️ THERE IS NO RECORD Vec HERE. The file is
@@ -6756,7 +8739,7 @@ fn check_data_quality(
 
                 let sample: Vec<String> = dates.iter().take(5).map(|d| d.to_string()).collect();
                 let more = if dates.len() > 5 {
-                    format!(" (+{} tarih daha)", dates.len() - 5)
+                    format!(" (+{} more dates)", dates.len() - 5)
                 } else {
                     String::new()
                 };
@@ -6764,7 +8747,7 @@ fn check_data_quality(
                     String::new()
                 } else {
                     format!(
-                        " Bunların {}'inde exception_type hem 1 hem 2 yazılmış — o günün servisi tanımsız.",
+                        " Of these, {} have exception_type written as both 1 and 2 — that day's service is undefined.",
                         conflicting.len()
                     )
                 };
@@ -6773,10 +8756,10 @@ fn check_data_quality(
                     "calendar_dates.txt", None, Some("service_id|date"),
                     Some(format!("{}{}", sample.join(", "), more)), None,
                     format!(
-                        "service_id '{sid}' için {} tarih calendar_dates.txt'te birden fazla kez yazılmış.{conflict_note}",
+                        "service_id '{sid}' has {} dates written more than once in calendar_dates.txt.{conflict_note}",
                         dates.len()
                     ),
-                    "Her (service_id, date) çifti calendar_dates.txt'te yalnız bir kez bulunmalıdır."));
+                    "Each (service_id, date) pair must appear only once in calendar_dates.txt."));
             }
         }
     }
@@ -6824,9 +8807,9 @@ fn check_data_quality(
                 None,
                 None,
                 None,
-                "Feed'de shapes.txt ve feed_info.txt dosyaları yok — her ikisi de önerilir."
+                "The feed has neither shapes.txt nor feed_info.txt — both are recommended."
                     .to_string(),
-                "shapes.txt ile güzergah geometrisi ve feed_info.txt ile yayıncı bilgisi ekleyin.",
+                "Add shapes.txt for route geometry and feed_info.txt for publisher information.",
             ));
         } else if missing_shapes {
             notices.push(k6_notice(
@@ -6840,8 +8823,8 @@ fn check_data_quality(
                 None,
                 None,
                 None,
-                "Feed'de shapes.txt dosyası yok — güzergah geometrisi için önerilir.".to_string(),
-                "shapes.txt dosyası oluşturarak güzergah geometrisi ekleyin.",
+                "The feed has no shapes.txt — it is recommended for route geometry.".to_string(),
+                "Create shapes.txt to add route geometry.",
             ));
         } else if missing_feed_info {
             notices.push(k6_notice(
@@ -6855,9 +8838,9 @@ fn check_data_quality(
                 None,
                 None,
                 None,
-                "Feed'de feed_info.txt dosyası yok — yayıncı ve geçerlilik bilgisi için önerilir."
+                "The feed has no feed_info.txt — it is recommended for publisher and validity information."
                     .to_string(),
-                "feed_info.txt dosyası oluşturarak yayıncı bilgisini tanımlayın.",
+                "Create feed_info.txt to describe the publisher.",
             ));
         }
     }
@@ -6887,6 +8870,831 @@ fn feed_is_demand_responsive_only(records: &EntityRecords) -> bool {
 // ── Remaining K6 rules (STM_017, GEO_007/009/012/013, SHP_013, DQ_005b/005c/010,
 //    RTS_017, TRP_012/015, OPR_005/013) ──────────────────────────────────────
 
+const STM017_TRIP_SAMPLE: usize = 12;
+const STM017_STOP_SAMPLE: usize = 10;
+
+/// STP_049 examples listed in the feed summary.
+const STP049_EXAMPLES: usize = 5;
+
+/// STP_049 — a location's own `stop_timezone` is ignored: GTFS says a location with a
+/// `parent_station` inherits the station's timezone instead of applying its own. Reported only
+/// when that changes something — the own value differs from the inherited one (the nearest
+/// ancestor's `stop_timezone`, else `agency_timezone`). MobilityData 9.0
+/// `parent_station_missing_timezone` flags own-set/parent-empty even when the own value equals
+/// the agency timezone (no effect) and misses both-set-but-different; corpus 11-30: 0 cases either
+/// way. Stations (location_type 1) and invalid own timezones (STP_014) are skipped. One feed summary.
+fn stp_049_ignored_stop_timezone(records: &EntityRecords, ctr: &mut u32) -> Option<Notice> {
+    use crate::k2::common::get_trimmed_field;
+    let agency_tz = records
+        .agencies
+        .iter()
+        .map(|a| a.agency_timezone.trim())
+        .find(|tz| tz.parse::<chrono_tz::Tz>().is_ok());
+    let by_id: FxHashMap<&str, &crate::k2::stops::StopRecord> =
+        records.stops.iter().map(|s| (s.stop_id.as_str(), s)).collect();
+    fn parent_of(s: &crate::k2::stops::StopRecord) -> Option<&str> {
+        get_trimmed_field(&s.row, "parent_station").filter(|p| !p.is_empty())
+    }
+    // (stop_id, own timezone, parent_station, inherited timezone, inherited from agency?)
+    let mut hits: Vec<(&str, &str, &str, &str, bool)> = Vec::new();
+    for s in &records.stops {
+        if s.location_type == Some(1) {
+            continue;
+        }
+        let Some(own) = s.stop_timezone.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if own.parse::<chrono_tz::Tz>().is_err() {
+            continue;
+        }
+        let Some(parent) = parent_of(s) else {
+            continue;
+        };
+        if !by_id.contains_key(parent) {
+            continue;
+        }
+        // Nearest ancestor with a stop_timezone (boarding area → platform → station); depth-capped
+        // so a parent_station cycle (STP checks elsewhere) cannot loop.
+        let mut cur = Some(parent);
+        let mut inherited = None;
+        for _ in 0..4 {
+            let Some(id) = cur else { break };
+            let Some(p) = by_id.get(id) else { break };
+            if let Some(tz) = p.stop_timezone.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                inherited = Some(tz);
+                break;
+            }
+            cur = parent_of(p);
+        }
+        let (inherited, from_agency) = match inherited {
+            Some(tz) => (tz, false),
+            None => match agency_tz {
+                Some(tz) => (tz, true),
+                None => continue,
+            },
+        };
+        if own != inherited {
+            hits.push((s.stop_id.as_str(), own, parent, inherited, from_agency));
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_unstable_by_key(|h| h.0);
+    let count = hits.len();
+    let (stop_id, own, parent, inherited, _) = hits[0];
+    let mut n = k6_notice(
+        ctr,
+        "STP_049",
+        EntityType::Feed,
+        None,
+        None,
+        "stops.txt",
+        None,
+        Some("stop_timezone"),
+        Some(count.to_string()),
+        None,
+        format!(
+            "{count} stops set a stop_timezone that is ignored because they inherit another timezone from their parent station; example: stop '{stop_id}' ({own}) under '{parent}' ({inherited})."
+        ),
+        "Set the timezone on the parent station, or remove the stop's own stop_timezone.",
+    );
+    let mut d = std::collections::BTreeMap::new();
+    d.insert("affected_stops".to_string(), count.to_string());
+    d.insert(
+        "inherited_from_agency".to_string(),
+        hits.iter().filter(|h| h.4).count().to_string(),
+    );
+    for (i, (sid, own, parent, inherited, from_agency)) in hits.iter().take(STP049_EXAMPLES).enumerate() {
+        d.insert(format!("example_{i}_stop_id"), sid.to_string());
+        d.insert(format!("example_{i}_stop_timezone"), own.to_string());
+        d.insert(format!("example_{i}_parent_station"), parent.to_string());
+        d.insert(format!("example_{i}_inherited_timezone"), inherited.to_string());
+        d.insert(
+            format!("example_{i}_inherited_from"),
+            if *from_agency { "agency" } else { "parent_station" }.to_string(),
+        );
+    }
+    n.details = Some(d.into());
+    Some(n)
+}
+
+/// AGN_019 threshold (hours) between agency_timezone's offset and the stops' solar offset.
+const AGN019_THRESHOLD_HOURS: f64 = 1.75;
+/// AGN_019 reference instants: 2026-01-15 and 2026-07-15 12:00 UTC (standard and summer time).
+const AGN019_INSTANTS: [i64; 2] = [1_768_478_400, 1_784_116_800];
+/// AGN_019 second condition: the stops' median longitude must also be more than this many
+/// degrees from the zone's principal location (tzdb zone.tab). A zone that legally covers stops
+/// far from its solar meridian keeps its principal location near them: Bethel, Alaska is 1.79 h
+/// from solar time on America/Anchorage but 12° from Anchorage. Real mistakes in the corpus are
+/// 41°–74° away (Virginia on Los_Angeles, Ghana or Savannah on New_York, Guadeloupe on Paris).
+const AGN019_CITY_DEGREES: f64 = 20.0;
+
+/// AGN_019 — `agency_timezone` far from where the stops are: the expected offset is the median
+/// stop longitude / 15 hours (solar time); the zone's offset in January and in July is compared
+/// and the closer one counts (DST either way). The difference is taken around the 24-hour
+/// circle (Samoa +13 at longitude −172 is fine). A coarse heuristic: legitimate zones reach
+/// ~1.45 h (Nuuk, Casablanca), so the threshold is 1.75 h; corpus 11-29: 3 of 830 feeds, all real
+/// (Ghana stops + America/New_York, FlixBus Türkiye + UTC, Washington DC + America/Los_Angeles).
+/// One-hour or neighbouring-country mistakes need zone boundary data and are out of scope.
+/// Stops at (0, 0) are ignored. Each distinct valid agency_timezone is checked; one feed notice.
+fn agn_019_timezone_far_from_stops(records: &EntityRecords, ctr: &mut u32) -> Option<Notice> {
+    let mut lons: Vec<f64> = records
+        .stops
+        .iter()
+        .filter_map(|s| match (s.stop_lat, s.stop_lon) {
+            (Some(la), Some(lo)) if !(la.abs() < 0.01 && lo.abs() < 0.01) && (-180.0..=180.0).contains(&lo) => Some(lo),
+            _ => None,
+        })
+        .collect();
+    if lons.is_empty() {
+        return None;
+    }
+    lons.sort_unstable_by(f64::total_cmp);
+    let n = lons.len();
+    let median = if n % 2 == 1 { lons[n / 2] } else { (lons[n / 2 - 1] + lons[n / 2]) / 2.0 };
+    let expected = median / 15.0;
+    let mut zones: Vec<&str> = records.agencies.iter().map(|a| a.agency_timezone.trim()).filter(|z| !z.is_empty()).collect();
+    zones.sort_unstable();
+    zones.dedup();
+    // (zone, closest offset hours, difference hours)
+    let mut hits: Vec<(&str, f64, f64)> = Vec::new();
+    for zone in zones {
+        let mut best: Option<(f64, f64)> = None;
+        for at in AGN019_INSTANTS {
+            let Some(secs) = crate::zone_offset::zone_offset(zone, at) else { continue };
+            let off = f64::from(secs) / 3600.0;
+            let raw = (off - expected).abs() % 24.0;
+            let diff = raw.min(24.0 - raw);
+            if best.is_none_or(|b| diff < b.1) {
+                best = Some((off, diff));
+            }
+        }
+        // Zones zone.tab does not list (UTC, Etc/*, aliases) are judged on solar time alone.
+        let near_city = crate::zone_longitude::zone_longitude(zone).is_some_and(|city| {
+            let d = (median - city).abs() % 360.0;
+            d.min(360.0 - d) <= AGN019_CITY_DEGREES
+        });
+        if let Some((off, diff)) = best.filter(|b| b.1 > AGN019_THRESHOLD_HOURS && !near_city) {
+            hits.push((zone, off, diff));
+        }
+    }
+    let &(zone, off, diff) = hits.first()?;
+    let fmt_h = |h: f64| format!("{h:+.2}");
+    let (exp_s, off_s, diff_s, lon_s) = (fmt_h(expected), fmt_h(off), format!("{diff:.2}"), format!("{median:.3}"));
+    let mut notice = k6_notice(
+        ctr,
+        "AGN_019",
+        EntityType::Feed,
+        None,
+        None,
+        "agency.txt",
+        None,
+        Some("agency_timezone"),
+        Some(zone.to_string()),
+        Some(format!("UTC{exp_s}")),
+        format!(
+            "agency_timezone '{zone}' (UTC{off_s}) and the stops' location (median longitude {lon_s}, about UTC{exp_s}) are {diff_s} hours apart: either the timezone or the stop coordinates are wrong."
+        ),
+        "Check both: agency_timezone must be the timezone where the agency operates, and the stop coordinates must be where the stops really are.",
+    );
+    let mut d = std::collections::BTreeMap::new();
+    d.insert("median_stop_lon".to_string(), lon_s);
+    d.insert("expected_offset_hours".to_string(), exp_s);
+    d.insert("zone_offset_hours".to_string(), off_s);
+    d.insert("difference_hours".to_string(), diff_s);
+    d.insert("mismatched_zones".to_string(), hits.iter().map(|h| h.0).collect::<Vec<_>>().join(", "));
+    notice.details = Some(d.into());
+    Some(notice)
+}
+
+/// CAL_026 tolerance: days the feed period may extend past the service window (MD: 14).
+const CAL026_TOLERANCE_DAYS: u32 = 14;
+
+/// CAL_026 — see the call site. Returns None when there is no feed_info date, no service with
+/// trips and active days, or neither side exceeds the tolerance.
+fn cal_026_feed_period_beyond_service(
+    records: &EntityRecords,
+    derived: &DerivedData,
+    service_trip_counts: &HashMap<&str, u32>,
+    ctr: &mut u32,
+) -> Option<Notice> {
+    let fi = records.feed_info.first()?;
+    let ymd = |d: (u32, u32, u32)| d.0 * 10000 + d.1 * 100 + d.2;
+    let fs = fi.feed_start_date.map(ymd);
+    let fe = fi.feed_end_date.map(ymd);
+    if fs.is_none() && fe.is_none() {
+        return None;
+    }
+    let mut first = u32::MAX;
+    let mut last = 0u32;
+    for service_id in service_trip_counts.keys() {
+        if let Some(dates) = derived.calendar_bitmap.active_dates.get(*service_id) {
+            for &d in dates {
+                first = first.min(d);
+                last = last.max(d);
+            }
+        }
+    }
+    if first == u32::MAX {
+        return None;
+    }
+    let before = fs.map_or(0, |fs| yyyymmdd_to_jdn(first).saturating_sub(yyyymmdd_to_jdn(fs)));
+    let after = fe.map_or(0, |fe| yyyymmdd_to_jdn(fe).saturating_sub(yyyymmdd_to_jdn(last)));
+    let before_hit = before > CAL026_TOLERANCE_DAYS;
+    let after_hit = after > CAL026_TOLERANCE_DAYS;
+    if !before_hit && !after_hit {
+        return None;
+    }
+    let show = |d: Option<u32>| d.map_or_else(|| "-".to_string(), |d| d.to_string());
+    let (fs_s, fe_s) = (show(fs), show(fe));
+    let mut n = k6_notice(
+        ctr,
+        "CAL_026",
+        EntityType::Feed,
+        None,
+        None,
+        "feed_info.txt",
+        None,
+        Some("feed_start_date|feed_end_date"),
+        Some(format!("{fs_s}..{fe_s}")),
+        Some(format!("{first}..{last}")),
+        format!(
+            "The feed_info period ({fs_s}–{fe_s}) extends beyond the service window ({first}–{last}) by more than {CAL026_TOLERANCE_DAYS} days: {before} days before, {after} days after."
+        ),
+        "Set feed_start_date and feed_end_date to the period the timetable actually covers, or add the missing service.",
+    );
+    let mut d = std::collections::BTreeMap::new();
+    d.insert("days_before".to_string(), before.to_string());
+    d.insert("days_after".to_string(), after.to_string());
+    d.insert("service_start".to_string(), first.to_string());
+    d.insert("service_end".to_string(), last.to_string());
+    n.details = Some(d.into());
+    Some(n)
+}
+
+/// STP_050 stops listed in the feed summary.
+const STP050_EXAMPLES: usize = 5;
+
+/// STP_050 — unusable stop visits: a stop_times row with `pickup_type=1` AND `drop_off_type=1`
+/// (empty = 0), so riders can neither board nor alight there (MobilityData PR #2255 definition;
+/// no `timepoint` condition). Mostly a deliberate producer choice — rail stations passed without
+/// stopping (SNCB), bus rest stops (FlixBus), depot runs at the first/last stop (Gdańsk) — so it is
+/// INFO and ONE feed summary, never per row (corpus 11-29: 33 of 834 feeds, 1.35 M rows). Details
+/// split the rows by position in the trip and count stops unusable on every visit vs only on some
+/// (the latter hints at a copy-paste error).
+fn stp_050_unusable_stop_visits(records: &EntityRecords, ctr: &mut u32) -> Option<Notice> {
+    use crate::k2::stop_times::{NO_DROP_OFF, NO_PICKUP};
+    let idx = &records.stop_times_index;
+    let both = NO_PICKUP | NO_DROP_OFF;
+    if !idx.boarding_restrictions.values().any(|&b| b & both == both) {
+        return None;
+    }
+    let (mut rows, mut trips, mut first, mut middle, mut last) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // stop_idx → (unusable visits, all visits)
+    let mut per_stop: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+    for &(s, e) in idx.trip_ranges.values() {
+        let slice = &idx.rows[s as usize..e as usize];
+        let mut hit = false;
+        for (i, st) in slice.iter().enumerate() {
+            let entry = per_stop.entry(st.stop_idx).or_insert((0, 0));
+            entry.1 += 1;
+            if idx.boarding_restriction_of(st) & both != both {
+                continue;
+            }
+            entry.0 += 1;
+            rows += 1;
+            hit = true;
+            if i == 0 {
+                first += 1;
+            } else if i + 1 == slice.len() {
+                last += 1;
+            } else {
+                middle += 1;
+            }
+        }
+        trips += usize::from(hit);
+    }
+    let mut stops: Vec<(&str, usize, usize)> = per_stop
+        .iter()
+        .filter(|(_, v)| v.0 > 0)
+        .map(|(&k, &(u, a))| (idx.stop_id_of_idx(k), u, a))
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+    // Most-affected first; stop_id breaks ties (deterministic).
+    stops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let always = stops.iter().filter(|s| s.1 == s.2).count();
+    let (top, top_rows, _) = stops[0];
+    let stop_count = stops.len();
+    let mut n = k6_notice(
+        ctr,
+        "STP_050",
+        EntityType::Feed,
+        None,
+        None,
+        "stop_times.txt",
+        None,
+        Some("pickup_type"),
+        Some(rows.to_string()),
+        None,
+        format!(
+            "{rows} stop visits allow neither boarding nor alighting (pickup_type=1 and drop_off_type=1) at {stop_count} stops on {trips} trips; most affected: stop '{top}' ({top_rows} visits)."
+        ),
+        "Remove stops the vehicle passes without stopping from the trip, or correct their pickup_type and drop_off_type.",
+    );
+    let mut d = std::collections::BTreeMap::new();
+    d.insert("unusable_rows".to_string(), rows.to_string());
+    d.insert("affected_trips".to_string(), trips.to_string());
+    d.insert("affected_stops".to_string(), stop_count.to_string());
+    d.insert("rows_first_stop".to_string(), first.to_string());
+    d.insert("rows_middle".to_string(), middle.to_string());
+    d.insert("rows_last_stop".to_string(), last.to_string());
+    d.insert("stops_unusable_on_every_visit".to_string(), always.to_string());
+    d.insert("stops_unusable_on_some_visits".to_string(), (stop_count - always).to_string());
+    for (i, (sid, u, a)) in stops.iter().take(STP050_EXAMPLES).enumerate() {
+        d.insert(format!("example_{i}_stop_id"), sid.to_string());
+        d.insert(format!("example_{i}_unusable_visits"), u.to_string());
+        d.insert(format!("example_{i}_total_visits"), a.to_string());
+    }
+    n.details = Some(d.into());
+    Some(n)
+}
+
+/// TRP_036 examples listed in the feed summary.
+const TRP036_EXAMPLES: usize = 5;
+
+/// TRP_036 — duplicate trips: two trips a consumer would show as the same departures — the same
+/// stops in the same order and the same arrival and departure times (an absent time compares as
+/// a value of its own) on at least one shared service day (K5 `calendar_bitmap`; a service with no
+/// active day never duplicates). MobilityData gtfs-validator 9.0 `duplicate_trips` compares the
+/// `service_id` string instead, so two services running on the same days hide the copy (corpus
+/// 11-30: 23,040 → 44,353 extra records, 41 feeds from 0; mdb-1832 `4704`/`99994704`), and it
+/// ignores `frequencies.txt`; here frequency-based trips duplicate each other only when their
+/// windows overlap (mdb-3357 72 → 0). `route_id` is not part of the key; a trip with no stop_times, or with any row lacking
+/// a `stop_id` (GTFS-Flex), is skipped. MD emits one notice per duplicate; this emits ONE feed
+/// summary (FlixBus 2,172 / SNCB 2,184 duplicates measured 11-28) with the group and extra-record
+/// counts and the first groups as examples. Trips are bucketed by a 64-bit fingerprint and compared
+/// exactly within a bucket, so a hash collision never produces a finding. Deterministic: trips are
+/// visited in trip_id order.
+fn trp_036_duplicate_trips(
+    records: &EntityRecords,
+    derived: &DerivedData,
+    today_yyyymmdd: u32,
+    ctr: &mut u32,
+) -> Option<Notice> {
+    use std::hash::{Hash, Hasher};
+    let idx = &records.stop_times_index;
+    let ti = &records.trip_interns;
+    // trips.txt may repeat a trip_id (TRP_001); its stop_times are shared, so keep the first row
+    // only — two rows of ONE trip are not two duplicate trips.
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    let mut trips: Vec<(&str, &crate::k2::trips::TripRecord, &[CompactStopTime])> = records
+        .trips
+        .iter()
+        .filter(|t| seen.insert(t.trip_id.as_str()))
+        .filter_map(|t| {
+            let &(s, e) = idx.trip_ranges.get(t.trip_id.as_str())?;
+            let rows = &idx.rows[s as usize..e as usize];
+            (!rows.is_empty() && rows.iter().all(|r| r.stop_idx != u32::MAX))
+                .then_some((t.trip_id.as_str(), t, rows))
+        })
+        .collect();
+    trips.sort_unstable_by_key(|&(id, _, _)| id);
+
+    let same = |a: &[CompactStopTime], b: &[CompactStopTime]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.stop_idx == y.stop_idx
+                    && x.arrival_secs == y.arrival_secs
+                    && x.departure_secs == y.departure_secs
+            })
+    };
+    // fingerprint → indices of the first trip of each distinct timetable in that bucket.
+    let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+    // index of a group's first trip → the later trips duplicating it.
+    let mut dups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (i, &(_, _, rows)) in trips.iter().enumerate() {
+        let mut h = rustc_hash::FxHasher::default();
+        for r in rows {
+            (r.stop_idx, r.arrival_secs, r.departure_secs).hash(&mut h);
+        }
+        let bucket = buckets.entry(h.finish()).or_default();
+        match bucket.iter().copied().find(|&j| same(trips[j].2, rows)) {
+            Some(j) => dups.entry(j).or_default().push(i),
+            None => bucket.push(i),
+        }
+    }
+    if dups.is_empty() {
+        return None;
+    }
+    // frequencies.txt: a frequency-based trip runs its template once per headway inside each
+    // window, so two such trips only show the same departures when a window of one overlaps a
+    // window of the other (half-open [start, end)); disjoint windows are the template split by
+    // time of day (mdb-3357: 72 MD duplicates, none real). A frequency-based trip and a plain
+    // trip are not duplicates of each other. Each candidate group is split into clusters: a trip
+    // joins the first earlier cluster holding a trip it duplicates.
+    let mut windows: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
+    for f in &records.frequencies {
+        if let (Some(s), Some(e)) = (f.start_time, f.end_time) {
+            let secs = |(h, m, x): (u32, u32, u32)| h * 3600 + m * 60 + x;
+            windows.entry(f.trip_id.as_str()).or_default().push((secs(s), secs(e)));
+        }
+    }
+    let windows_meet = |a: usize, b: usize| match (windows.get(trips[a].0), windows.get(trips[b].0)) {
+        (None, None) => true,
+        (Some(wa), Some(wb)) => wa
+            .iter()
+            .any(|&(s1, e1)| wb.iter().any(|&(s2, e2)| s1 < e2 && s2 < e1)),
+        _ => false,
+    };
+    // Active days of each service met in a candidate group, sorted (YYYYMMDD keeps date order).
+    let shared_days = |a: &[u32], b: &[u32]| {
+        let (mut i, mut j, mut n) = (0, 0, 0u32);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    n += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        n
+    };
+    // (first trip, later duplicates, most days any duplicate shares with its cluster)
+    let mut groups: Vec<(usize, Vec<usize>, u32)> = Vec::new();
+    let mut frequency_groups = 0usize;
+    let mut candidates: Vec<(usize, Vec<usize>)> = dups.into_iter().collect();
+    candidates.sort_unstable_by_key(|&(j, _)| j);
+    // Active days of each service met in a candidate group, sorted (YYYYMMDD keeps date order).
+    let mut service_days: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+    for (j, v) in &candidates {
+        for &k in std::iter::once(j).chain(v) {
+            let svc = ti.service_id(trips[k].1);
+            service_days.entry(svc).or_insert_with(|| {
+                let mut d: Vec<u32> = derived
+                    .calendar_bitmap
+                    .active_dates
+                    .get(svc)
+                    .map(|d| d.iter().copied().collect())
+                    .unwrap_or_default();
+                // Only days from the validation date on: a day in the past shows a rider
+                // nothing (corpus 12-02: stale calendar_dates holidays years before the calendar
+                // made 41 of 95 feeds report; 33,132 → 13,053 extra records). 0 = no date known.
+                if today_yyyymmdd > 0 {
+                    d.retain(|&x| x >= today_yyyymmdd);
+                }
+                d.sort_unstable();
+                d
+            });
+        }
+    }
+    for (j, v) in candidates {
+        let members: Vec<(usize, &[u32])> = std::iter::once(j)
+            .chain(v)
+            .map(|k| (k, service_days[ti.service_id(trips[k].1)].as_slice()))
+            .filter(|(_, d)| !d.is_empty())
+            .collect();
+        // (members as indices into `members`, most shared days)
+        let mut clusters: Vec<(Vec<usize>, u32)> = Vec::new();
+        for (mi, (k, dk)) in members.iter().enumerate() {
+            let hit = clusters.iter().enumerate().find_map(|(ci, (c, _))| {
+                c.iter().find_map(|&m| {
+                    let (km, dm) = &members[m];
+                    if !windows_meet(*km, *k) {
+                        return None;
+                    }
+                    let n = shared_days(dm, dk);
+                    (n > 0).then_some((ci, n))
+                })
+            });
+            match hit {
+                Some((ci, n)) => {
+                    clusters[ci].0.push(mi);
+                    clusters[ci].1 = clusters[ci].1.max(n);
+                }
+                None => clusters.push((vec![mi], 0)),
+            }
+        }
+        for (c, n) in clusters.into_iter().filter(|(c, _)| c.len() > 1) {
+            let mut c: Vec<usize> = c.into_iter().map(|mi| members[mi].0).collect();
+            if windows.contains_key(trips[c[0]].0) {
+                frequency_groups += 1;
+            }
+            let first = c.remove(0);
+            groups.push((first, c, n));
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    groups.sort_unstable_by_key(|&(j, _, _)| j);
+    let extra: usize = groups.iter().map(|(_, v, _)| v.len()).sum();
+    let single_day_groups = groups.iter().filter(|(_, _, n)| *n == 1).count();
+    let affected = extra + groups.len();
+    let cross_route_groups = groups
+        .iter()
+        .filter(|(j, v, _)| {
+            let r = ti.route_id(trips[*j].1);
+            v.iter().any(|&k| ti.route_id(trips[k].1) != r)
+        })
+        .count();
+
+    let (first_id, first_t, _) = trips[groups[0].0];
+    let mut n = k6_notice(
+        ctr,
+        "TRP_036",
+        EntityType::Feed,
+        None,
+        None,
+        "trips.txt",
+        None,
+        Some("trip_id"),
+        Some(extra.to_string()),
+        None,
+        {
+            let group_count = groups.len();
+            let route = ti.route_id(first_t);
+            format!(
+                "{extra} trips repeat another trip with the same stops and times on a shared service day ({group_count} duplicate groups, {affected} trip records in all); example: trip '{first_id}' of route '{route}'."
+            )
+        },
+        "Remove the duplicate trips, or correct their calendar or times if they are distinct services.",
+    );
+    let mut d = std::collections::BTreeMap::new();
+    d.insert("duplicate_groups".to_string(), groups.len().to_string());
+    d.insert("extra_trips".to_string(), extra.to_string());
+    d.insert("affected_trips".to_string(), affected.to_string());
+    d.insert("cross_route_groups".to_string(), cross_route_groups.to_string());
+    d.insert("frequency_groups".to_string(), frequency_groups.to_string());
+    d.insert("single_day_groups".to_string(), single_day_groups.to_string());
+    for (i, (j, v, shared)) in groups.iter().take(TRP036_EXAMPLES).enumerate() {
+        let members: Vec<usize> = std::iter::once(*j).chain(v.iter().copied()).collect();
+        let ids: Vec<&str> = members.iter().map(|&k| trips[k].0).collect();
+        let mut routes: Vec<&str> = members.iter().map(|&k| ti.route_id(trips[k].1)).collect();
+        routes.sort_unstable();
+        routes.dedup();
+        d.insert(format!("example_{i}_trip_ids"), ids.join(", "));
+        d.insert(format!("example_{i}_route_ids"), routes.join(", "));
+        let mut services: Vec<&str> = members.iter().map(|&k| ti.service_id(trips[k].1)).collect();
+        services.sort_unstable();
+        services.dedup();
+        d.insert(format!("example_{i}_service_ids"), services.join(", "));
+        d.insert(format!("example_{i}_shared_days"), shared.to_string());
+        let dep = trips[*j].2.iter().map(|r| r.departure_secs).find(|&s| s != u32::MAX)
+            .or_else(|| trips[*j].2.iter().map(|r| r.arrival_secs).find(|&s| s != u32::MAX));
+        if let Some(dep) = dep {
+            d.insert(format!("example_{i}_departure"), format_hms(dep));
+        }
+    }
+    n.details = Some(d.into());
+    Some(n)
+}
+
+/// DQ_018/DQ_019: a field with more than CASE_SUMMARY_AT findings becomes one summary for that
+/// field (count, distinct values, examples, `instance_count` so the score does not change);
+/// smaller fields keep their own notices. Same threshold as STM_056 (#151).
+fn summarise_case_by_field(
+    rule: &str,
+    case: &str,
+    remediation: &str,
+    findings: Vec<Notice>,
+    notices: &mut Vec<Notice>,
+    ctr: &mut u32,
+) {
+    // A field with more than CASE_SUMMARY_AT all-caps (DQ_018) or all-lowercase (DQ_019) values is a writing convention of the
+    // whole feed, not a set of separate errors: it becomes one summary for that field (count,
+    // distinct values and examples), so a large feed no longer writes hundreds of thousands
+    // of notices (corpus: up to 334,892 in one feed, over 10,000 in 100 feeds). Fields at or
+    // under the threshold keep their own notices. Same threshold as STM_056 (#151).
+    const CASE_SUMMARY_AT: usize = 50;
+    let mut groups: Vec<((String, String), Vec<Notice>)> = Vec::new();
+    for n in findings {
+        let key = (
+            n.file.clone().unwrap_or_default(),
+            n.field.clone().unwrap_or_default(),
+        );
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(n),
+            None => groups.push((key, vec![n])),
+        }
+    }
+    for ((file, field), group) in groups {
+        if group.len() <= CASE_SUMMARY_AT {
+            notices.extend(group);
+            continue;
+        }
+        let total = group.len();
+        let mut distinct: Vec<&str> = Vec::new();
+        for n in &group {
+            let v = n.observed_value.as_deref().unwrap_or("");
+            if !distinct.contains(&v) {
+                distinct.push(v);
+                if distinct.len() == 5 {
+                    break;
+                }
+            }
+        }
+        let distinct_count = group
+            .iter()
+            .filter_map(|n| n.observed_value.as_deref())
+            .collect::<HashSet<&str>>()
+            .len();
+        let example_ids: Vec<&str> = group
+            .iter()
+            .filter_map(|n| {
+                n.entity_id.as_deref().or_else(|| {
+                    n.details
+                        .as_ref()
+                        .and_then(|d| d.get("trip_id").map(String::as_str))
+                })
+            })
+            .take(10)
+            .collect();
+        let examples = distinct
+            .iter()
+            .map(|v| format!("'{v}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut summary = k6_notice(
+            ctr,
+            rule,
+            EntityType::File,
+            Some(format!("{file}:{field}")),
+            None,
+            &file,
+            None,
+            Some(&field),
+            Some(total.to_string()),
+            None,
+            format!(
+                "{total} values of {field} in {file} are all {case} case ({distinct_count} distinct), e.g. {examples}."
+            ),
+            remediation,
+        );
+        let mut d = std::collections::BTreeMap::new();
+        d.insert("message_variant".to_string(), "summary".to_string());
+        // The summary stands for every finding it replaces in the score (k7 score_instances).
+        d.insert("instance_count".to_string(), total.to_string());
+        d.insert("affected_records".to_string(), total.to_string());
+        d.insert("distinct_values".to_string(), distinct_count.to_string());
+        d.insert("example_values".to_string(), distinct.join(" | "));
+        if !example_ids.is_empty() {
+            d.insert("example_ids".to_string(), example_ids.join(", "));
+        }
+        summary.details = Some(d.into());
+        notices.push(summary);
+    }
+}
+
+/// SHP_017: how close (metres) a stop must be to the shape for a position to count; rail ×4.
+const SHP017_NEAR_M: f64 = 100.0;
+
+/// The positions along a shape that a stop lies near: one per pass of the shape by the stop (a
+/// local minimum of the distance within `radius_m`), as (km from the shape start, metres to the
+/// stop). A corridor driven twice gives two positions.
+fn shape_positions_near(
+    pts: ShapePts<'_>,
+    cum_km: &[f64],
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+) -> Vec<(f64, f64)> {
+    // Local plane in metres around the stop.
+    let kx = 111_320.0 * lat.to_radians().cos();
+    let ky = 110_540.0;
+    let xy = |p: (f64, f64)| ((p.1 - lon) * kx, (p.0 - lat) * ky);
+    let mut out = Vec::new();
+    let mut best: Option<(f64, f64)> = None; // (km, metres) of the pass being followed
+    let mut leaving = false;
+    let mut end_dist = f64::INFINITY;
+    let mut i = 0;
+    let segs = pts.len().saturating_sub(1);
+    while i < segs {
+        // A block entirely beyond the radius ends the pass being followed and changes nothing else:
+        // `leaving` and `end_dist` only matter while a pass is open.
+        if i % SHAPE_BLOCK == 0
+            && pts
+                .boxes
+                .get(i / SHAPE_BLOCK)
+                .is_some_and(|b| ShapePts::box_dsq(b, lat, lon, kx, ky) > radius_m * radius_m)
+        {
+            out.extend(best.take());
+            i += SHAPE_BLOCK;
+            continue;
+        }
+        let (ax, ay) = xy(pts.at(i));
+        let (bx, by) = xy(pts.at(i + 1));
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (px, py) = (ax + t * dx, ay + t * dy);
+        let dist = (px * px + py * py).sqrt();
+        let km = cum_km[i] + t * (cum_km[i + 1] - cum_km[i]);
+        if dist <= radius_m {
+            // The shape went away from the stop and is coming back: a new pass.
+            if leaving && dist < end_dist {
+                if let Some(b) = best.take() {
+                    out.push(b);
+                }
+            }
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((km, dist));
+            }
+        } else if let Some(b) = best.take() {
+            out.push(b);
+        }
+        end_dist = (bx * bx + by * by).sqrt();
+        leaving = end_dist > dist;
+        i += 1;
+    }
+    if let Some(b) = best {
+        out.push(b);
+    }
+    out
+}
+
+/// Matches the stops of a pattern to positions that never go back along the shape, keeping for
+/// each position the lowest total distance to the shape. Returns the first stop that has no such
+/// position, with its nearest position (km) and the furthest position reached before it (km).
+fn first_out_of_order(options: &[&[(f64, f64)]]) -> Option<(usize, f64, f64)> {
+    // (total metres, furthest km) per position of the current stop.
+    let mut states: Vec<(f64, f64)> = options.first()?.iter().map(|&(km, d)| (d, km)).collect();
+    for (i, stop) in options.iter().enumerate().skip(1) {
+        let mut next = Vec::with_capacity(stop.len());
+        for &(km, d) in stop.iter() {
+            let prev = states
+                .iter()
+                .filter(|&&(_, reached)| reached <= km)
+                .map(|&(score, _)| score)
+                .fold(f64::INFINITY, f64::min);
+            if prev.is_finite() {
+                next.push((prev + d, km));
+            }
+        }
+        if next.is_empty() {
+            let nearest = stop
+                .iter()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0.0, |p| p.0);
+            let reached = states
+                .iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(0.0, |s| s.1);
+            return Some((i, nearest, reached));
+        }
+        states = next;
+    }
+    None
+}
+
+fn add_stm017_trip_details(
+    details: &mut gtfs_core::NoticeDetails,
+    idx: &StopTimesIndex<'_>,
+    trip_id: &str,
+    prefix: &str,
+) {
+    let Some(stops) = idx.by_trip.get(trip_id) else {
+        return;
+    };
+    // Fixed stops only; on-demand zone rows (no stop_id) carry no distance by design.
+    let fixed: Vec<&CompactStopTime> = stops
+        .iter()
+        .filter(|stop| !idx.stop_id_of(stop).is_empty())
+        .collect();
+    let missing: Vec<&CompactStopTime> = fixed
+        .iter()
+        .copied()
+        .filter(|stop| stop.shape_dist_traveled().is_none())
+        .collect();
+    details.insert(format!("{prefix}stop_count"), fixed.len().to_string());
+    details.insert(
+        format!("{prefix}affected_stop_count"),
+        missing.len().to_string(),
+    );
+    for (i, stop) in missing.into_iter().take(STM017_STOP_SAMPLE).enumerate() {
+        let key = |name: &str| format!("{prefix}missing_{i}_{name}");
+        details.insert(key("stop_id"), idx.stop_id_of(stop).to_string());
+        if let Some(sequence) = stop.stop_sequence() {
+            details.insert(key("stop_sequence"), sequence.to_string());
+        }
+        if let Some(arrival) = stop.arrival_time() {
+            details.insert(key("arrival"), format_hms(hms_to_secs(arrival)));
+        }
+        if let Some(departure) = stop.departure_time() {
+            details.insert(key("departure"), format_hms(hms_to_secs(departure)));
+        }
+    }
+}
+
 // This analysis stage takes shared indexes as separate borrows; a parameter struct is
 // deliberately avoided because it would obscure lifetimes and data ownership.
 #[allow(clippy::too_many_arguments)]
@@ -6897,16 +9705,17 @@ fn check_remaining_analytics<'a>(
     idx: &StopTimesIndex<'_>,
     shape_idx: &ShapeIndex<'a>,
     rail_shapes: &FxHashSet<&str>,
+    today_yyyymmdd: u32,
     notices: &mut Vec<Notice>,
     ctr: &mut u32,
-) {
+) -> HeadwayCoverage {
     use crate::timing::Timer;
     let ti_rem = &records.trip_interns;
 
     // ── shape geometry: borrowed from the shared ShapeIndex at K6 entry ──────
     let _tb = Timer::start("K6::rem::build_maps");
     // Built ONCE at K6 entry (see ShapeIndex) — only borrowed here.
-    let shape_coords = &shape_idx.coords;
+    let shape_coords = shape_idx;
     let shape_bbox = &shape_idx.bbox;
 
     // ── stop_id → (lat, lon) ──────────────────────────────────────────────────
@@ -6929,6 +9738,16 @@ fn check_remaining_analytics<'a>(
         .trips
         .iter()
         .map(|t| (t.trip_id.as_str(), ti_rem.route_id(t)))
+        .collect();
+    let trip_to_service_rem: FxHashMap<&str, &str> = records
+        .trips
+        .iter()
+        .map(|t| (t.trip_id.as_str(), ti_rem.service_id(t)))
+        .collect();
+    let trip_to_shape_rem: FxHashMap<&str, &str> = records
+        .trips
+        .iter()
+        .filter_map(|t| ti_rem.shape_id(t).map(|shape| (t.trip_id.as_str(), shape)))
         .collect();
     let route_type_rem: FxHashMap<&str, u32> = records
         .routes
@@ -7014,12 +9833,8 @@ fn check_remaining_analytics<'a>(
         if labels.is_empty() {
             return String::new();
         }
-        let hat = if labels.len() == 1 {
-            "hatta"
-        } else {
-            "hatlara"
-        };
-        format!("[{}] kodlu {hat} ait ", labels.join(", "))
+        let routes = if labels.len() == 1 { "Route" } else { "Routes" };
+        format!("{routes} [{}]: ", labels.join(", "))
     };
     drop(_tb);
 
@@ -7032,7 +9847,9 @@ fn check_remaining_analytics<'a>(
 
     // ── SHP_023: two consecutive shape points with the same dist_traveled and coordinates ─
     // (equal_shape_distance_same_coordinates)
-    {
+    // Every check here compares two distances; without any in the feed the index below (4 B/point,
+    // the K6 memory peak on mdb-2014) would be built for nothing.
+    if records.shapes.has_dist() {
         let _ts23 = Timer::start("K6::rem::shp_023");
         // #15: instead of materializing shape_raw (seq,dist,lat,lon) ≈40B/point, group point indexes
         // (4B) and access data through records.shapes → removes the second large shape rebuild after
@@ -7050,6 +9867,10 @@ fn check_remaining_analytics<'a>(
             idxs.sort_by_key(|&i| records.shapes[i as usize].shape_pt_sequence().unwrap_or(0));
         }
         for (shape_id, idxs) in &shape_pt_idx {
+            // Rows without a shape_id are not one shape; SHP_001 reports them.
+            if shape_id.is_empty() {
+                continue;
+            }
             // At most ONE notice of EACH TYPE (SHP_023/028/029) per shape. Previously break at the first
             // equal-distance pair → when a shape had both a repeated point (023) and below-threshold (029),
             // only the FIRST was reported (Spelunca: 6 SHP_023 missed). Now scan all pairs, emit each type
@@ -7064,12 +9885,12 @@ fn check_remaining_analytics<'a>(
                 let pa = &records.shapes[w[0] as usize];
                 let pb = &records.shapes[w[1] as usize];
                 let (da, la, loa) = (
-                    pa.shape_dist_traveled(),
+                    records.shapes.dist(w[0] as usize),
                     pa.shape_pt_lat().unwrap(),
                     pa.shape_pt_lon().unwrap(),
                 );
                 let (db, lb, lob) = (
-                    pb.shape_dist_traveled(),
+                    records.shapes.dist(w[1] as usize),
                     pb.shape_pt_lat().unwrap(),
                     pb.shape_pt_lon().unwrap(),
                 );
@@ -7095,14 +9916,20 @@ fn check_remaining_analytics<'a>(
                                         .map(|v| v.as_slice())
                                         .unwrap_or(&[]),
                                 );
-                                notices.push(k6_notice(
+                                let mut n023 = k6_notice(
                                     ctr, "SHP_023", EntityType::Shape,
                                     Some(shape_id.to_string()), Some(shape_id.to_string()),
                                     "shapes.txt", None, Some("shape_dist_traveled"),
                                     Some(format!("dist={da_v:.4}, ({la:.6},{loa:.6})")), None,
-                                    format!("{prefix}'{shape_id}' şeklinde art arda iki noktanın shape_dist_traveled ({da_v:.4}) ve koordinatları aynı — tekrar eden nokta."),
-                                    "Yinelenen shape noktasını kaldırın.",
-                                ));
+                                    format!("{prefix}Two consecutive points of shape '{shape_id}' have the same shape_dist_traveled ({da_v:.4}) and coordinates — a repeated point."),
+                                    "Remove the duplicate shape point.",
+                                );
+                                // Planner context: where the repeated point is and its distance.
+                                let d = n023.details.get_or_insert_with(Default::default);
+                                d.insert("lat".to_string(), format!("{la:.6}"));
+                                d.insert("lon".to_string(), format!("{loa:.6}"));
+                                d.insert("dist".to_string(), format!("{da_v}"));
+                                notices.push(n023);
                             }
                         } else {
                             // Same distance but different coordinates → position changed without increasing distance.
@@ -7110,27 +9937,34 @@ fn check_remaining_analytics<'a>(
                             if coord_diff_m >= DIFF_THRESHOLD_M {
                                 if !fired_028 {
                                     fired_028 = true;
-                                    notices.push(k6_notice(
+                                    let mut n028 = k6_notice(
                                         ctr, "SHP_028", EntityType::Shape,
                                         Some(shape_id.to_string()), Some(shape_id.to_string()),
                                         "shapes.txt", None, Some("shape_dist_traveled"),
                                         Some(format!("dist={da_v:.4}, ({la:.6},{loa:.6})→({lb:.6},{lob:.6})")),
-                                        Some("artan dist".to_string()),
-                                        format!("'{shape_id}' şeklinde art arda iki noktanın shape_dist_traveled ({da_v:.4}) aynı ama koordinatları farklı — mesafe artmadan konum değişmiş."),
-                                        "Ardışık shape noktalarına artan shape_dist_traveled değerleri atayın.",
-                                    ));
+                                        Some("increasing dist".to_string()),
+                                        format!("Two consecutive points of shape '{shape_id}' have the same shape_dist_traveled ({da_v:.4}) but different coordinates — the position changes without the distance increasing."),
+                                        "Assign increasing shape_dist_traveled values to consecutive shape points.",
+                                    );
+                                    // Planner context: both points, their shared distance and how far apart they are.
+                                    let d = n028.details.get_or_insert_with(Default::default);
+                                    shp_pair_details(d, (la, loa), (lb, lob), da_v, coord_diff_m);
+                                    notices.push(n028);
                                 }
                             } else if !fired_029 {
                                 fired_029 = true;
-                                notices.push(k6_notice(
+                                let mut n029 = k6_notice(
                                     ctr, "SHP_029", EntityType::Shape,
                                     Some(shape_id.to_string()), Some(shape_id.to_string()),
                                     "shapes.txt", None, Some("shape_dist_traveled"),
                                     Some(format!("dist={da_v:.4}, Δ≈{coord_diff_m:.2}m")),
-                                    Some("artan dist".to_string()),
-                                    format!("'{shape_id}' şeklinde art arda iki noktanın shape_dist_traveled ({da_v:.4}) aynı, koordinat farkı çok küçük (eşik altı)."),
-                                    "Ardışık shape noktalarına artan shape_dist_traveled değerleri atayın ya da yinelenen noktayı kaldırın.",
-                                ));
+                                    Some("increasing dist".to_string()),
+                                    format!("Two consecutive points of shape '{shape_id}' have the same shape_dist_traveled ({da_v:.4}) and a very small coordinate difference (below threshold)."),
+                                    "Assign increasing shape_dist_traveled values, or remove the near-duplicate shape point.",
+                                );
+                                let d = n029.details.get_or_insert_with(Default::default);
+                                shp_pair_details(d, (la, loa), (lb, lob), da_v, coord_diff_m);
+                                notices.push(n029);
                             }
                         }
                     }
@@ -7171,20 +10005,20 @@ fn check_remaining_analytics<'a>(
             .map(|(&trip_id, &line)| (trip_id, line))
             .collect();
 
-        if !any_sdt_present && flagged.len() > 1 {
+        // Partially populated: trip granularity up to STM017_PARTIAL_SUMMARY_AT trips; above it, the
+        // same summary as the feed-wide case, marked `partial` (2026-11-18). Corpus run 43302993350:
+        // one feed wrote 172,163 trip notices on this path, 39 feeds over 10,000.
+        const STM017_PARTIAL_SUMMARY_AT: usize = 50;
+        let partial_summary = any_sdt_present && flagged.len() > STM017_PARTIAL_SUMMARY_AT;
+        if (!any_sdt_present && flagged.len() > 1) || partial_summary {
             // Completely absent feed-wide → one summary notice (noise ~54k → 1).
             let n = flagged.len();
-            let trip_to_shape: FxHashMap<&str, &str> = records
-                .trips
-                .iter()
-                .filter_map(|t| ti_rem.shape_id(t).map(|s| (t.trip_id.as_str(), s)))
-                .collect();
             let n_shapes = flagged
                 .iter()
-                .filter_map(|(tid, _)| trip_to_shape.get(*tid).copied())
+                .filter_map(|(tid, _)| trip_to_shape_rem.get(*tid).copied())
                 .collect::<FxHashSet<&str>>()
                 .len();
-            notices.push(k6_notice(
+            let mut notice = k6_notice(
                 ctr,
                 "STM_017",
                 EntityType::Feed,
@@ -7195,9 +10029,35 @@ fn check_remaining_analytics<'a>(
                 Some("shape_dist_traveled"),
                 Some(n.to_string()),
                 None,
-                format!("Feed genelinde shape_dist_traveled hiç kullanılmamış: {n_shapes} güzergaha ait {n} sefer etkileniyor — durak konumları güzergah üzerinde doğrulanamıyor."),
-                "Tüm stop_times satırlarına shape_dist_traveled ekleyin ya da güzergah bazlı mesafe verisi sağlayın.",
-            ));
+                if partial_summary {
+                    format!("shape_dist_traveled is missing on {n} trips of {n_shapes} shapes while other trips carry it — stop positions cannot be checked on these trips.")
+                } else {
+                    format!("shape_dist_traveled is not used anywhere in the feed: {n} trips of {n_shapes} shapes are affected — stop positions cannot be checked on the shape.")
+                },
+                "Add shape_dist_traveled to every stop_times row, or provide distance data per shape.",
+            );
+            let mut details = gtfs_core::NoticeDetails::new();
+            details.insert(
+                "summary_mode".to_string(),
+                if partial_summary { "partial" } else { "feed" }.to_string(),
+            );
+            details.insert("affected_trip_count".to_string(), n.to_string());
+            details.insert("affected_shape_count".to_string(), n_shapes.to_string());
+            let mut examples = flagged.clone();
+            examples.sort_unstable_by_key(|(trip_id, _)| *trip_id);
+            for (i, (trip_id, line)) in examples.into_iter().take(STM017_TRIP_SAMPLE).enumerate() {
+                let prefix = format!("example_{i}_");
+                details.insert(format!("{prefix}trip"), trip_id.to_string());
+                details.insert(format!("{prefix}line"), line.to_string());
+                if let Some(service_id) =
+                    trip_to_service_rem.get(trip_id).filter(|id| !id.is_empty())
+                {
+                    details.insert(format!("{prefix}service_id"), (*service_id).to_string());
+                }
+                add_stm017_trip_details(&mut details, idx, trip_id, &prefix);
+            }
+            notice.details = Some(details);
+            notices.push(notice);
         } else {
             for (trip_id, line) in flagged {
                 let route = trip_to_route_rem.get(trip_id).copied().unwrap_or(trip_id);
@@ -7210,7 +10070,7 @@ fn check_remaining_analytics<'a>(
                 } else {
                     format!(" {dep}")
                 };
-                notices.push(k6_notice(
+                let mut notice = k6_notice(
                     ctr,
                     "STM_017",
                     EntityType::Trip,
@@ -7221,9 +10081,22 @@ fn check_remaining_analytics<'a>(
                     Some("shape_dist_traveled"),
                     None,
                     None,
-                    format!("'{}' hattının{dep_infix} seferinde güzergah mesafe bilgisi (shape_dist_traveled) eksik — durak konumları doğrulanamıyor.", route),
-                    "Tüm stop_times satırlarına shape_dist_traveled ekleyin ya da tümünden kaldırın.",
-                ));
+                    format!("Route '{}' trip{dep_infix} has no shape distance (shape_dist_traveled) — stop positions cannot be checked.", route),
+                    "Add shape_dist_traveled to every stop_times row, or remove it from all of them.",
+                );
+                if let Some(service_id) =
+                    trip_to_service_rem.get(trip_id).filter(|id| !id.is_empty())
+                {
+                    notice.service_id = Some((*service_id).to_string());
+                }
+                let mut details = gtfs_core::NoticeDetails::new();
+                details.insert("route_id".to_string(), route.to_string());
+                if let Some(shape_id) = trip_to_shape_rem.get(trip_id) {
+                    details.insert("shape_id".to_string(), (*shape_id).to_string());
+                }
+                add_stm017_trip_details(&mut details, idx, trip_id, "");
+                notice.details = Some(details);
+                notices.push(notice);
             }
         }
     }
@@ -7238,14 +10111,14 @@ fn check_remaining_analytics<'a>(
         let mut shape_stats: FxHashMap<&str, (u32, u32, u32, Vec<&str>)> = FxHashMap::default();
         // (shape point count, point count with sdt, affected trip count, representative trips)
         let mut shape_points: FxHashMap<&str, (u32, u32)> = FxHashMap::default();
-        for sp in &records.shapes {
+        for (sp, dist) in records.shapes.iter_with_dist() {
             let shape_id = records.shape_interns.id(sp);
             if shape_id.is_empty() {
                 continue;
             }
             let entry = shape_points.entry(shape_id).or_default();
             entry.0 += 1;
-            if sp.shape_dist_traveled().is_some() {
+            if dist.is_some() {
                 entry.1 += 1;
             }
         }
@@ -7286,9 +10159,9 @@ fn check_remaining_analytics<'a>(
                 Some(shape_id.to_string()), Some(shape_id.to_string()),
                 "shapes.txt", None, Some("shape_dist_traveled"),
                 Some(format!("{with_sdt}/{point_count}")),
-                Some("tüm shape noktalarında değer".to_string()),
-                format!("'{shape_id}' shape'i kullanan {affected_trips} trip stop_times.txt'te shape_dist_traveled kullanıyor, ancak shape noktalarının {missing}/{point_count} tanesinde shapes.txt shape_dist_traveled değeri eksik."),
-                "İlgili shape noktalarına stop_times.txt ile aynı birimde shape_dist_traveled ekleyin veya bu alanı ilgili trip'lerin stop_times kayıtlarından tutarlı biçimde kaldırın.",
+                Some("value on every shape point".to_string()),
+                format!("{affected_trips} trips using shape '{shape_id}' use shape_dist_traveled in stop_times.txt, but shapes.txt has no shape_dist_traveled on {missing}/{point_count} shape points."),
+                "Add shape_dist_traveled to every point of the referenced shape using the same units as stop_times.txt, or remove the field consistently from the affected trips.",
             );
             notice.details = Some(
                 [
@@ -7314,9 +10187,10 @@ fn check_remaining_analytics<'a>(
         for (shape_id, seg) in &derived.shape_geometry.shapes {
             // Same per-shape threshold as GEO_006; preserve layering (this is above 3×).
             let severe_km = shape_jump_threshold_km(shape_id, rail_shapes, config) * 3.0;
-            for (i, &dist) in seg.segment_distances_km.iter().enumerate() {
+            for &(i, dist) in &seg.jumps {
+                let i = i as usize;
                 if dist > severe_km {
-                    notices.push(k6_notice(
+                    let mut n = k6_notice(
                         ctr,
                         "GEO_007",
                         EntityType::Shape,
@@ -7327,9 +10201,11 @@ fn check_remaining_analytics<'a>(
                         Some("shape_pt_lat|shape_pt_lon"),
                         Some(format!("{dist:.2} km (segment {i}→{})", i + 1)),
                         Some(format!("≤ {severe_km:.0} km")),
-                        format!("'{shape_id}' güzergahının {i}→{}. segmentinde {dist:.2}km kritik atlama (3× eşik).", i + 1),
-                        "Eksik güzergah noktaları ekleyin veya koordinatları doğrulayın.",
-                    ));
+                        format!("Shape '{shape_id}' has a critical jump of {dist:.2}km in segment {i}→{} (3× threshold).", i + 1),
+                        "Add missing shape points or verify coordinates.",
+                    );
+                    n.details = Some(shape_jump_details(i, dist, severe_km).into());
+                    notices.push(n);
                 }
             }
         }
@@ -7449,19 +10325,19 @@ fn check_remaining_analytics<'a>(
                     .and_then(|d| *d)
                     .map(|d| {
                         if d == 0 {
-                            " gidiş yönü"
+                            " (outbound)"
                         } else {
-                            " dönüş yönü"
+                            " (inbound)"
                         }
                     })
                     .unwrap_or("");
                 let ref_label = match shape_to_route.get(shape_id).copied().flatten() {
-                    Some(route) => format!("'{}' hattının{dir_label} güzergahından", route),
-                    None => format!("'{}' no'lu güzergahtan", shape_id),
+                    Some(route) => format!("from the shape of route '{}'{dir_label}", route),
+                    None => format!("from shape '{}'", shape_id),
                 };
                 let dep_suffix = example_dep
                     .as_deref()
-                    .map(|t| format!(", örn. {t} kalkışlı sefer"))
+                    .map(|t| format!(", e.g. the trip departing {t}"))
                     .unwrap_or_default();
 
                 let mut notice = k6_notice(
@@ -7475,9 +10351,9 @@ fn check_remaining_analytics<'a>(
                     Some("stop_lat|stop_lon"),
                     Some(format!("{dist_m:.1}m (shape '{shape_id}')")),
                     Some(format!("≤ {:.0}m", threshold_km * 1000.0)),
-                    format!("'{}' kodlu '{}' durağı {ref_label} {dist_m:.1}m uzakta{dep_suffix} (eşik: {:.0}m).",
+                    format!("Stop with code '{}' ('{}') is {dist_m:.1}m away {ref_label} (threshold: {:.0}m){dep_suffix}.",
                         stop_id, stop_name, threshold_km * 1000.0),
-                    "Durak koordinatlarını veya güzergah noktalarını düzeltin.",
+                    "Fix stop coordinates or shape points.",
                 );
                 // Carry shape_id in details (2026-07-25): because the entity is a stop, the shape
                 // existed only in observed_value ("… (shape 'X')"). In large-feed mode, name_index
@@ -7498,6 +10374,12 @@ fn check_remaining_analytics<'a>(
         }
     }
 
+    // ── STM_024: shape_dist_traveled on two scales in stop_times.txt and shapes.txt ─
+    {
+        let _t = Timer::start("K6::rem::stm_024");
+        distance_scale::check(records, idx, shape_coords, &stop_coords, notices, ctr);
+    }
+
     // ── SHP_024: stop-to-shape distance is inconsistent with shape_dist_traveled ─
     // (stop_too_far_from_shape_using_user_distance)
     // Difference from GEO_009: calculate distance to the shape point at the position defined by
@@ -7505,102 +10387,133 @@ fn check_remaining_analytics<'a>(
     {
         let _ts24 = Timer::start("K6::rem::shp_024");
 
-        // shape_id → sorted Vec<(dist, lat, lon)> — only points with dist_traveled.
-        let mut shape_sdt_pts: FxHashMap<&str, Vec<(f64, f64, f64)>> = FxHashMap::default();
-        for sp in &records.shapes {
-            if let (Some(dist), Some(lat), Some(lon)) = (
-                sp.shape_dist_traveled(),
-                sp.shape_pt_lat(),
-                sp.shape_pt_lon(),
-            ) {
-                shape_sdt_pts
-                    .entry(records.shape_interns.id(sp))
-                    .or_default()
-                    .push((dist, lat, lon));
+        let coord_at: Vec<Option<(f64, f64)>> = idx
+            .k2
+            .stop_intern
+            .iter()
+            .map(|id| stop_coords.get(id.as_str()).copied())
+            .collect();
+        let coord_without_id = stop_coords.get("").copied();
+        // Shape by shape: the points with a distance are copied for one shape at a time. A copy for
+        // all shapes took 1.9 GB on mdb-2393 and set its memory peak.
+        let mut trips_by_shape: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        if records.shapes.has_dist() {
+            for (i, trip) in records.trips.iter().enumerate() {
+                if let Some(shape_id) = ti_rem.shape_id(trip).filter(|s| !s.is_empty()) {
+                    trips_by_shape.entry(shape_id).or_default().push(i as u32);
+                }
             }
         }
-        for pts in shape_sdt_pts.values_mut() {
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        struct Off<'a> {
+            trip: u32,
+            row: u32,
+            shape_id: &'a str,
+            dist_km: f64,
+            threshold_km: f64,
+            implied: (f64, f64),
         }
-        let stop_sdt_coords: FxHashMap<&str, (f64, f64)> = records
-            .stops
-            .iter()
-            .filter_map(|stop| {
-                recoverable_stop_coord(stop).map(|coords| (stop.stop_id.as_str(), coords))
-            })
-            .collect();
-
-        let mut seen_shp024: FxHashSet<(&str, &str)> = FxHashSet::default(); // (stop_id, shape_id)
-
-        for trip in &records.trips {
-            let shape_id = match ti_rem.shape_id(trip).filter(|s| !s.is_empty()) {
-                Some(s) => s,
-                None => continue,
-            };
-            let sdt_pts = match shape_sdt_pts.get(shape_id) {
-                Some(pts) if pts.len() >= 2 => pts,
-                _ => continue,
-            };
+        let mut found: Vec<Off<'_>> = Vec::new();
+        let mut sdt_pts: Vec<(f64, f64, f64)> = Vec::new();
+        let mut seen: FxHashSet<u32> = FxHashSet::default(); // stops already reported for the shape
+        for (shape_id, trips) in trips_by_shape {
+            sdt_pts.clear();
+            shape_coords.with_rows(shape_id, |i| {
+                let point = &records.shapes[i];
+                if let (Some(dist), Some(lat), Some(lon)) =
+                    (records.shapes.dist(i), point.shape_pt_lat(), point.shape_pt_lon())
+                {
+                    sdt_pts.push((dist, lat, lon));
+                }
+            });
+            if sdt_pts.len() < 2 {
+                continue;
+            }
+            sdt_pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             // Threshold per shape (platform-center deviation is legitimate at rail stations).
             let threshold_km = stop_shape_threshold_m(shape_id, rail_shapes, config) / 1000.0;
-            let stimes = match idx.by_trip.get(trip.trip_id.as_str()) {
-                Some(v) => v,
-                None => continue,
-            };
-
-            for st in stimes.iter() {
-                let sdt = match st.shape_dist_traveled() {
-                    Some(d) => d,
-                    None => continue,
-                };
-                let stop_id = idx.stop_id_of(st);
-                if seen_shp024.contains(&(stop_id, shape_id)) {
+            seen.clear();
+            for trip_no in trips {
+                let trip = &records.trips[trip_no as usize];
+                let Some(stimes) = idx.by_trip.get(trip.trip_id.as_str()) else {
                     continue;
-                }
-
-                let (slat, slon) = match stop_sdt_coords.get(stop_id) {
-                    Some(&c) => c,
-                    None => continue,
                 };
-
-                // Find the position corresponding to the sdt value by interpolating on the shape.
-                let pos = sdt_pts.partition_point(|&(d, _, _)| d <= sdt);
-                let (ilat, ilon) = if pos == 0 {
-                    let &(_, la, lo) = sdt_pts.first().unwrap();
-                    (la, lo)
-                } else if pos >= sdt_pts.len() {
-                    let &(_, la, lo) = sdt_pts.last().unwrap();
-                    (la, lo)
-                } else {
-                    let (da, la, loa) = sdt_pts[pos - 1];
-                    let (db, lb, lob) = sdt_pts[pos];
-                    if (db - da).abs() < 1e-9 {
-                        (la, loa)
-                    } else {
-                        let t = (sdt - da) / (db - da);
-                        (la + t * (lb - la), loa + t * (lob - loa))
+                for (row, st) in stimes.iter().enumerate() {
+                    let Some(sdt) = st.shape_dist_traveled() else {
+                        continue;
+                    };
+                    if seen.contains(&st.stop_idx) {
+                        continue;
                     }
-                };
+                    let Some((slat, slon)) =
+                        coord_at.get(st.stop_idx as usize).copied().unwrap_or(coord_without_id)
+                    else {
+                        continue;
+                    };
 
-                let dist_km = haversine_km(slat, slon, ilat, ilon);
-                if dist_km > threshold_km {
-                    seen_shp024.insert((stop_id, shape_id));
-                    let stop_name = stop_names.get(stop_id).copied().unwrap_or(stop_id);
-                    notices.push(k6_notice(
-                        ctr, "SHP_024", EntityType::Stop,
-                        Some(stop_id.to_string()), Some(stop_id.to_string()),
-                        "stop_times.txt", Some(st.line as u64), Some("shape_dist_traveled"),
-                        Some(format!(
-                            "distance={:.1}m; shape_id={shape_id}; shape_dist_traveled={sdt:.3}",
-                            dist_km * 1000.0
-                        )),
-                        Some(format!("≤ {:.0}m", threshold_km * 1000.0)),
-                        format!("'{}' durağı (shape_dist_traveled={sdt:.3}) shape_dist_traveled konumundan {:.1}m uzakta (eşik: {:.0}m).",
-                            stop_name, dist_km * 1000.0, threshold_km * 1000.0),
-                        "stop_times.txt'deki shape_dist_traveled değerini ya da stop koordinatlarını düzeltin.",
-                    ));
+                    // Find the position corresponding to the sdt value by interpolating on the shape.
+                    let pos = sdt_pts.partition_point(|&(d, _, _)| d <= sdt);
+                    let implied = if pos == 0 {
+                        (sdt_pts[0].1, sdt_pts[0].2)
+                    } else if pos >= sdt_pts.len() {
+                        let (_, la, lo) = sdt_pts[sdt_pts.len() - 1];
+                        (la, lo)
+                    } else {
+                        let (da, la, loa) = sdt_pts[pos - 1];
+                        let (db, lb, lob) = sdt_pts[pos];
+                        if (db - da).abs() < 1e-9 {
+                            (la, loa)
+                        } else {
+                            let t = (sdt - da) / (db - da);
+                            (la + t * (lb - la), loa + t * (lob - loa))
+                        }
+                    };
+
+                    let dist_km = haversine_km(slat, slon, implied.0, implied.1);
+                    if dist_km > threshold_km {
+                        seen.insert(st.stop_idx);
+                        found.push(Off {
+                            trip: trip_no,
+                            row: row as u32,
+                            shape_id,
+                            dist_km,
+                            threshold_km,
+                            implied,
+                        });
+                    }
                 }
             }
+        }
+        // In the order of the trips in the file.
+        found.sort_unstable_by_key(|off| (off.trip, off.row));
+        for Off { trip, row, shape_id, dist_km, threshold_km, implied: (ilat, ilon) } in found {
+            let trip = &records.trips[trip as usize];
+            let st = &idx.by_trip[trip.trip_id.as_str()][row as usize];
+            let Some(sdt) = st.shape_dist_traveled() else { continue };
+            let stop_id = idx.stop_id_of(st);
+            let stop_name = stop_names.get(stop_id).copied().unwrap_or(stop_id);
+            let mut n024 = k6_notice(
+                ctr, "SHP_024", EntityType::Stop,
+                Some(stop_id.to_string()), Some(stop_id.to_string()),
+                "stop_times.txt", Some(st.line as u64), Some("shape_dist_traveled"),
+                Some(format!(
+                    "distance={:.1}m; shape_id={shape_id}; shape_dist_traveled={sdt:.3}",
+                    dist_km * 1000.0
+                )),
+                Some(format!("≤ {:.0}m", threshold_km * 1000.0)),
+                format!("Stop '{}' (shape_dist_traveled={sdt:.3}) is {:.1}m from its shape_dist_traveled position (threshold: {:.0}m).",
+                    stop_name, dist_km * 1000.0, threshold_km * 1000.0),
+                "Fix the shape_dist_traveled value in stop_times.txt or the stop coordinates.",
+            );
+            // Planner context: the shape, the trip, the distance written and the place on
+            // the line that distance points to.
+            let d = n024.details.get_or_insert_with(Default::default);
+            d.insert("shape_id".to_string(), shape_id.to_string());
+            d.insert("trip_id".to_string(), trip.trip_id.to_string());
+            d.insert("shape_dist_traveled".to_string(), format!("{sdt}"));
+            d.insert("distance_m".to_string(), format!("{:.0}", dist_km * 1000.0));
+            d.insert("implied_lat".to_string(), format!("{ilat:.6}"));
+            d.insert("implied_lon".to_string(), format!("{ilon:.6}"));
+            notices.push(n024);
         }
     }
 
@@ -7610,8 +10523,8 @@ fn check_remaining_analytics<'a>(
         let _ts25 = Timer::start("K6::rem::shp_025");
         // shape_id → maximum shape_dist_traveled value (from shapes.txt).
         let mut shape_max_sdt: FxHashMap<&str, f64> = FxHashMap::default();
-        for sp in &records.shapes {
-            if let Some(d) = sp.shape_dist_traveled() {
+        for (sp, dist) in records.shapes.iter_with_dist() {
+            if let Some(d) = dist {
                 let e = shape_max_sdt
                     .entry(records.shape_interns.id(sp))
                     .or_insert(0.0);
@@ -7626,10 +10539,10 @@ fn check_remaining_analytics<'a>(
         {
             let mut shape_total: FxHashMap<&str, u32> = FxHashMap::default();
             let mut shape_with_sdt: FxHashMap<&str, u32> = FxHashMap::default();
-            for sp in &records.shapes {
+            for (sp, dist) in records.shapes.iter_with_dist() {
                 if sp.shape_idx() != 0 {
                     *shape_total.entry(records.shape_interns.id(sp)).or_default() += 1;
-                    if sp.shape_dist_traveled().is_some() {
+                    if dist.is_some() {
                         *shape_with_sdt
                             .entry(records.shape_interns.id(sp))
                             .or_default() += 1;
@@ -7643,6 +10556,12 @@ fn check_remaining_analytics<'a>(
             }
         }
 
+        // One finding per shape: the trips drawn with one shape share the cause (the two files
+        // use different scales), and one notice per trip made SHP_025 85 % of a 245k-notice
+        // report. The first trip in file order is the example; `instance_count` keeps the score.
+        const SHP025_EXAMPLE_TRIPS: usize = 10;
+        let mut shp025: Vec<(Notice, usize, Vec<String>)> = Vec::new();
+        let mut shp025_by_shape: FxHashMap<&str, usize> = FxHashMap::default();
         for trip in &records.trips {
             let shape_id = match ti_rem.shape_id(trip).filter(|s| !s.is_empty()) {
                 Some(s) => s,
@@ -7668,21 +10587,44 @@ fn check_remaining_analytics<'a>(
                 .fold(f64::NEG_INFINITY, f64::max);
 
             if trip_max_sdt.is_finite() && trip_max_sdt > shape_max * 1.001 {
+                if let Some(&i) = shp025_by_shape.get(shape_id) {
+                    let (_, count, examples) = &mut shp025[i];
+                    *count += 1;
+                    if examples.len() < SHP025_EXAMPLE_TRIPS {
+                        examples.push(trip.trip_id.to_string());
+                    }
+                    continue;
+                }
                 let route = trip_to_route_rem
                     .get(trip.trip_id.as_str())
                     .copied()
                     .unwrap_or(trip.trip_id.as_str());
-                notices.push(k6_notice(
+                let mut n025 = k6_notice(
                     ctr, "SHP_025", EntityType::Trip,
                     Some(trip.trip_id.to_string()), Some(trip.trip_id.to_string()),
                     "stop_times.txt", None, Some("shape_dist_traveled"),
                     Some(format!("{trip_max_sdt:.3}")),
                     Some(format!("≤ {shape_max:.3}")),
-                    format!("'{}' hattının seferinde stop_times shape_dist_traveled ({trip_max_sdt:.3}) şeklin maksimum değerini ({shape_max:.3}) aşıyor.",
+                    format!("A trip of route '{}' has a stop_times shape_dist_traveled ({trip_max_sdt:.3}) beyond the shape maximum ({shape_max:.3}).",
                         route),
-                    "stop_times.txt'deki shape_dist_traveled değerlerini shapes.txt ölçeğiyle eşleştirin.",
-                ));
+                    "Match the shape_dist_traveled values in stop_times.txt to the scale used in shapes.txt.",
+                );
+                // Planner context: the shape and both largest distances.
+                let d = n025.details.get_or_insert_with(Default::default);
+                d.insert("shape_id".to_string(), shape_id.to_string());
+                d.insert("trip_max".to_string(), format!("{trip_max_sdt}"));
+                d.insert("shape_max".to_string(), format!("{shape_max}"));
+                shp025_by_shape.insert(shape_id, shp025.len());
+                shp025.push((n025, 1, vec![trip.trip_id.to_string()]));
             }
+        }
+        for (mut n025, count, examples) in shp025 {
+            let d = n025.details.get_or_insert_with(Default::default);
+            // `trip_count` is the shape's route context (`annotate_shape_context` sets it).
+            d.insert("affected_trip_count".to_string(), count.to_string());
+            d.insert("example_trips".to_string(), examples.join(", "));
+            d.insert("instance_count".to_string(), count.to_string());
+            notices.push(n025);
         }
     }
 
@@ -7733,7 +10675,7 @@ fn check_remaining_analytics<'a>(
                         .get("parent_station")
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty());
-                    let nearby = cell_stops
+                    let nearby_ids: Vec<&str> = cell_stops
                         .iter()
                         .filter(|&&i| {
                             i != first_idx
@@ -7764,9 +10706,11 @@ fn check_remaining_analytics<'a>(
                                     })
                                     .unwrap_or(false)
                         })
-                        .count();
+                        .map(|&i| records.stops[i].stop_id.as_str())
+                        .collect();
+                    let nearby = nearby_ids.len();
                     if nearby >= 2 {
-                        notices.push(k6_notice(
+                        let mut n = k6_notice(
                             ctr,
                             "GEO_012",
                             EntityType::Stop,
@@ -7777,11 +10721,24 @@ fn check_remaining_analytics<'a>(
                             Some("stop_lat|stop_lon"),
                             Some(format!("{}", nearby + 1)),
                             None,
-                            format!("'{}' durağu (kod: '{}') çevresinde {} durak {:.0}m içinde kümelenmiş.",
+                            format!("Around stop '{}' (code: '{}'), {} stops cluster within {:.0}m.",
                                 anchor.stop_name.as_deref().unwrap_or(anchor.stop_id.as_str()),
                                 anchor.stop_id, nearby + 1, config.stop_too_close_m),
-                            "Duraksallar aynı fiziksel noktayı temsil ediyorsa birleştirin.",
-                        ));
+                            "Merge stops if they represent the same physical location.",
+                        );
+                        // Planner context: the other stops of the cluster (their routes are
+                        // added in the shared stop context step) and the distance used.
+                        let mut ids: Vec<&str> = nearby_ids.clone();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids.truncate(GEO_LISTED_STOPS);
+                        let det = n.details.get_or_insert_with(Default::default);
+                        det.insert("example_stop_ids".to_string(), ids.join(","));
+                        det.insert(
+                            "cluster_m".to_string(),
+                            format!("{:.0}", config.stop_too_close_m),
+                        );
+                        notices.push(n);
                     }
                 }
             }
@@ -7796,7 +10753,7 @@ fn check_remaining_analytics<'a>(
             .filter(|s| s.stop_lat.is_some())
             .count();
         if n_stops_with_coords > 0 {
-            notices.push(k6_notice(
+            let mut n = k6_notice(
                 ctr,
                 "GEO_013",
                 EntityType::Feed,
@@ -7807,152 +10764,31 @@ fn check_remaining_analytics<'a>(
                 None,
                 Some(format!("{n_stops_with_coords}")),
                 None,
-                format!("Feed {n_stops_with_coords} koordinatlı durak içeriyor."),
-                "Bu bilgi notu; aksiyona gerek yoktur.",
-            ));
-        }
-    }
-
-    // ── OPR_005: unusual service frequency (relative outlier by route_type) ──
-    // "Frequent/sparse" is relative, not absolute: instead of a fixed threshold, flag a
-    // (route,direction,calendar) group's average headway when it deviates from the median of
-    // groups with the SAME route_type by robust σ (MAD). Use one route_type baseline (do not
-    // compare metro with rural buses). A feed with uniform frequency produces zero notices.
-    {
-        let _topr5 = Timer::start("K6::rem::opr_005");
-        let route_short_opr5: HashMap<&str, &str> = records
-            .routes
-            .iter()
-            .map(|r| {
-                let label = r
-                    .route_short_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(r.route_id.as_str());
-                (r.route_id.as_str(), label)
-            })
-            .collect();
-        let route_type_opr5: HashMap<&str, u32> = records
-            .routes
-            .iter()
-            .map(|r| (r.route_id.as_str(), r.route_type.unwrap_or(3)))
-            .collect();
-
-        // (route_id, direction_key, service_id) → first departure times.
-        let mut route_headways: HashMap<(&str, &str, &str), Vec<u32>> = HashMap::new();
-        for trip in &records.trips {
-            let route_id = ti_rem.route_id(trip);
-            if route_id.is_empty() {
-                continue;
-            }
-            let dir_key: &str = match trip.direction_id {
-                Some(0) => "0",
-                Some(1) => "1",
-                _ => "-",
-            };
-            let svc_key = ti_rem.service_id(trip);
-            if let Some(&dep) = idx.trip_first_dep.get(trip.trip_id.as_str()) {
-                route_headways
-                    .entry((route_id, dir_key, svc_key))
-                    .or_default()
-                    .push(dep);
-            }
-        }
-
-        // 1) Average headway per group.
-        struct Hw<'a> {
-            route: &'a str,
-            dir: &'a str,
-            svc: &'a str,
-            hw: u32,
-            rtype: u32,
-        }
-        let mut grps: Vec<Hw> = Vec::new();
-        for ((route_id, dir_key, svc_key), mut deps) in route_headways {
-            if deps.len() < 2 {
-                continue;
-            }
-            deps.sort_unstable();
-            deps.dedup();
-            if deps.len() < 2 {
-                continue;
-            }
-            let diffs: Vec<u32> = deps.windows(2).map(|w| w[1] - w[0]).collect();
-            let avg_hw = diffs.iter().sum::<u32>() / diffs.len() as u32;
-            let rtype = route_type_opr5.get(route_id).copied().unwrap_or(3);
-            grps.push(Hw {
-                route: route_id,
-                dir: dir_key,
-                svc: svc_key,
-                hw: avg_hw,
-                rtype,
-            });
-        }
-
-        // 2) Median + MAD per route_type (requires ≥5 groups for a baseline).
-        let mut by_type: HashMap<u32, Vec<u32>> = HashMap::new();
-        for g in &grps {
-            by_type.entry(g.rtype).or_default().push(g.hw);
-        }
-        let mut type_stats: HashMap<u32, (f64, f64)> = HashMap::new();
-        for (rt, mut hws) in by_type {
-            if hws.len() < 5 {
-                continue;
-            }
-            hws.sort_unstable();
-            let median = hws[hws.len() / 2] as f64;
-            let mut devs: Vec<f64> = hws.iter().map(|&h| (h as f64 - median).abs()).collect();
-            devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let mad = devs[devs.len() / 2] * 1.4826;
-            type_stats.insert(rt, (median, mad));
-        }
-
-        // 3) Emit groups that are outliers only against the same route_type median.
-        // Sort for determinism.
-        grps.sort_by(|a, b| (a.route, a.dir, a.svc).cmp(&(b.route, b.dir, b.svc)));
-        for g in &grps {
-            let (median, mad) = match type_stats.get(&g.rtype) {
-                Some(&s) => s,
-                None => continue,
-            };
-            let hw = g.hw as f64;
-            let use_ratio = mad < 30.0; // ~all routes have nearly the same frequency → use ratio
-            let is_outlier = if use_ratio {
-                let r = hw / median;
-                !(0.5..=2.0).contains(&r)
-            } else {
-                (hw - median).abs() > config.headway_outlier_sigma * mad
-            };
-            if !is_outlier {
-                continue;
-            }
-            let yon_str = if hw > median {
-                "sıradışı seyrek"
-            } else {
-                "sıradışı sık"
-            };
-            let route_label = route_short_opr5.get(g.route).copied().unwrap_or(g.route);
-            let hw_min = hw / 60.0;
-            let med_min = median / 60.0;
-            let mut n = k6_notice(
-                ctr,
-                "OPR_005",
-                EntityType::Route,
-                Some(g.route.to_string()),
-                Some(g.route.to_string()),
-                "stop_times.txt",
-                None,
-                None,
-                Some(format!("{hw_min:.0}")),
-                None,
-                format!("'{route_label}' hattının {} yönünde {} takviminde ortalama sefer aralığı {hw_min:.0}dk — aynı tür hatların feed medyanı {med_min:.0}dk ({yon_str}).",
-                    g.dir, g.svc),
-                "Bu bilgi notu; sefer sıklığı aynı tür hatlara göre sıradışı.",
+                format!("The feed contains {n_stops_with_coords} stops with coordinates."),
+                "Informational notice; no action required.",
             );
-            n.service_id = Some(g.svc.to_string());
+            // Planner context: how far the stops spread both ways (placeholders at 0,0 left out).
+            let coords: Vec<(f64, f64)> = records
+                .stops
+                .iter()
+                .filter_map(recoverable_stop_coord)
+                .filter(|(la, lo)| !(la.abs() < 0.1 && lo.abs() < 0.1))
+                .collect();
+            if !coords.is_empty() {
+                let (ns_km, ew_km) = stop_extent_km(&coords);
+                let det = n.details.get_or_insert_with(Default::default);
+                det.insert("ns_km".to_string(), format!("{ns_km:.1}"));
+                det.insert("ew_km".to_string(), format!("{ew_km:.1}"));
+            }
             notices.push(n);
         }
     }
+
+    // ── OPR_005: active service-day profile relative to same-mode peers ──────
+    let opr005_coverage = {
+        let _topr5 = Timer::start("K6::rem::opr_005");
+        opr005_calendar::check_opr005(records, derived, config, idx, notices, ctr)
+    };
 
     // ── OPR_013: one-way route information (all trips share one direction_id) ─
     {
@@ -7997,9 +10833,9 @@ fn check_remaining_analytics<'a>(
                     Some("direction_id"),
                     Some(format!("direction_id={dir}")),
                     None,
-                    format!("'{label}' kodlu hatta yalnızca {} yönlü seferler var — karşı yön tanımlı değil.",
-                        if dir == 0 { "gidiş" } else { "dönüş" }),
-                    "Bu bilgi notu; tek yönlü hatlar için beklenen bir durumdur.",
+                    format!("Route '{label}' has only {} trips — the opposite direction is not defined.",
+                        if dir == 0 { "outbound" } else { "inbound" }),
+                    "Informational notice; expected for one-way routes.",
                 );
                 // en/ja/fr templates are filled with `{route_label}`.
                 let details = notice.details.get_or_insert_with(Default::default);
@@ -8031,9 +10867,15 @@ fn check_remaining_analytics<'a>(
                     None,
                     None,
                     None,
-                    "Feed'deki hiçbir sefer için stop_times kaydı bulunamadı.".to_string(),
-                    "stop_times.txt dosyasını oluşturun.",
+                    "No stop_times records were found for any trip in the feed.".to_string(),
+                    "Create stop_times.txt with arrival/departure_time and stop_sequence entries.",
                 ));
+                if let Some(n) = notices.last_mut() {
+                    let details = n.details.get_or_insert_with(Default::default);
+                    for (key, value) in trip_example_details(records) {
+                        details.insert(key, value);
+                    }
+                }
             }
         }
     }
@@ -8060,11 +10902,37 @@ fn check_remaining_analytics<'a>(
                     Some(format!("{:.0}%", ratio * 100.0)),
                     Some("≤ %50".to_string()),
                     format!(
-                        "Duraksaların %{:.0}'ında koordinat eksik — coğrafi analiz kısıtlı.",
+                        "Coordinates are missing on {:.0}% of stops — geographic analysis is limited.",
                         ratio * 100.0
                     ),
-                    "stop_lat ve stop_lon alanlarını tüm duraklara ekleyin.",
+                    "Add stop_lat and stop_lon coordinates to all stops in stops.txt.",
                 ));
+                // Planner context: the counts and the first stops without a position in file
+                // order, with the type and parent station that tell where the stop belongs.
+                if let Some(n) = notices.last_mut() {
+                    let details = n.details.get_or_insert_with(Default::default);
+                    details.insert("missing_count", without_coords.to_string());
+                    details.insert("stop_count", records.stops.len().to_string());
+                    let mut missing: Vec<_> = records
+                        .stops
+                        .iter()
+                        .filter(|s| s.stop_lat.is_none() || s.stop_lon.is_none())
+                        .collect();
+                    missing.sort_by_key(|s| s.line);
+                    for (i, stop) in missing.into_iter().take(DQ005C_EXAMPLES).enumerate() {
+                        details.insert(format!("example_{i}_stop_id"), stop.stop_id.clone());
+                        if let Some(name) = stop.stop_name.as_deref().filter(|v| !v.is_empty()) {
+                            details.insert(format!("example_{i}_stop_name"), name);
+                        }
+                        if let Some(kind) = stop.location_type {
+                            details.insert(format!("example_{i}_location_type"), kind.to_string());
+                        }
+                        let parent = row_field_local(&stop.row, "parent_station");
+                        if !parent.is_empty() {
+                            details.insert(format!("example_{i}_parent_station"), parent);
+                        }
+                    }
+                }
             }
         }
     }
@@ -8081,6 +10949,14 @@ fn check_remaining_analytics<'a>(
                 .routes
                 .iter()
                 .any(|r| r.agency_id.as_deref().is_none_or(|id| id.trim().is_empty()));
+        let mut route_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        for r in &records.routes {
+            if let Some(id) = r.agency_id.as_deref().filter(|id| !id.trim().is_empty()) {
+                *route_counts.entry(id).or_default() += 1;
+            }
+        }
+        let mut dq010_used: Vec<(&str, usize)> = route_counts.into_iter().collect();
+        dq010_used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         for ag in &records.agencies {
             let Some(ref aid) = ag.agency_id else {
                 continue;
@@ -8100,15 +10976,31 @@ fn check_remaining_analytics<'a>(
                     Some(aid.clone()),
                     None,
                     format!(
-                        "'{}' işleticisi hiçbir hatta kullanılmıyor.",
+                        "Agency '{}' is not used by any route.",
                         if ag.agency_name.is_empty() {
                             aid.as_str()
                         } else {
                             ag.agency_name.as_str()
                         }
                     ),
-                    "Kullanılmayan agency kaydını kaldırın ya da routes.txt'de agency_id atayın.",
+                    "Remove the unused agency record or assign agency_id in routes.txt.",
                 ));
+                // Planner context: the agency's own name and site, and which agencies the
+                // routes do point at (most routes first, tie → agency_id).
+                if let Some(n) = notices.last_mut() {
+                    let details = n.details.get_or_insert_with(Default::default);
+                    if !ag.agency_name.is_empty() {
+                        details.insert("agency_name", ag.agency_name.clone());
+                    }
+                    if !ag.agency_url.is_empty() {
+                        details.insert("agency_url", ag.agency_url.clone());
+                    }
+                    details.insert("route_count", records.routes.len().to_string());
+                    for (i, (agency, routes)) in dq010_used.iter().take(DQ010_USED).enumerate() {
+                        details.insert(format!("used_{i}_agency_id"), *agency);
+                        details.insert(format!("used_{i}_routes"), routes.to_string());
+                    }
+                }
             }
         }
     }
@@ -8148,8 +11040,8 @@ fn check_remaining_analytics<'a>(
                     Some("route_id"),
                     None,
                     None,
-                    format!("'{label}' hattının hiçbir seferinde shape_id tanımlı değil — harita gösterimi kısıtlı."),
-                    "Bu hat için shapes.txt tanımlayın ve trips.txt'de shape_id atayın.",
+                    format!("No trip of route '{label}' has a shape_id — map display is limited."),
+                    "Define shapes.txt for all routes and assign shape_id in trips.txt.",
                 ));
             }
         }
@@ -8185,12 +11077,18 @@ fn check_remaining_analytics<'a>(
         // Aggregate at route level: how many trips on a bidirectional route lack direction_id.
         // Per-trip emission produced hundreds of identical rows for one route (the message is
         // already route-centered); one notice per route + count.
+        // Planner context (missing_trips): the first trips without a direction per route, in file order.
         let mut route_missing: HashMap<&str, (u32, u64)> = HashMap::new(); // route -> (missing count, first row)
+        let mut missing_trips: HashMap<&str, Vec<(u64, &str)>> = HashMap::new();
         for t in &records.trips {
             if !routes_with_both_dirs.contains(ti_rem.route_id(t)) {
                 continue;
             }
             if t.direction_id.is_none() {
+                missing_trips
+                    .entry(ti_rem.route_id(t))
+                    .or_default()
+                    .push((t.line, t.trip_id.as_str()));
                 let e = route_missing
                     .entry(ti_rem.route_id(t))
                     .or_insert((0, t.line));
@@ -8218,13 +11116,25 @@ fn check_remaining_analytics<'a>(
                 Some("direction_id"),
                 Some(count.to_string()),
                 None,
-                format!("'{label}' kodlu hattın {count} seferinde yön bilgisi (direction_id) girilmemiş — hat çift yönlü."),
-                "Bu seferlerin direction_id alanını 0 veya 1 olarak doldurun.",
+                format!("{count} trips of route '{label}' have no direction information (direction_id) — the route runs both ways."),
+                "Fill direction_id with 0 or 1.",
             );
             notice
                 .details
                 .get_or_insert_with(Default::default)
                 .insert("route_label".to_string(), label.to_string());
+            if let Some(trips) = missing_trips.get_mut(route_id) {
+                trips.sort_unstable();
+                let examples: Vec<&str> = trips
+                    .iter()
+                    .take(TRP012_EXAMPLES)
+                    .map(|&(_, t)| t)
+                    .collect();
+                notice
+                    .details
+                    .get_or_insert_with(Default::default)
+                    .insert("example_trips", examples.join(","));
+            }
             notices.push(notice);
         }
     }
@@ -8251,9 +11161,12 @@ fn check_remaining_analytics<'a>(
     {
         let mut block_count: HashMap<(&str, &str), u32> = HashMap::new();
         let mut trips_with_block: u64 = 0;
+        // Planner context: the first trips carrying a block code (file order).
+        let mut block_examples: Vec<(u64, &str, &str)> = Vec::new();
         for t in &records.trips {
             if let Some(bid) = ti_rem.block_id(t).filter(|b| !b.is_empty()) {
                 trips_with_block += 1;
+                block_examples.push((t.line, bid, t.trip_id.as_str()));
                 *block_count.entry((bid, ti_rem.service_id(t))).or_default() += 1;
             }
         }
@@ -8271,16 +11184,48 @@ fn check_remaining_analytics<'a>(
                 Some(block_count.len().to_string()),
                 None,
                 format!(
-                    "block_id taşıyan {trips_with_block} seferin her biri kendi bloğunda tek — {} blok kodunun hiçbiri iki seferi gruplamıyor, alan fiilen trip_id kopyası.",
+                    "Each of the {trips_with_block} trips with a block_id is alone in its block — none of the {} block codes groups two trips; the field is in effect a copy of trip_id.",
                     block_count.len()
                 ),
-                "block_id'yi aynı araçla ardışık yapılan seferlere ORTAK verin; her sefere ayrı kod vermek alanı bilgisiz bırakır (tek seferlik blok spec'e göre geçerlidir, bulgu onun için değildir).",
+                "Share one block_id across trips run consecutively by the same vehicle. A single-trip block is valid per the specification, so this finding is not about that.",
             );
             notice
                 .details
                 .get_or_insert_with(Default::default)
                 .insert("trips_with_block".to_string(), trips_with_block.to_string());
+            block_examples.sort_unstable();
+            let details = notice.details.get_or_insert_with(Default::default);
+            for (i, (_, block, trip)) in block_examples.iter().take(TRP015_EXAMPLES).enumerate() {
+                details.insert(format!("example_{i}_block"), block.to_string());
+                details.insert(format!("example_{i}_trip_id"), trip.to_string());
+            }
             notices.push(notice);
+        }
+    }
+
+    // ── TRP_036: duplicate trips (MobilityData 9.0 duplicate_trips) ─────────
+    {
+        let _t36 = Timer::start("K6::rem::trp_036");
+        if let Some(n) = trp_036_duplicate_trips(records, derived, today_yyyymmdd, ctr) {
+            notices.push(n);
+        }
+    }
+
+    // ── STP_049: own stop_timezone ignored (inherited from parent station) ──
+    if let Some(n) = stp_049_ignored_stop_timezone(records, ctr) {
+        notices.push(n);
+    }
+
+    // ── AGN_019: agency_timezone far from the stops' location ───────────────
+    if let Some(n) = agn_019_timezone_far_from_stops(records, ctr) {
+        notices.push(n);
+    }
+
+    // ── STP_050: stop visits with neither boarding nor alighting ────────────
+    {
+        let _t50 = Timer::start("K6::rem::stp_050");
+        if let Some(n) = stp_050_unusable_stop_visits(records, ctr) {
+            notices.push(n);
         }
     }
 
@@ -8305,6 +11250,61 @@ fn check_remaining_analytics<'a>(
                 .map(|r| r.stop_id.as_str()),
         );
 
+        // Planner context: the nearest stop trips do call at (within STP020_NEAR_M) — often the
+        // record the trips use instead of this one. Latitude-sorted band scan.
+        let mut used_sorted: Vec<(f64, f64, &str)> = records
+            .stops
+            .iter()
+            .filter(|s| used_stops.contains(s.stop_id.as_str()))
+            .filter_map(|s| recoverable_stop_coord(s).map(|(la, lo)| (la, lo, s.stop_id.as_str())))
+            .collect();
+        used_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let nearest_used = |stop: &crate::k2::stops::StopRecord| -> Option<(f64, &str)> {
+            let (la, lo) = recoverable_stop_coord(stop)?;
+            let band = STP020_NEAR_M / 1000.0 / 111.0;
+            let start = used_sorted.partition_point(|&(l, _, _)| l < la - band);
+            used_sorted[start..]
+                .iter()
+                .take_while(|&&(l, _, _)| l <= la + band)
+                .map(|&(l2, lo2, id)| (haversine_km(la, lo, l2, lo2) * 1000.0, id))
+                .filter(|&(m, _)| m <= STP020_NEAR_M)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)))
+        };
+        // GTFS-RT platform pattern (MobilityData #2262): an unused platform with a
+        // `platform_code`, under a station where a sibling platform IS served, is most likely
+        // published only for GTFS-RT `assigned_stop_id` (live platform changes). Not
+        // suppressed (the static feed cannot prove RT use); the notice carries the note and the
+        // feed-wide sub-count in `details`. Measured 11-29: 633 of 98,997 STP_020 stops, 11 feeds.
+        let field = |s: &'_ crate::k2::stops::StopRecord, k: &str| -> Option<String> {
+            s.row.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        };
+        let mut used_child_of: FxHashMap<String, &str> = FxHashMap::default();
+        for s in &records.stops {
+            if s.location_type.unwrap_or(0) == 0 && used_stops.contains(s.stop_id.as_str()) {
+                if let Some(parent) = field(s, "parent_station") {
+                    let e = used_child_of.entry(parent).or_insert(s.stop_id.as_str());
+                    if s.stop_id.as_str() < *e {
+                        *e = s.stop_id.as_str();
+                    }
+                }
+            }
+        }
+        let rt_platform = |s: &crate::k2::stops::StopRecord| -> Option<(String, String, &str)> {
+            let code = field(s, "platform_code")?;
+            let parent = field(s, "parent_station")?;
+            let sibling = *used_child_of.get(&parent)?;
+            Some((parent, code, sibling))
+        };
+        let rt_platform_count = records
+            .stops
+            .iter()
+            .filter(|s| {
+                !s.stop_id.is_empty()
+                    && s.location_type.unwrap_or(0) == 0
+                    && !used_stops.contains(s.stop_id.as_str())
+                    && rt_platform(s).is_some()
+            })
+            .count();
         for stop in &records.stops {
             if stop.stop_id.is_empty() {
                 continue;
@@ -8314,7 +11314,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if !used_stops.contains(stop.stop_id.as_str()) {
-                notices.push(k6_notice(
+                let mut n020 = k6_notice(
                     ctr,
                     "STP_020",
                     EntityType::Stop,
@@ -8328,12 +11328,27 @@ fn check_remaining_analytics<'a>(
                     {
                         let name = stop.stop_name.as_deref().unwrap_or(stop.stop_id.as_str());
                         format!(
-                            "'{}' durağı (kod: '{}') hiçbir seferde kullanılmıyor.",
+                            "Stop '{}' (code: '{}') is not used by any trip.",
                             name, stop.stop_id
                         )
                     },
-                    "Durağı kaldırın veya ilgili bir sefere ekleyin.",
-                ));
+                    "Remove the stop or add it to a trip.",
+                );
+                let mut d = std::collections::BTreeMap::new();
+                if let Some((m, id)) = nearest_used(stop) {
+                    d.insert("nearest_used_stop_id".to_string(), id.to_string());
+                    d.insert("nearest_used_m".to_string(), format!("{m:.0}"));
+                }
+                if let Some((parent, code, sibling)) = rt_platform(stop) {
+                    d.insert("rt_platform_parent_station".to_string(), parent);
+                    d.insert("rt_platform_code".to_string(), code);
+                    d.insert("rt_platform_used_sibling_id".to_string(), sibling.to_string());
+                    d.insert("rt_platform_feed_count".to_string(), rt_platform_count.to_string());
+                }
+                if !d.is_empty() {
+                    n020.details = Some(d.into());
+                }
+                notices.push(n020);
             }
         }
     }
@@ -8345,13 +11360,32 @@ fn check_remaining_analytics<'a>(
         .iter()
         .filter_map(|t| ti_rem.shape_id(t).map(|s| (t.trip_id.as_str(), s)))
         .collect();
-    let mut shape_cum: FxHashMap<&str, Vec<f64>> = FxHashMap::default();
+    // Cumulative km along ONE shape at a time (8 B/point). Keeping it for every shape cost
+    // ~0.7 GB on mdb-2014; each rule now refills this buffer when the shape changes.
+    fn fill_cum(c: &mut Vec<f64>, pts: ShapePts<'_>) {
+        c.clear();
+        c.push(0.0_f64);
+        for i in 1..pts.len() {
+            c.push(c[i - 1] + haversine_km(pts.at(i - 1).0, pts.at(i - 1).1, pts.at(i).0, pts.at(i).1));
+        }
+    }
+    let mut cum_buf: Vec<f64> = Vec::new();
+    let mut cum_shape: Option<&str> = None;
     // Make SHP_016/017 representative trip and notice order independent of iteration: FxHashMap
     // traversal differs between 32-bit WASM and 64-bit native (the same feed showed web `1150B`,
     // CLI `0850B`). trip_id order is the same on both platforms.
     let mut trips_by_id: Vec<(&str, &[CompactStopTime])> =
         idx.by_trip.iter().map(|(&t, &st)| (t, st)).collect();
     trips_by_id.sort_unstable_by_key(|&(t, _)| t);
+    // (shape, position in `trips_by_id`), grouped by shape so each shape's distances are computed
+    // once. The sort is STABLE: within a shape trips still come in trip_id order, so SHP_016 and
+    // SHP_017 see the same representative trip.
+    let mut trips_by_shape: Vec<(&str, u32)> = trips_by_id
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(t, _))| trip_shape_local.get(t).map(|&sid| (sid, i as u32)))
+        .collect();
+    trips_by_shape.sort_by_key(|e| e.0);
 
     // ── SHP_016: shape is drawn completely backwards (variant-aware pre-pass) ─
     // If the first stop projects into the second half of the shape, the shape is reversed.
@@ -8369,32 +11403,30 @@ fn check_remaining_analytics<'a>(
         // too and makes the shape fire MORE EASILY — measured: `mdb-1138` rose from 46 to 168.
         // Correct: make NO DECISION about the uncertain trip's shape.
         let mut unreliable: FxHashSet<&str> = FxHashSet::default();
-        for &(trip_id, stimes) in &trips_by_id {
-            let Some(&shape_id) = trip_shape_local.get(trip_id) else {
-                continue;
-            };
+        // Shapes on which at least one trip moves forward (guard C below): never reversed.
+        let mut runs_forward: FxHashSet<&str> = FxHashSet::default();
+        // Everything below is per shape (`agg`, `unreliable`).
+        for &(shape_id, at) in &trips_by_shape {
+            let (trip_id, stimes) = trips_by_id[at as usize];
             let Some(pts) = shape_coords.get(shape_id) else {
                 continue;
             };
             if pts.len() < 2 {
                 continue;
             }
-            let cum = shape_cum.entry(shape_id).or_insert_with(|| {
-                let mut c = Vec::with_capacity(pts.len());
-                c.push(0.0_f64);
-                for i in 1..pts.len() {
-                    c.push(c[i - 1] + haversine_km(pts[i - 1].0, pts[i - 1].1, pts[i].0, pts[i].1));
-                }
-                c
-            });
+            if cum_shape != Some(shape_id) {
+                fill_cum(&mut cum_buf, pts);
+                cum_shape = Some(shape_id);
+            }
+            let cum = &cum_buf;
             let total = cum.last().copied().unwrap_or(0.0);
             if total <= 0.1 {
                 continue;
             }
             // Circular shape (start≈end) → reverse check is meaningless, skip.
             let ring = haversine_km(
-                pts[0].0,
-                pts[0].1,
+                pts.at(0).0,
+                pts.at(0).1,
                 pts.last().unwrap().0,
                 pts.last().unwrap().1,
             );
@@ -8429,6 +11461,19 @@ fn check_remaining_analytics<'a>(
                 unreliable.insert(shape_id);
                 continue;
             }
+            // (C) A first stop in the second half is not enough: a trip may use only a middle stretch
+            // of a much longer shape (mdb-3716: Preston → Crewe on a 420 km Carstairs → Rugby shape,
+            // first stop at point 7 of 18). A reversed shape also puts the LAST stop before the first
+            // one; a trip whose last stop lies further along the shape runs with it, so the shape is
+            // not reversed. Only a reliably projected last stop (same 500 m guard) counts as evidence.
+            if let Some(last_st) = stimes.last().filter(|_| stimes.len() >= 2) {
+                if let Some(&(llat, llon)) = stop_coords.get(idx.stop_id_of(last_st)) {
+                    let (last_arc, last_dist, _) = project_arc_detail(pts, cum, llat, llon);
+                    if last_dist <= 0.5 && last_arc > first_arc + 0.05 {
+                        runs_forward.insert(shape_id);
+                    }
+                }
+            }
             let route = trip_to_route_rem.get(trip_id).copied().unwrap_or(trip_id);
             let entry = agg.entry(shape_id).or_insert_with(|| {
                 (
@@ -8449,7 +11494,7 @@ fn check_remaining_analytics<'a>(
         let mut shape_ids: Vec<&str> = agg.keys().copied().collect();
         shape_ids.sort_unstable();
         for shape_id in shape_ids {
-            if unreliable.contains(shape_id) {
+            if unreliable.contains(shape_id) || runs_forward.contains(shape_id) {
                 continue;
             }
             let (min_arc, total, route, trip_id, first_stop) = &agg[shape_id];
@@ -8467,10 +11512,10 @@ fn check_remaining_analytics<'a>(
                 Some(shape_id.to_string()),
                 None,
                 format!(
-                    "'{route}' hattının '{shape_id}' güzergahı ters yönde çizilmiş — bu shape'i kullanan tüm seferlerin ilk durağı shape'in başından değil sonuna yakın projekte oluyor (en yakını {:.0}m / {:.0}m).",
+                    "Shape '{shape_id}' of route '{route}' is drawn in reverse — the first stop of every trip using this shape projects near the end of the shape, not the start (nearest {:.0}m / {:.0}m).",
                     min_arc * 1000.0, total * 1000.0
                 ),
-                "shape_pt_sequence sırasını tersine çevirin veya bu yön için ayrı bir shape_id tanımlayın.",
+                "Reverse the shape_pt_sequence order or define a separate shape_id for this direction.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("first_stop".to_string(), first_stop.clone());
@@ -8484,126 +11529,113 @@ fn check_remaining_analytics<'a>(
     // For each trip, arc-length projections of stops in stop_sequence order must increase monotonically.
     {
         let _t17 = Timer::start("K6::rem::shp_017");
-        // (shape_id, stop_id) → arc — multiple trips may share the same pair.
-        let mut arc_cache: FxHashMap<(&str, &str), f64> = FxHashMap::default();
-        // Emit one notice for each (shape_id, problem_stop_id) pair
-        // (all trips on the same route should not repeat the same shape issue).
-        let mut shp017_seen: FxHashSet<(&str, &str)> = FxHashSet::default();
+        // Stop → positions of the shape near it; stop pattern → outcome. Trips that share a pattern
+        // are matched once. Both hold ONE shape at a time: keeping them for every shape took
+        // ~0.9 GB on mdb-3215 and set the memory peak of the whole run.
+        let mut near_cache: FxHashMap<&str, Vec<(f64, f64)>> = FxHashMap::default();
+        type OrderOutcome = Option<(usize, f64, f64)>;
+        let mut order_cache: FxHashMap<Vec<u32>, OrderOutcome> = FxHashMap::default();
+        let mut cached_shape: Option<&str> = None;
+        // Conflicting trips as (position in `trips_by_id`, shape, outcome); reported in trip_id order.
+        let mut conflicts: Vec<(u32, &str, (usize, f64, f64))> = Vec::new();
+        fn by_sequence(stimes: &[CompactStopTime]) -> Vec<&CompactStopTime> {
+            let mut sorted: Vec<&CompactStopTime> = stimes.iter().collect();
+            sorted.sort_by_key(|st| st.stop_sequence().unwrap_or(0));
+            sorted
+        }
 
-        for &(trip_id, stimes) in &trips_by_id {
-            let Some(&shape_id) = trip_shape_local.get(trip_id) else {
+        for &(shape_id, at) in &trips_by_shape {
+            let (trip_id, stimes) = trips_by_id[at as usize];
+            // Reversed shape (detected in the SHP_016 pre-pass): suppress SHP_017
+            // "order broken" noise for this shape (SHP_016 is the clearer signal).
+            if reversed_shapes.contains(shape_id) {
                 continue;
-            };
+            }
             let Some(pts) = shape_coords.get(shape_id) else {
                 continue;
             };
             if pts.len() < 2 {
                 continue;
             }
-
-            let cum = shape_cum.entry(shape_id).or_insert_with(|| {
-                let mut c = Vec::with_capacity(pts.len());
-                c.push(0.0_f64);
-                for i in 1..pts.len() {
-                    c.push(c[i - 1] + haversine_km(pts[i - 1].0, pts[i - 1].1, pts[i].0, pts[i].1));
-                }
-                c
-            });
-
-            let mut sorted: Vec<&CompactStopTime> = stimes.iter().collect();
-            sorted.sort_by_key(|st| st.stop_sequence().unwrap_or(0));
-
-            // Circular shape detection: if shape start and end are close
-            // (loop/circular route), arc monotonicity is meaningless → skip.
-            {
-                let shape_start = pts[0];
-                let shape_end = *pts.last().unwrap();
-                let ring_dist_km =
-                    haversine_km(shape_start.0, shape_start.1, shape_end.0, shape_end.1);
-                let shape_total_km = cum.last().copied().unwrap_or(1.0);
-                // Circular when start-to-end distance is below 10% of total length AND below 1 km.
-                if ring_dist_km < shape_total_km * 0.10 && ring_dist_km < 1.0 {
-                    continue;
-                }
+            if cached_shape != Some(shape_id) {
+                cached_shape = Some(shape_id);
+                near_cache.clear();
+                order_cache.clear();
             }
+            let sorted = by_sequence(stimes);
 
-            // Reversed shape (detected in the SHP_016 pre-pass): suppress SHP_017
-            // "order broken" noise for this shape (SHP_016 is the clearer signal).
-            if reversed_shapes.contains(shape_id) {
-                continue;
-            }
-
-            // When stop_times has shape_dist_traveled, geometric projection is unnecessary.
-            // Use it as the authoritative source when present for every stop; when mixed, skip
-            // the geometric check to avoid unit mismatch.
-            let all_have_sdt = sorted.iter().all(|st| st.shape_dist_traveled().is_some());
-            let any_have_sdt = sorted.iter().any(|st| st.shape_dist_traveled().is_some());
-            if any_have_sdt && !all_have_sdt {
-                continue;
-            }
-
-            // Is shape_dist_traveled in meters or kilometers? Compare with total shape length.
-            let sdt_to_km: f64 = if all_have_sdt {
-                let sdt_max = sorted
-                    .iter()
-                    .filter_map(|st| st.shape_dist_traveled())
-                    .fold(0.0_f64, f64::max);
-                let shape_total_km = cum.last().copied().unwrap_or(1.0);
-                if sdt_max > shape_total_km * 100.0 {
-                    0.001
-                } else {
-                    1.0
-                }
+            // Order is checked on the geometry for every trip, with or without
+            // shape_dist_traveled (whose own order is STM_056's). Each stop is matched to the
+            // shape positions it lies near, and the stops must find positions that never go
+            // back along the shape; a loop or a corridor used twice is no longer a false alarm.
+            let route_id = trip_to_route_rem.get(trip_id).copied().unwrap_or(trip_id);
+            let radius_m = if route_type_rem.get(route_id).copied() == Some(2) {
+                SHP017_NEAR_M * 4.0
             } else {
-                1.0
+                SHP017_NEAR_M
             };
-
-            let mut prev_arc = -1.0_f64;
-            let mut prob_idx: Option<usize> = None;
-            for (i, st) in sorted.iter().enumerate() {
-                let arc = if all_have_sdt {
-                    st.shape_dist_traveled().unwrap() * sdt_to_km
-                } else {
-                    let Some(&(slat, slon)) = stop_coords.get(idx.stop_id_of(st)) else {
-                        continue;
-                    };
-                    *arc_cache
-                        .entry((shape_id, idx.stop_id_of(st)))
-                        .or_insert_with(|| project_arc_km(pts, cum, slat, slon))
-                };
-                // 500 m tolerance: filters projection noise and S-curve false positives.
-                if arc < prev_arc - 0.500 {
-                    prob_idx = Some(i);
-                    break;
-                }
-                if arc > prev_arc {
-                    prev_arc = arc;
-                }
-            }
-            if let Some(pi) = prob_idx {
-                // Backtrack filter: if later stops after prob_idx exceed arc prev_arc,
-                // the shape turns back and continues — false positive, skip.
-                let recovers = sorted[pi + 1..].iter().take(3).any(|nxt| {
-                    let narc = if all_have_sdt {
-                        nxt.shape_dist_traveled().unwrap_or(0.0) * sdt_to_km
+            let key = sorted.iter().map(|st| st.stop_idx).collect::<Vec<u32>>();
+            let outcome = match order_cache.get(&key) {
+                Some(cached) => *cached,
+                None => {
+                    // Distances are needed only to place stops on the shape (near_cache).
+                    if cum_shape != Some(shape_id) {
+                        fill_cum(&mut cum_buf, pts);
+                        cum_shape = Some(shape_id);
+                    }
+                    let cum = &cum_buf;
+                    let mut located = true;
+                    for st in &sorted {
+                        let stop_id = idx.stop_id_of(st);
+                        let Some(&(slat, slon)) = stop_coords.get(stop_id) else {
+                            located = false;
+                            break;
+                        };
+                        near_cache
+                            .entry(stop_id)
+                            .or_insert_with(|| shape_positions_near(pts, cum, slat, slon, radius_m));
+                    }
+                    let options: Vec<&[(f64, f64)]> = if located {
+                        sorted
+                            .iter()
+                            .map(|st| near_cache[idx.stop_id_of(st)].as_slice())
+                            .collect()
                     } else {
-                        // Because the break occurs at prob_idx, later stops are not in the cache yet;
-                        // project the arc directly. (Relying on the cache returns 0.0 → recovery never fires
-                        // on the geometric path = false positive.)
-                        match stop_coords.get(idx.stop_id_of(nxt)) {
-                            Some(&(slat, slon)) => project_arc_km(pts, cum, slat, slon),
-                            None => 0.0,
-                        }
+                        Vec::new()
                     };
-                    narc > prev_arc
-                });
-                if recovers {
-                    continue;
+                    // A stop too far from the shape is a location problem (SHP_012), not order.
+                    let result = if located && options.iter().all(|o| !o.is_empty()) {
+                        first_out_of_order(&options)
+                    } else {
+                        None
+                    };
+                    order_cache.insert(key, result);
+                    result
                 }
+            };
+            if let Some(o) = outcome {
+                conflicts.push((at, shape_id, o));
+            }
+        }
+        drop((near_cache, order_cache));
+        conflicts.sort_unstable_by_key(|c| c.0);
 
-                let st = sorted[pi];
+        // Emit one notice for each (shape_id, problem_stop_id) pair
+        // (all trips on the same route should not repeat the same shape issue).
+        // (notice index, trip count, first trips): the repeats are counted instead of dropped, so
+        // the finding says how many trips share the conflict (2026-11-18).
+        let mut shp017_seen: FxHashMap<(&str, &str), (usize, u32, Vec<&str>)> =
+            FxHashMap::default();
+        for (at, shape_id, (pi, arc, prev_arc)) in conflicts {
+            let (trip_id, stimes) = trips_by_id[at as usize];
+            let sorted = by_sequence(stimes);
+            if let Some(&st) = sorted.get(pi) {
                 // Skip if a notice was already emitted for the same (shape_id, problem_stop_id) pair.
-                if !shp017_seen.insert((shape_id, idx.stop_id_of(st))) {
+                if let Some(seen) = shp017_seen.get_mut(&(shape_id, idx.stop_id_of(st))) {
+                    seen.1 += 1;
+                    if seen.2.len() < 10 {
+                        seen.2.push(trip_id);
+                    }
                     continue;
                 }
                 let route = trip_to_route_rem.get(trip_id).copied().unwrap_or(trip_id);
@@ -8620,14 +11652,6 @@ fn check_remaining_analytics<'a>(
                     .get(idx.stop_id_of(st))
                     .copied()
                     .unwrap_or(idx.stop_id_of(st));
-                let arc = if all_have_sdt {
-                    st.shape_dist_traveled().unwrap() * sdt_to_km
-                } else {
-                    arc_cache
-                        .get(&(shape_id, idx.stop_id_of(st)))
-                        .copied()
-                        .unwrap_or(0.0)
-                };
                 let mut notice = k6_notice(
                     ctr,
                     "SHP_017",
@@ -8642,11 +11666,11 @@ fn check_remaining_analytics<'a>(
                     Some(st.stop_sequence().unwrap_or(0).to_string()),
                     None,
                     format!(
-                        "'{}' hattının{dep_infix} seferinde '{}' (kod: '{}') {}. sıradaki durak güzergah sırası bozuk — başlangıca uzaklığı önceki durağın gerisinde ({:.0}m < {:.0}m).",
+                        "Route '{}' trip{dep_infix}: stop '{}' (code: '{}') at sequence {} is out of order on the shape — its distance from the start is behind the previous stop ({:.0}m < {:.0}m).",
                         route, sname, idx.stop_id_of(st), st.stop_sequence().unwrap_or(0),
                         arc * 1000.0, prev_arc * 1000.0,
                     ),
-                    "Projeksiyon döngü veya aynı yolun tekrar kullanımında belirsiz olabilir. Haritada doğrulayın; desen bilinçliyse işlem gerekmez.",
+                    "Projection can be ambiguous on loops or reused corridors. Verify it on the map; no action is needed if the pattern is intentional.",
                 );
                 // Map context: ±3 neighboring stops + shape_id + sequence numbers.
                 let ctx_b: Vec<&str> = sorted[..pi]
@@ -8681,7 +11705,18 @@ fn check_remaining_analytics<'a>(
                 det.insert("shape_id".to_string(), shape_id.to_string());
                 det.insert("bad_stop".to_string(), idx.stop_id_of(st).to_string());
                 notice.details = Some(det.into());
+                shp017_seen.insert(
+                    (shape_id, idx.stop_id_of(st)),
+                    (notices.len(), 1, vec![trip_id]),
+                );
                 notices.push(notice);
+            }
+        }
+        for (at, trip_count, trips) in shp017_seen.into_values() {
+            if let Some(d) = notices[at].details.as_mut() {
+                // Not `trip_count`: annotate_shape_context writes that key with every trip of the shape.
+                d.insert("conflict_trip_count".to_string(), trip_count.to_string());
+                d.insert("conflict_example_trips".to_string(), trips.join(","));
             }
         }
     }
@@ -8707,8 +11742,8 @@ fn check_remaining_analytics<'a>(
             if pts.len() < 2 {
                 continue;
             }
-            let shape_start = pts[0];
-            let shape_end = *pts.last().unwrap();
+            let shape_start = pts.at(0);
+            let shape_end = pts.last().unwrap();
 
             if let Some(first_st) = stimes.first() {
                 if let Some(&(slat, slon)) = stop_coords.get(idx.stop_id_of(first_st)) {
@@ -8765,10 +11800,10 @@ fn check_remaining_analytics<'a>(
                 Some(format!("{dist_m:.0}m")),
                 Some(format!("≤ {:.0}m", threshold_km * 1000.0)),
                 format!(
-                    "{prefix}'{}' güzergah şeklinin başlangıç noktası, en yakın seferin ilk durağı '{}' (kod: '{}') konumundan {dist_m:.0}m uzakta.",
+                    "{prefix}The start point of shape '{}' is {dist_m:.0}m from the first stop '{}' (code: '{}') of the nearest trip.",
                     shape_id, sname, stop_id
                 ),
-                "Bu uzantı bilinçliyse işlem gerekmez; değilse shape başlangıcını ve ilk durağı doğrulayın.",
+                "If this extension is intentional no action is needed; otherwise check the shape start and the first stop.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("problem_stop".to_string(), stop_id.clone());
@@ -8804,10 +11839,10 @@ fn check_remaining_analytics<'a>(
                 Some(format!("{dist_m:.0}m")),
                 Some(format!("≤ {:.0}m", threshold_km * 1000.0)),
                 format!(
-                    "{prefix}'{}' güzergah şeklinin bitiş noktası, en yakın seferin son durağı '{}' (kod: '{}') konumundan {dist_m:.0}m uzakta.",
+                    "{prefix}The end point of shape '{}' is {dist_m:.0}m from the last stop '{}' (code: '{}') of the nearest trip.",
                     shape_id, sname, stop_id
                 ),
-                "Bu uzantı bilinçliyse işlem gerekmez; değilse shape bitişini ve son durağı doğrulayın.",
+                "If this extension is intentional no action is needed; otherwise check the shape end and the last stop.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("problem_stop".to_string(), stop_id.clone());
@@ -8831,6 +11866,8 @@ fn check_remaining_analytics<'a>(
                 recoverable_stop_coord(s).map(|(la, lo)| (s.stop_id.as_str(), (la, lo)))
             })
             .collect();
+
+        let stations = StopsByLat::new(records.stops.iter().filter(|s| s.location_type == Some(1)));
 
         for stop in &records.stops {
             // Only location_type 0 or undefined (physical stops).
@@ -8864,13 +11901,23 @@ fn check_remaining_analytics<'a>(
                     Some(format!("{dist_m:.0}m")),
                     Some(format!("≤ {threshold_m:.0}m")),
                     format!(
-                        "'{}' kodlu '{}' durağı üst istasyonundan ({}) {dist_m:.0}m uzakta (eşik: {threshold_m:.0}m).",
+                        "Stop with code '{}' ('{}') is {dist_m:.0}m from its parent station ({}) (threshold: {threshold_m:.0}m).",
                         stop.stop_id, sname, parent_id
                     ),
-                    "Durak koordinatlarını veya parent_station referansını düzeltin.",
+                    "Fix the stop coordinates or the parent_station reference.",
                 );
                 let mut det = std::collections::BTreeMap::new();
                 det.insert("parent_id".to_string(), parent_id.to_string());
+                // Planner context: a station nearer than the parent (within 1 km) is likely the
+                // one meant; otherwise the stop's position is the suspect.
+                let nearer = stations
+                    .within(slat, slon, STP_NEAR_STATION_M)
+                    .filter(|&(m, id)| m < dist_m && id != parent_id)
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+                if let Some((m, id)) = nearer {
+                    det.insert("nearest_station_id".to_string(), id.to_string());
+                    det.insert("nearest_station_m".to_string(), format!("{m:.0}"));
+                }
                 notice.details = Some(det.into());
                 notices.push(notice);
             }
@@ -8903,6 +11950,11 @@ fn check_remaining_analytics<'a>(
             })
             .collect();
 
+        let free_stops = StopsByLat::new(records.stops.iter().filter(|s| {
+            matches!(s.location_type, None | Some(0))
+                && s.row.get("parent_station").is_none_or(|p| p.trim().is_empty())
+        }));
+
         for stop in &records.stops {
             if stop.location_type != Some(1) {
                 continue;
@@ -8912,7 +11964,7 @@ fn check_remaining_analytics<'a>(
             }
             if !stations_with_children.contains(stop.stop_id.as_str()) {
                 let sname = stop.stop_name.as_deref().unwrap_or(stop.stop_id.as_str());
-                notices.push(k6_notice(
+                let mut n030 = k6_notice(
                     ctr,
                     "STP_030",
                     EntityType::Stop,
@@ -8924,12 +11976,34 @@ fn check_remaining_analytics<'a>(
                     None,
                     None,
                     format!(
-                        "'{}' kodlu '{}' istasyonunun hiç peronu yok — hiçbir durak (location_type=0) \
-                         onu parent_station olarak kullanmıyor; yalnız giriş/düğüm kayıtları bağlı olabilir.",
+                        "Station with code '{}' ('{}') has no platform — no stop (location_type=0) uses it as parent_station; only entrance/node records may be linked.",
                         stop.stop_id, sname
                     ),
-                    "İstasyona bağlı peronlarda (location_type=0) parent_station alanını doldurun veya istasyonu kaldırın.",
-                ));
+                    "Populate parent_station for physical stops belonging to this station, or remove the station.",
+                );
+                // Planner context: stops nearby that belong to no station — the likely platforms.
+                if let Some((la, lo)) = recoverable_stop_coord(stop) {
+                    let mut near: Vec<(f64, &str)> =
+                        free_stops.within(la, lo, STP030_NEAR_M).collect();
+                    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+                    near.truncate(STP030_CANDIDATES);
+                    if !near.is_empty() {
+                        let mut d = std::collections::BTreeMap::new();
+                        d.insert(
+                            "nearby_stops".to_string(),
+                            near.iter().map(|(_, id)| *id).collect::<Vec<_>>().join(","),
+                        );
+                        d.insert(
+                            "nearby_m".to_string(),
+                            near.iter()
+                                .map(|(m, _)| format!("{m:.0}"))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
+                        n030.details = Some(d.into());
+                    }
+                }
+                notices.push(n030);
             }
         }
     }
@@ -8937,33 +12011,58 @@ fn check_remaining_analytics<'a>(
     // B4: scan stop_headsign's 36 MB once for DQ_018+DQ_019 (previously twice).
     // Collect raw (line, value); mint notices below at their original block locations →
     // emission order, ctr, id, and content remain identical (only scans change 2→1).
-    type HeadSignSamples = (Vec<(u64, String)>, Vec<(u64, String)>);
+    // Each sample also keeps its row's trip, stop and sequence for the planner (`iter_trips`
+    // walks the same map in the same order as `iter_stops`, so the first-seen rows are unchanged).
+    type HeadSignSample = (u64, String, String, String, Option<u32>);
+    type HeadSignSamples = (Vec<HeadSignSample>, Vec<HeadSignSample>);
     let (dq_caps_hs, dq_lower_hs): HeadSignSamples = {
-        let mut caps: Vec<(u64, String)> = Vec::new();
-        let mut lower: Vec<(u64, String)> = Vec::new();
+        let index = &records.stop_times_index;
+        let mut caps: Vec<HeadSignSample> = Vec::new();
+        let mut lower: Vec<HeadSignSample> = Vec::new();
         let mut seen_caps: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut seen_lower: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for stops in records.stop_times_index.iter_stops() {
+        for (trip_id, stops) in index.iter_trips() {
             for st in stops {
-                if let Some(hs) = records.stop_times_index.stop_headsign_of(st) {
+                if let Some(hs) = index.stop_headsign_of(st) {
                     let s = hs.as_str();
+                    let sample = || {
+                        (
+                            st.line as u64,
+                            s.to_string(),
+                            trip_id.to_string(),
+                            index.stop_id_of(st).to_string(),
+                            st.stop_sequence(),
+                        )
+                    };
                     if !seen_caps.contains(s) && is_all_caps(s) {
                         seen_caps.insert(s);
-                        caps.push((st.line as u64, s.to_string()));
+                        caps.push(sample());
                     }
                     if !seen_lower.contains(s) && is_all_lower(s) {
                         seen_lower.insert(s);
-                        lower.push((st.line as u64, s.to_string()));
+                        lower.push(sample());
                     }
                 }
             }
         }
         (caps, lower)
     };
+    let headsign_row_details = |n: &mut Notice, sample: &HeadSignSample| {
+        let details = n.details.get_or_insert_with(Default::default);
+        details.insert("trip_id", sample.2.clone());
+        if !sample.3.is_empty() {
+            details.insert("stop_id", sample.3.clone());
+        }
+        if let Some(seq) = sample.4 {
+            details.insert("stop_sequence", seq.to_string());
+        }
+    };
 
     // ── DQ_018: recommended text fields are all uppercase (mixed_case_recommended_field) ─
     {
         let _t18 = Timer::start("K6::rem::dq_018");
+        // Collected first, then summarised per field above DQ018_SUMMARY_AT (see below).
+        let mut dq18: Vec<Notice> = Vec::new();
 
         // stop_name
         for stop in &records.stops {
@@ -8971,7 +12070,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if let Some(name) = stop.stop_name.as_deref().filter(|s| is_all_caps(s)) {
-                notices.push(k6_notice(
+                dq18.push(k6_notice(
                     ctr,
                     "DQ_018",
                     EntityType::Stop,
@@ -8983,10 +12082,10 @@ fn check_remaining_analytics<'a>(
                     Some(name.to_string()),
                     None,
                     format!(
-                        "'{}' durağının adı tamamen büyük harf: '{name}'.",
+                        "The name of stop '{}' is all upper case: '{name}'.",
                         stop.stop_id
                     ),
-                    "Durak adını düzgün harf kuralıyla yazın (ör. 'Merkez İstasyon').",
+                    "Write the stop name in proper case (e.g. 'Central Station').",
                 ));
             }
         }
@@ -9002,7 +12101,7 @@ fn check_remaining_analytics<'a>(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(route.route_id.as_str());
-                notices.push(k6_notice(
+                dq18.push(k6_notice(
                     ctr,
                     "DQ_018",
                     EntityType::Route,
@@ -9014,10 +12113,10 @@ fn check_remaining_analytics<'a>(
                     Some(name.to_string()),
                     None,
                     format!(
-                        "'{}' hattının uzun adı tamamen büyük harf: '{name}'.",
+                        "The long name of route '{}' is all upper case: '{name}'.",
                         label
                     ),
-                    "Hat adını düzgün harf kuralıyla yazın.",
+                    "Write the route name in proper case.",
                 ));
             }
         }
@@ -9033,7 +12132,7 @@ fn check_remaining_analytics<'a>(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(route.route_id.as_str());
-                notices.push(k6_notice(
+                dq18.push(k6_notice(
                     ctr,
                     "DQ_018",
                     EntityType::Route,
@@ -9045,10 +12144,10 @@ fn check_remaining_analytics<'a>(
                     Some(desc.to_string()),
                     None,
                     format!(
-                        "'{}' hattının açıklaması tamamen büyük harf: '{desc}'.",
+                        "The description of route '{}' is all upper case: '{desc}'.",
                         label
                     ),
-                    "Hat açıklamasını düzgün harf kuralıyla yazın.",
+                    "Write the route description in proper case.",
                 ));
             }
         }
@@ -9059,7 +12158,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if let Some(hs) = ti_rem.headsign(trip).filter(|s| is_all_caps(s)) {
-                notices.push(k6_notice(
+                dq18.push(k6_notice(
                     ctr,
                     "DQ_018",
                     EntityType::Trip,
@@ -9071,43 +12170,55 @@ fn check_remaining_analytics<'a>(
                     Some(hs.to_string()),
                     None,
                     format!(
-                        "'{}' seferinin yön adı tamamen büyük harf: '{hs}'.",
+                        "The headsign of trip '{}' is all upper case: '{hs}'.",
                         trip.trip_id
                     ),
-                    "Yön adını düzgün harf kuralıyla yazın.",
+                    "Write the headsign in proper case.",
                 ));
             }
         }
 
         // stop_headsign (B4: caps values collected by the single scan — same order/content/ctr).
-        for (line, s) in &dq_caps_hs {
-            notices.push(k6_notice(
+        for sample in &dq_caps_hs {
+            let s = &sample.1;
+            let mut n = k6_notice(
                 ctr,
                 "DQ_018",
                 EntityType::Row,
                 None,
                 None,
                 "stop_times.txt",
-                Some(*line),
+                Some(sample.0),
                 Some("stop_headsign"),
                 Some(s.clone()),
                 None,
-                format!("stop_headsign değeri tamamen büyük harf: '{s}'."),
-                "Yön adını düzgün harf kuralıyla yazın.",
-            ));
+                format!("The stop_headsign value is all upper case: '{s}'."),
+                "Write the headsign in proper case.",
+            );
+            headsign_row_details(&mut n, sample);
+            dq18.push(n);
         }
 
+        summarise_case_by_field(
+            "DQ_018",
+            "upper",
+            "Write the text in proper case; the whole field uses upper case, so fix it at the source.",
+            dq18,
+            notices,
+            ctr,
+        );
     }
 
     // ── DQ_019: recommended fields are all lowercase (mixed_case_recommended_field) ─
     {
         let _t19 = Timer::start("K6::rem::dq_019");
+        let mut dq19: Vec<Notice> = Vec::new();
         for stop in &records.stops {
             if stop.stop_id.is_empty() {
                 continue;
             }
             if let Some(name) = stop.stop_name.as_deref().filter(|s| is_all_lower(s)) {
-                notices.push(k6_notice(
+                dq19.push(k6_notice(
                     ctr,
                     "DQ_019",
                     EntityType::Stop,
@@ -9119,10 +12230,10 @@ fn check_remaining_analytics<'a>(
                     Some(name.to_string()),
                     None,
                     format!(
-                        "'{}' durağının adı tamamen küçük harf: '{name}'.",
+                        "The name of stop '{}' is all lower case: '{name}'.",
                         stop.stop_id
                     ),
-                    "Durak adını başlık harfiyle yazın (ör. 'Merkez İstasyon').",
+                    "Write the stop name in title case (e.g. 'Central Station').",
                 ));
             }
         }
@@ -9131,7 +12242,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if let Some(name) = route.route_long_name.as_deref().filter(|s| is_all_lower(s)) {
-                notices.push(k6_notice(
+                dq19.push(k6_notice(
                     ctr,
                     "DQ_019",
                     EntityType::Route,
@@ -9143,10 +12254,10 @@ fn check_remaining_analytics<'a>(
                     Some(name.to_string()),
                     None,
                     format!(
-                        "'{}' hattının uzun adı tamamen küçük harf: '{name}'.",
+                        "The long name of route '{}' is all lower case: '{name}'.",
                         route.route_id
                     ),
-                    "Hat adını başlık harfiyle yazın.",
+                    "Write the route name in title case.",
                 ));
             }
         }
@@ -9155,7 +12266,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if let Some(desc) = route.route_desc.as_deref().filter(|s| is_all_lower(s)) {
-                notices.push(k6_notice(
+                dq19.push(k6_notice(
                     ctr,
                     "DQ_019",
                     EntityType::Route,
@@ -9167,10 +12278,10 @@ fn check_remaining_analytics<'a>(
                     Some(desc.to_string()),
                     None,
                     format!(
-                        "'{}' hattının açıklaması tamamen küçük harf: '{desc}'.",
+                        "The description of route '{}' is all lower case: '{desc}'.",
                         route.route_id
                     ),
-                    "Hat açıklamasını başlık harfiyle yazın.",
+                    "Write the route description in title case.",
                 ));
             }
         }
@@ -9179,7 +12290,7 @@ fn check_remaining_analytics<'a>(
                 continue;
             }
             if let Some(hs) = ti_rem.headsign(trip).filter(|s| is_all_lower(s)) {
-                notices.push(k6_notice(
+                dq19.push(k6_notice(
                     ctr,
                     "DQ_019",
                     EntityType::Trip,
@@ -9191,32 +12302,42 @@ fn check_remaining_analytics<'a>(
                     Some(hs.to_string()),
                     None,
                     format!(
-                        "'{}' seferinin yön adı tamamen küçük harf: '{hs}'.",
+                        "The headsign of trip '{}' is all lower case: '{hs}'.",
                         trip.trip_id
                     ),
-                    "Yön adını başlık harfiyle yazın.",
+                    "Write the headsign in title case.",
                 ));
             }
         }
 
         // stop_headsign (B4: lowercase values collected by the single scan — same order/content/ctr).
-        for (line, s) in &dq_lower_hs {
-            notices.push(k6_notice(
+        for sample in &dq_lower_hs {
+            let s = &sample.1;
+            let mut n = k6_notice(
                 ctr,
                 "DQ_019",
                 EntityType::Row,
                 None,
                 None,
                 "stop_times.txt",
-                Some(*line),
+                Some(sample.0),
                 Some("stop_headsign"),
                 Some(s.clone()),
                 None,
-                format!("stop_headsign değeri tamamen küçük harf: '{s}'."),
-                "Yön adını başlık harfiyle yazın.",
-            ));
+                format!("The stop_headsign value is all lower case: '{s}'."),
+                "Write the headsign in title case.",
+            );
+            headsign_row_details(&mut n, sample);
+            dq19.push(n);
         }
-
+        summarise_case_by_field(
+            "DQ_019",
+            "lower",
+            "Write the text in title case; the whole field uses lower case, so fix it at the source.",
+            dq19,
+            notices,
+            ctr,
+        );
     }
 
     // ── DQ_020: recommended field missing/empty (missing_recommended_field) ─
@@ -9246,34 +12367,48 @@ fn check_remaining_analytics<'a>(
                 ctr, "DQ_020", EntityType::Feed,
                 None, None, "trips.txt", None, Some("trip_headsign"),
                 Some(format!("{missing}/{total}")), None,
-                format!("trips.txt'te önerilen trip_headsign alanı {missing}/{total} satırda boş — yolcu bilgi sistemleri için doldurulması önerilir."),
-                "trips.txt'teki trip_headsign sütununu doldurun.",
+                format!("The recommended trip_headsign field is empty on {missing}/{total} rows of trips.txt — filling it is recommended for passenger information systems."),
+                "Add a trip_headsign column to trips.txt.",
             ));
+            if let Some(n) = notices.last_mut() {
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("missing_trips", missing.to_string());
+                details.insert("trip_count", total.to_string());
+                for (key, value) in dq020_route_details(records) {
+                    details.insert(key, value);
+                }
+            }
         }
     }
 
     // ── OPR_009: night service — one route summary instead of trip repeats ───
     {
         let _t09 = Timer::start("K6::rem::opr_009");
-        let mut by_route: FxHashMap<&str, (u32, u32, u32)> = FxHashMap::default();
+        // route → (night trips, earliest, latest departure, the latest night trip)
+        let mut by_route: FxHashMap<&str, (u32, u32, u32, &str)> = FxHashMap::default();
         let sds_sec = config.service_day_start_hour * 3600;
         for (&trip_id, stimes) in &idx.by_trip {
             if let Some(dep) = stimes.first().and_then(|s| s.departure_time()) {
                 let dep_sec = dep.0 * 3600 + dep.1 * 60 + dep.2;
                 if dep_sec >= 23 * 3600 || (sds_sec > 0 && dep_sec < sds_sec) {
                     let route = trip_to_route_rem.get(trip_id).copied().unwrap_or(trip_id);
-                    let e = by_route.entry(route).or_insert((0, dep_sec, dep_sec));
+                    let e = by_route
+                        .entry(route)
+                        .or_insert((0, dep_sec, dep_sec, trip_id));
                     e.0 += 1;
                     e.1 = e.1.min(dep_sec);
+                    if dep_sec > e.2 || (dep_sec == e.2 && trip_id < e.3) {
+                        e.3 = trip_id;
+                    }
                     e.2 = e.2.max(dep_sec);
                 }
             }
         }
         let mut routes: Vec<_> = by_route.into_iter().collect();
         routes.sort_by_key(|x| x.0);
-        for (route, (count, min, max)) in routes {
+        for (route, (count, min, max, latest_trip)) in routes {
             let hm = |s: u32| format!("{:02}:{:02}", s / 3600, s / 60 % 60);
-            notices.push(k6_notice(
+            let mut n = k6_notice(
                 ctr,
                 "OPR_009",
                 EntityType::Route,
@@ -9285,12 +12420,19 @@ fn check_remaining_analytics<'a>(
                 Some(format!("{count} trips, {}-{}", hm(min), hm(max))),
                 None,
                 format!(
-                    "'{route}' hattında {count} gece seferi var (ilk kalkış aralığı {}-{}).",
+                    "Route '{route}' has {count} night trips (first departures between {}-{}).",
                     hm(min),
                     hm(max)
                 ),
-                "Bu bilgi notu; gece servisleri için beklenen bir durumdur.",
-            ));
+                "Informational notice; expected for overnight services.",
+            );
+            // Planner context: the night trips' count and window, and the latest one for the map.
+            let details = n.details.get_or_insert_with(Default::default);
+            details.insert("night_trips", count.to_string());
+            details.insert("first_departure", hm(min));
+            details.insert("last_departure", hm(max));
+            details.insert("example_trip_id", latest_trip.to_string());
+            notices.push(n);
         }
     }
 
@@ -9298,6 +12440,17 @@ fn check_remaining_analytics<'a>(
     {
         let _t17b = Timer::start("K6::rem::opr_017");
         const MIN_TRIP_KM: f64 = 0.1;
+        // By stop number: the trips without a shape read every stop_times row.
+        let coord_at: Vec<Option<(f64, f64)>> = idx
+            .k2
+            .stop_intern
+            .iter()
+            .map(|id| stop_coords.get(id.as_str()).copied())
+            .collect();
+        let coord_without_id = stop_coords.get("").copied();
+        let coord_of = |st: &CompactStopTime| {
+            coord_at.get(st.stop_idx as usize).copied().unwrap_or(coord_without_id)
+        };
         for (&trip_id, stimes) in &idx.by_trip {
             let dist_km: Option<f64> = if let Some(&shape_id) = trip_shape_local.get(trip_id) {
                 derived
@@ -9320,11 +12473,9 @@ fn check_remaining_analytics<'a>(
                 let mut total = 0.0f64;
                 let mut seen_any = false;
                 for pair in stimes.windows(2) {
-                    let (a, b) = (&pair[0], &pair[1]);
-                    if let (Some(&(la1, lo1)), Some(&(la2, lo2))) = (
-                        stop_coords.get(idx.stop_id_of(a)),
-                        stop_coords.get(idx.stop_id_of(b)),
-                    ) {
+                    if let (Some((la1, lo1)), Some((la2, lo2))) =
+                        (coord_of(&pair[0]), coord_of(&pair[1]))
+                    {
                         total += haversine_km(la1, lo1, la2, lo2);
                         seen_any = true;
                     }
@@ -9355,8 +12506,8 @@ fn check_remaining_analytics<'a>(
                         "trips.txt", None, None,
                         Some(format!("{dist_m:.0}m")),
                         Some(format!("> {:.0}m", MIN_TRIP_KM * 1000.0)),
-                        format!("'{route}' hattının seferi yalnızca {dist_m:.0}m mesafe kapsıyor.",),
-                        "Sefer güzergahını veya güzergah şekli verilerini kontrol edin.",
+                        format!("A trip of route '{route}' covers only {dist_m:.0}m.",),
+                        "Check the trip route or shape data.",
                     ));
                 }
             }
@@ -9374,9 +12525,23 @@ fn check_remaining_analytics<'a>(
         // (has_accessible=1, has_not_accessible=2)
         let mut route_wc: FxHashMap<&str, (bool, bool)> = FxHashMap::default();
         let mut route_ba: FxHashMap<&str, (bool, bool)> = FxHashMap::default();
+        // Planner context: per (route, field, value 1/2) the trip count and the first trip (file order).
+        let mut policy_trips: FxHashMap<(&str, &str, u32), (u32, &str)> = FxHashMap::default();
         for t in &records.trips {
             if ti_rem.route_id(t).is_empty() {
                 continue;
+            }
+            if let Some(wc) = t.wheelchair_accessible.filter(|v| matches!(v, 1 | 2)) {
+                let e = policy_trips
+                    .entry((ti_rem.route_id(t), "wheelchair_accessible", wc))
+                    .or_insert((0, t.trip_id.as_str()));
+                e.0 += 1;
+            }
+            if let Some(ba) = t.bikes_allowed.filter(|v| matches!(v, 1 | 2)) {
+                let e = policy_trips
+                    .entry((ti_rem.route_id(t), "bikes_allowed", ba))
+                    .or_insert((0, t.trip_id.as_str()));
+                e.0 += 1;
             }
             if let Some(wc) = t.wheelchair_accessible {
                 let e = route_wc.entry(ti_rem.route_id(t)).or_default();
@@ -9405,13 +12570,14 @@ fn check_remaining_analytics<'a>(
                     Some(route_id.to_string()), Some(route_id.to_string()),
                     "trips.txt", None, Some("wheelchair_accessible"),
                     None, None,
-                    format!("'{label}' kodlu hatta bazı seferler tekerlekli sandalye erişimli (1), bazıları erişimsiz (2) olarak işaretlenmiş."),
-                    "Aynı hattaki tüm seferlerin erişilebilirlik bilgisini tutarlı hâle getirin.",
+                    format!("On route '{label}' some trips are marked wheelchair accessible (1) and some not accessible (2)."),
+                    "Make the accessibility information consistent across all trips of the route.",
                 );
                 notice
                     .details
                     .get_or_insert_with(Default::default)
                     .insert("route_label".to_string(), label.to_string());
+                policy_details(&mut notice, &policy_trips, route_id);
                 notices.push(notice);
             }
         }
@@ -9423,13 +12589,14 @@ fn check_remaining_analytics<'a>(
                     Some(route_id.to_string()), Some(route_id.to_string()),
                     "trips.txt", None, Some("bikes_allowed"),
                     None, None,
-                    format!("'{label}' kodlu hatta bazı seferler bisiklete izin veriyor (1), bazıları vermiyor (2)."),
-                    "Aynı hattaki tüm seferlerin bisiklet politikasını tutarlı hâle getirin.",
+                    format!("On route '{label}' some trips allow bicycles (1) and some do not (2)."),
+                    "Make the bike policy consistent across all trips of the route.",
                 );
                 notice
                     .details
                     .get_or_insert_with(Default::default)
                     .insert("route_label".to_string(), label.to_string());
+                policy_details(&mut notice, &policy_trips, route_id);
                 notices.push(notice);
             }
         }
@@ -9445,20 +12612,37 @@ fn check_remaining_analytics<'a>(
             .filter(|t| t.transfer_type == Some(2))
             .filter_map(|t| t.min_transfer_time)
             .collect();
+        // Planner context: the longest timed transfers (longest first, then file order).
+        let mut longest: Vec<_> = records
+            .transfers
+            .iter()
+            .filter(|t| t.transfer_type == Some(2))
+            .filter_map(|t| t.min_transfer_time.map(|time| (time, t)))
+            .collect();
+        longest.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.line.cmp(&b.1.line)));
         if !timed.is_empty() {
             let count = timed.len();
             let avg = timed.iter().map(|&x| x as u64).sum::<u64>() / count as u64;
             if avg > AVG_TRANSFER_THRESHOLD_SEC {
                 let avg_min = avg as f64 / 60.0;
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr, "OPR_014", EntityType::Feed,
                     None, None,
                     "transfers.txt", None, Some("min_transfer_time"),
                     Some(format!("{avg}s ({count})")),
                     Some(format!("≤ {AVG_TRANSFER_THRESHOLD_SEC}s")),
-                    format!("Feed genelinde {count} zamanlı aktarmanın ortalama min_transfer_time değeri {avg}s ({avg_min:.1} dakika)."),
-                    "Aktarma sürelerini gözden geçirin; uzun aktarmalar yolcu deneyimini olumsuz etkiler.",
-                ));
+                    format!("Across the feed, the average min_transfer_time of {count} timed transfers is {avg}s ({avg_min:.1} minutes)."),
+                    "Review transfer times; long transfers negatively affect passenger experience.",
+                );
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("transfer_count", count.to_string());
+                details.insert("average_seconds", avg.to_string());
+                for (i, (time, t)) in longest.iter().take(OPR014_EXAMPLES).enumerate() {
+                    details.insert(format!("example_{i}_from_stop_id"), t.from_stop_id.clone());
+                    details.insert(format!("example_{i}_to_stop_id"), t.to_stop_id.clone());
+                    details.insert(format!("example_{i}_seconds"), time.to_string());
+                }
+                notices.push(n);
             }
         }
     }
@@ -9516,11 +12700,11 @@ fn check_remaining_analytics<'a>(
                 Some(format!("{dist_m:.0}m")),
                 Some(format!("≤ {TRF_DIST_THRESHOLD_M:.0}m")),
                 format!(
-                    "'{from}' → '{to}' aktarması {dist_m:.0}m uzaklıkta — yürüyüş mesafesi {}m eşiğini aşıyor.{}",
+                    "The transfer '{from}' → '{to}' is {dist_m:.0}m apart — it exceeds the {}m walking distance threshold.{}",
                     TRF_DIST_THRESHOLD_M as u32,
-                    if rows > 1 { format!(" Bu çift {rows} aktarma satırında tekrarlanıyor.") } else { String::new() }
+                    if rows > 1 { format!(" This pair repeats in {rows} transfer rows.") } else { String::new() }
                 ),
-                "Aktarma tanımını gözden geçirin; çok uzak duraklar arasındaki aktarma yolcular için zorlayıcı olabilir.",
+                "Review the transfer definition; transfers between very distant stops may be challenging for passengers.",
             );
             if rows > 1 {
                 let mut details: BTreeMap<String, String> = BTreeMap::new();
@@ -9537,24 +12721,29 @@ fn check_remaining_analytics<'a>(
         const MIN_POINTS_PER_10KM: f64 = 2.0; // en az 2 nokta / 10km
         for (shape_id, pts) in shape_coords.iter() {
             let total_km: f64 = pts
-                .windows(2)
+                .windows2()
                 .map(|w| haversine_km(w[0].0, w[0].1, w[1].0, w[1].1))
                 .sum();
             if total_km > 1.0 {
                 let density = pts.len() as f64 / (total_km / 10.0);
                 if density < MIN_POINTS_PER_10KM {
-                    notices.push(k6_notice(
+                    let mut n015 = k6_notice(
                         ctr, "SHP_015", EntityType::Shape,
                         Some(shape_id.to_string()), Some(shape_id.to_string()),
                         "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                         Some(format!("{} / {total_km:.1}km", pts.len())),
                         Some(format!("≥ {MIN_POINTS_PER_10KM:.0}/10km")),
                         format!(
-                            "'{shape_id}' güzergahı {total_km:.1} km uzunluğunda ancak yalnızca {} nokta var — yoğunluk {density:.1} nokta/10km.",
+                            "Shape '{shape_id}' is {total_km:.1} km long but has only {} points — density {density:.1} points/10km.",
                             pts.len()
                         ),
-                        "Güzergah şekline ara noktalar ekleyin; düşük nokta yoğunluğu harita gösterimini bozar.",
-                    ));
+                        "Add more points to the route shape.",
+                    );
+                    // Planner context: how many points carry how long a line.
+                    let d = n015.details.get_or_insert_with(Default::default);
+                    d.insert("point_count".to_string(), pts.len().to_string());
+                    d.insert("length_km".to_string(), format!("{total_km:.1}"));
+                    notices.push(n015);
                 }
             }
         }
@@ -9583,16 +12772,16 @@ fn check_remaining_analytics<'a>(
             // Check a small window, not only consecutive pairs.
             'outer: for i in 0..pts.len() {
                 for j in (i + 2)..pts.len().min(i + 10) {
-                    let dlat = (pts[i].0 - pts[j].0).abs();
-                    let dlon = (pts[i].1 - pts[j].1).abs();
+                    let dlat = (pts.at(i).0 - pts.at(j).0).abs();
+                    let dlon = (pts.at(i).1 - pts.at(j).1).abs();
                     if dlat < DUP_THRESHOLD_DEG && dlon < DUP_THRESHOLD_DEG {
                         let key = (
-                            (pts[i].0 * 1e6).round() as i64,
-                            (pts[i].1 * 1e6).round() as i64,
+                            (pts.at(i).0 * 1e6).round() as i64,
+                            (pts.at(i).1 * 1e6).round() as i64,
                         );
                         let e = by_coord
                             .entry(key)
-                            .or_insert_with(|| (*shape_id, i, j, pts[i].0, pts[i].1, Vec::new()));
+                            .or_insert_with(|| (*shape_id, i, j, pts.at(i).0, pts.at(i).1, Vec::new()));
                         // Deterministic representative: lexicographically smallest shape_id.
                         if *shape_id < e.0 {
                             e.0 = *shape_id;
@@ -9618,7 +12807,7 @@ fn check_remaining_analytics<'a>(
                     .unwrap_or(&[]),
             );
             let repeat_suffix = if n_shapes > 1 {
-                format!(" Aynı konum {n_shapes} güzergah şeklinde tekrarlanıyor (istasyon/makas geometrisi).")
+                format!(" The same position repeats in {n_shapes} shapes (station/switch geometry).")
             } else {
                 String::new()
             };
@@ -9629,10 +12818,18 @@ fn check_remaining_analytics<'a>(
                 Some(format!("{i}/{j}: ({lat:.6},{lon:.6})")),
                 None,
                 format!(
-                    "{prefix}'{shape_id}' güzergahında nokta {i} ile {j} neredeyse aynı konumda ({lat:.6},{lon:.6}) — tekrarlayan nokta.{repeat_suffix}"
+                    "{prefix}In shape '{shape_id}', points {i} and {j} are at almost the same position ({lat:.6},{lon:.6}) — a repeated point.{repeat_suffix}"
                 ),
-                "Güzergah şeklindeki tekrarlayan noktaları temizleyin.",
+                "Remove the repeated points from the shape.",
             );
+            // Planner context: where the point repeats and its two positions in the order.
+            {
+                let d = n.details.get_or_insert_with(Default::default);
+                d.insert("lat".to_string(), format!("{lat:.6}"));
+                d.insert("lon".to_string(), format!("{lon:.6}"));
+                d.insert("first_point".to_string(), (i + 1).to_string());
+                d.insert("second_point".to_string(), (j + 1).to_string());
+            }
             // The feed-summary branch writes `affected_shapes`/`example_shapes`; the single-item branch
             // carries the same keys so one template is populated in both branches.
             {
@@ -9668,8 +12865,8 @@ fn check_remaining_analytics<'a>(
                 ctr, "SHP_020", EntityType::Feed, None, None,
                 "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                 Some(n20.to_string()), None,
-                format!("{n20} güzergah şeklinde tekrarlayan (neredeyse özdeş) nokta var — üretici kaynaklı yoğun nokta gürültüsü."),
-                "Güzergah üretim sürecinde tekrarlayan noktaları eleyin; tek tek shape incelemesi gerekmez.",
+                format!("{n20} shapes have repeated (almost identical) points — dense point noise from the producer."),
+                "Remove repeated points in the shape generation process; individual shapes do not need to be checked one by one.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("affected_shapes".to_string(), n20.to_string());
@@ -9708,8 +12905,9 @@ fn check_remaining_analytics<'a>(
             // `segments_cross` decides only on a real intersection; first eliminating axis-aligned
             // bounding boxes cuts expensive cross products while preserving the same result. Use strict
             // `<`: a pair intersecting at the bbox boundary is left to `segments_cross` to preserve endpoint semantics.
-            let segment_bbox: Vec<(f64, f64, f64, f64)> = pts[..n]
-                .windows(2)
+            let segment_bbox: Vec<(f64, f64, f64, f64)> = pts
+                .prefix(n)
+                .windows2()
                 .map(|w| {
                     (
                         w[0].0.min(w[1].0),
@@ -9721,6 +12919,7 @@ fn check_remaining_analytics<'a>(
                 .collect();
             'seg_outer: for i in 0..n.saturating_sub(1) {
                 let (amin_lat, amax_lat, amin_lon, amax_lon) = segment_bbox[i];
+                #[allow(clippy::needless_range_loop)] // j also indexes the shape points (pts.at)
                 for j in i + 2..n.saturating_sub(1) {
                     if i == 0 && j == n - 2 {
                         continue;
@@ -9733,10 +12932,10 @@ fn check_remaining_analytics<'a>(
                     {
                         continue;
                     }
-                    if segments_cross(pts[i], pts[i + 1], pts[j], pts[j + 1]) {
+                    if segments_cross(pts.at(i), pts.at(i + 1), pts.at(j), pts.at(j + 1)) {
                         let key = (
-                            (pts[i].0 * 1e3).round() as i64,
-                            (pts[i].1 * 1e3).round() as i64,
+                            (pts.at(i).0 * 1e3).round() as i64,
+                            (pts.at(i).1 * 1e3).round() as i64,
                         );
                         let e = by_coord
                             .entry(key)
@@ -9765,7 +12964,7 @@ fn check_remaining_analytics<'a>(
                     .unwrap_or(&[]),
             );
             let repeat_suffix = if n_shapes > 1 {
-                format!(" Aynı kesişme {n_shapes} güzergah şeklinde tekrarlanıyor (makas/istasyon yaklaşması).")
+                format!(" The same crossing repeats in {n_shapes} shapes (switch/station approach).")
             } else {
                 String::new()
             };
@@ -9775,10 +12974,10 @@ fn check_remaining_analytics<'a>(
                 "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                 Some(format!("segment {i}-{} ∩ {j}-{}", i+1, j+1)), None,
                 format!(
-                    "{prefix}'{shape_id}' güzergah şekli segment {i}→{} ile segment {j}→{} arasında kendisiyle kesişiyor.{repeat_suffix}",
+                    "{prefix}Shape '{shape_id}' crosses itself between segment {i}→{} and segment {j}→{}.{repeat_suffix}",
                     i+1, j+1
                 ),
-                "Güzergah şeklindeki kesişen segmentleri düzeltin.",
+                "Fix the self-crossing segments in the shape.",
             );
             // The feed-summary branch writes `affected_shapes`/`example_shapes`; the single-item branch
             // carries the same keys so one template is populated in both branches.
@@ -9786,6 +12985,14 @@ fn check_remaining_analytics<'a>(
                 let d = n.details.get_or_insert_with(Default::default);
                 d.insert("affected_shapes".to_string(), "1".to_string());
                 d.insert("example_shapes".to_string(), shape_id.to_string());
+                // Planner context: where the line crosses itself.
+                if let Some((la, lo)) = shape_coords
+                    .get(shape_id)
+                    .and_then(|pts| segment_intersection(pts.at(i), pts.at(i + 1), pts.at(j), pts.at(j + 1)))
+                {
+                    d.insert("cross_lat".to_string(), format!("{la:.6}"));
+                    d.insert("cross_lon".to_string(), format!("{lo:.6}"));
+                }
             }
             if n_shapes > 1 {
                 let d = n.details.get_or_insert_with(Default::default);
@@ -9813,8 +13020,8 @@ fn check_remaining_analytics<'a>(
                 ctr, "SHP_009", EntityType::Feed, None, None,
                 "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                 Some(n09.to_string()), None,
-                format!("{n09} güzergah şekli kendisiyle kesişiyor — çoğu kavşak/durak geometrisindeki yakın-segment mikro-kesişmedir."),
-                "Güzergah üretim sürecini gözden geçirin; tek tek shape incelemesi gerekmez.",
+                format!("{n09} shapes cross themselves — most are near-segment micro-crossings in junction/stop geometry."),
+                "Review the shape generation process; individual shapes do not need to be checked one by one.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("affected_shapes".to_string(), n09.to_string());
@@ -9827,6 +13034,7 @@ fn check_remaining_analytics<'a>(
             notices.append(&mut shp009_pending);
         }
     }
+    opr005_coverage
 }
 
 /// SHP_012: the route shape is far from the trip stops.
@@ -9846,7 +13054,7 @@ fn check_shp012<'a>(
 ) {
     let ti_shp012 = &records.trip_interns;
     // Setup is performed ONCE at K6 entry (see ShapeIndex) — only borrowed here.
-    let shape_coords = &shape_idx.coords;
+    let shape_coords = shape_idx;
     let shape_bbox = &shape_idx.bbox;
     let stop_coords: FxHashMap<&str, (f64, f64)> = records
         .stops
@@ -9938,14 +13146,27 @@ fn check_shp012<'a>(
                 "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
                 Some(format!("{viol_count} (>{shp_stop_threshold_m:.0}m)")), None,
                 format!(
-                    "'{shape_id}' güzergah şekli {viol_count} duraktan >{shp_stop_threshold_m:.0}m uzakta — güzergah doğru çizilmemiş olabilir."
+                    "Shape '{shape_id}' is >{shp_stop_threshold_m:.0}m away from {viol_count} stops — the shape may be drawn wrong."
                 ),
-                "shapes.txt noktalarını durak konumlarına yaklaştırın.",
+                "Move shapes.txt points closer to stop locations.",
             );
+            // Planner context: each listed stop's distance to the line (m), in the same order.
+            let far_m: Vec<String> = far
+                .iter()
+                .map(|s| {
+                    dist_cache
+                        .get(&(*shape_id, *s))
+                        .map(|m| format!("{m:.0}"))
+                        .unwrap_or_default()
+                })
+                .collect();
             n.details = Some(
-                [("far_stops".to_string(), far.join(","))]
-                    .into_iter()
-                    .collect(),
+                [
+                    ("far_stops".to_string(), far.join(",")),
+                    ("far_stop_m".to_string(), far_m.join(",")),
+                ]
+                .into_iter()
+                .collect(),
             );
             notices.push(n);
         }
@@ -9969,7 +13190,7 @@ fn check_shp022<'a>(
     let ti_shp022 = &records.trip_interns;
 
     // Setup is performed ONCE at K6 entry (see ShapeIndex) — only borrowed here.
-    let shape_coords = &shape_idx.coords;
+    let shape_coords = shape_idx;
     let shape_bbox = &shape_idx.bbox;
     let stop_coords: FxHashMap<&str, (f64, f64)> = records
         .stops
@@ -10053,11 +13274,11 @@ fn check_shp022<'a>(
                 let mut c = Vec::with_capacity(pts.len());
                 c.push(0.0_f64);
                 for i in 1..pts.len() {
-                    c.push(c[i - 1] + haversine_km(pts[i - 1].0, pts[i - 1].1, pts[i].0, pts[i].1));
+                    c.push(c[i - 1] + haversine_km(pts.at(i - 1).0, pts.at(i - 1).1, pts.at(i).0, pts.at(i).1));
                 }
                 c
             });
-            let cos_lat = (pts[0].0.to_radians()).cos().max(0.001_f64);
+            let cos_lat = (pts.at(0).0.to_radians()).cos().max(0.001_f64);
             let scale_lon = 111.0_f64 * cos_lat;
             let match_sq = MATCH_KM * MATCH_KM;
 
@@ -10090,8 +13311,8 @@ fn check_shp022<'a>(
                 // Compute the minimum distance for each segment and record those below MATCH_KM.
                 let mut close_arcs: Vec<f64> = Vec::new();
                 for w in 0..pts.len() - 1 {
-                    let (alat, alon) = pts[w];
-                    let (blat, blon) = pts[w + 1];
+                    let (alat, alon) = pts.at(w);
+                    let (blat, blon) = pts.at(w + 1);
                     let ax = (alon - slon) * scale_lon;
                     let ay = (alat - slat) * 111.0_f64;
                     let bx = (blon - slon) * scale_lon;
@@ -10152,15 +13373,17 @@ fn check_shp022<'a>(
                     Some(stop_id.to_string()),
                     None,
                     format!(
-                        "'{}' (kod: '{}') durağı '{}' güzergah şeklinin {} ayrı bölümüne yakın — \
-                         shape_dist_traveled eksikken hangi bölümle eşleşeceği belirsiz.",
+                        "Stop '{}' (code: '{}') is near shape '{}' at {} separate parts — without shape_dist_traveled it is unclear which part it matches.",
                         sname, stop_id, shape_id, clusters
                     ),
-                    "stop_times'a shape_dist_traveled ekleyerek durağın şekil üzerindeki \
-                     konumunu açıkça belirtin.",
+                    "Add shape_dist_traveled to stop_times to explicitly specify each stop's position on the shape.",
                 );
                 let mut det = std::collections::BTreeMap::new();
                 det.insert("shape_id".to_string(), shape_id.to_string());
+                // Planner context: how many separate parts of the line the stop is near, and the
+                // trip it was found on.
+                det.insert("parts".to_string(), clusters.to_string());
+                det.insert("trip_id".to_string(), trip_id.to_string());
                 notice.details = Some(det.into());
                 shp022_best.insert(stop_id, (best_key, notice));
             }
@@ -10174,6 +13397,39 @@ fn check_shp022<'a>(
 }
 
 /// Check whether two 2D line segments intersect (cross-product method).
+/// SHP_028/029 planner context: the two consecutive points sharing a distance.
+fn shp_pair_details(
+    d: &mut gtfs_core::NoticeDetails,
+    a: (f64, f64),
+    b: (f64, f64),
+    dist: f64,
+    apart_m: f64,
+) {
+    d.insert("lat".to_string(), format!("{:.6}", a.0));
+    d.insert("lon".to_string(), format!("{:.6}", a.1));
+    d.insert("next_lat".to_string(), format!("{:.6}", b.0));
+    d.insert("next_lon".to_string(), format!("{:.6}", b.1));
+    d.insert("dist".to_string(), format!("{dist}"));
+    d.insert("apart_m".to_string(), format!("{apart_m:.2}"));
+}
+
+/// The point where segments a–b and c–d cross (planar, on lat/lon), if they are not parallel.
+fn segment_intersection(
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    d: (f64, f64),
+) -> Option<(f64, f64)> {
+    let r = (b.0 - a.0, b.1 - a.1);
+    let s = (d.0 - c.0, d.1 - c.1);
+    let denom = r.0 * s.1 - r.1 * s.0;
+    if denom.abs() < f64::EPSILON {
+        return None;
+    }
+    let t = ((c.0 - a.0) * s.1 - (c.1 - a.1) * s.0) / denom;
+    Some((a.0 + t * r.0, a.1 + t * r.1))
+}
+
 fn segments_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
     let cross = |o: (f64, f64), p: (f64, f64), q: (f64, f64)| -> f64 {
         (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0)
@@ -10182,10 +13438,7 @@ fn segments_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) ->
     let d2 = cross(c, d, b);
     let d3 = cross(a, b, c);
     let d4 = cross(a, b, d);
-    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
-        return true;
-    }
-    false
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
 /// Packed YYYYMMDD → Julian Day Number. The formula is in `k5_derived::ymd_to_jdn`;
@@ -10337,12 +13590,11 @@ fn check_linked_trip_continuations(
             Some(format!("{ta} ({sa}) / {tb} ({sb})")),
             None,
             format!(
-                "'{trip}' seferi birden çok sefere bağlanıyor ama devam seferlerinin takvimleri \
-                 çelişiyor: '{ta}' → {sa}, '{tb}' → {sb}; ikisi de {day} günü aktif."
+                "Trip '{trip}' continues to more than one trip but the calendars of the following trips conflict: '{ta}' → {sa}, '{tb}' → {sb}; both are active on {day}."
             ),
-            "1-to-n devamlılıkta tüm to_trip_id seferleri aynı service_id'yi kullanmalıdır. \
-             Bunlar ayrı devamlılıklarsa takvimleri hiçbir günde çakışmamalıdır.",
+            "In a 1-to-n continuation every to_trip_id must share one service_id. If these are separate continuations, their calendars must not overlap on any day.",
         ));
+        trf_continuation_context(notices.last_mut(), (&ta, &sa), (&tb, &sb), day);
     }
 
     let mut to_keys: Vec<&str> = by_to.keys().copied().collect();
@@ -10363,16 +13615,84 @@ fn check_linked_trip_continuations(
             Some(format!("{ta} ({sa}) / {tb} ({sb})")),
             None,
             format!(
-                "'{trip}' seferine birden çok sefer bağlanıyor ama gelen seferlerin takvimleri \
-                 çelişiyor: '{ta}' → {sa}, '{tb}' → {sb}; ikisi de {day} günü aktif."
+                "More than one trip continues into trip '{trip}' but the calendars of the incoming trips conflict: '{ta}' → {sa}, '{tb}' → {sb}; both are active on {day}."
             ),
-            "n-to-1 devamlılıkta tüm from_trip_id seferleri aynı service_id'yi kullanmalıdır. \
-             Bunlar ayrı devamlılıklarsa takvimleri hiçbir günde çakışmamalıdır.",
+            "In an n-to-1 continuation every from_trip_id must share one service_id. If these are separate continuations, their calendars must not overlap on any day.",
         ));
+        trf_continuation_context(notices.last_mut(), (&ta, &sa), (&tb, &sb), day);
     }
 }
 
 // ── Takvim override analitik (OPR_019–023) ───────────────────────────────────
+
+/// FIN date findings (FIN_010/016/017/019/020) planner context: the validity window as written
+/// (YYYYMMDD) and the period the calendars really run (first/last active day and the calendar
+/// that sets each), so the card can suggest dates. Same period as CAL_020; details only.
+fn fin_date_context(findings: &mut [Notice], records: &EntityRecords, derived: &DerivedData) {
+    const FIN_DATE_RULES: [&str; 5] = ["FIN_010", "FIN_016", "FIN_017", "FIN_019", "FIN_020"];
+    if !findings
+        .iter()
+        .any(|n| FIN_DATE_RULES.contains(&n.rule_id.as_str()))
+    {
+        return;
+    }
+    let ymd = |(y, m, d): (u32, u32, u32)| (y * 10000 + m * 100 + d).to_string();
+    let window = records
+        .feed_info
+        .first()
+        .map(|fi| (fi.feed_start_date.map(ymd), fi.feed_end_date.map(ymd)));
+    let mut first: Option<(u32, &str)> = None;
+    let mut last: Option<(u32, &str)> = None;
+    for (service, dates) in &derived.calendar_bitmap.active_dates {
+        let (Some(&lo), Some(&hi)) = (dates.iter().min(), dates.iter().max()) else {
+            continue;
+        };
+        let service = service.as_str();
+        if first.is_none_or(|(d, s)| lo < d || (lo == d && service < s)) {
+            first = Some((lo, service));
+        }
+        if last.is_none_or(|(d, s)| hi > d || (hi == d && service < s)) {
+            last = Some((hi, service));
+        }
+    }
+    for finding in findings
+        .iter_mut()
+        .filter(|n| FIN_DATE_RULES.contains(&n.rule_id.as_str()))
+    {
+        let details = finding.details.get_or_insert_with(Default::default);
+        if let Some((start, end)) = &window {
+            if let Some(start) = start {
+                details.insert("feed_start_date", start.clone());
+            }
+            if let Some(end) = end {
+                details.insert("feed_end_date", end.clone());
+            }
+        }
+        if let (Some((lo, lo_service)), Some((hi, hi_service))) = (first, last) {
+            details.insert("service_first", lo.to_string());
+            details.insert("service_first_calendar", lo_service.to_string());
+            details.insert("service_last", hi.to_string());
+            details.insert("service_last_calendar", hi_service.to_string());
+        }
+    }
+}
+
+/// TRF_022/023 planner context: the two continuation trips, their calendars and the first day
+/// both run (the engine had these only in its Turkish message). Only `details` keys are added.
+fn trf_continuation_context(
+    finding: Option<&mut Notice>,
+    (trip_a, service_a): (&str, &str),
+    (trip_b, service_b): (&str, &str),
+    day: impl std::fmt::Display,
+) {
+    let Some(finding) = finding else { return };
+    let details = finding.details.get_or_insert_with(Default::default);
+    details.insert("trip_a".to_string(), trip_a.to_string());
+    details.insert("service_a".to_string(), service_a.to_string());
+    details.insert("trip_b".to_string(), trip_b.to_string());
+    details.insert("service_b".to_string(), service_b.to_string());
+    details.insert("conflict_day".to_string(), day.to_string());
+}
 
 fn check_calendar_override_analytics(
     records: &EntityRecords,
@@ -10404,18 +13724,16 @@ fn check_calendar_override_analytics(
     // OPR_020: HIGH on a conflict day if any conflicting service appears in this table.
     // CalendarDateIndex.added / .removed are already sorted with sort_unstable during parsing;
     // binary_search provides O(log n) membership queries — NO separate svc_date_exc map.
-    // has_exc helper: does the service have any exception (type 1 or 2) for the given date?
-    let has_exc_date = |svc: &str, date: u32| -> bool {
-        records
-            .calendar_dates
-            .added
-            .get(svc)
-            .is_some_and(|v| v.binary_search(&date).is_ok())
-            || records
-                .calendar_dates
-                .removed
-                .get(svc)
-                .is_some_and(|v| v.binary_search(&date).is_ok())
+    // The sorted exception dates (type 1 and 2) of the services.
+    let exception_dates = |services: &[&str]| -> Vec<&[u32]> {
+        services
+            .iter()
+            .flat_map(|&svc| {
+                [records.calendar_dates.added.get(svc), records.calendar_dates.removed.get(svc)]
+            })
+            .flatten()
+            .map(|dates| dates.as_slice())
+            .collect()
     };
 
     // ── Operational trip identity (OPR_019/OPR_020 conflict definition) ──────────
@@ -10429,14 +13747,21 @@ fn check_calendar_override_analytics(
     // that is, both the base calendar and an override calendar produce the same trip. Trip identity
     // = direction + train name (trip_short_name) + first departure time + ordered stop sequence.
     //
+    // An EXACT copy (same stops and every arrival/departure time) is TRP_036's finding (one
+    // feed summary, 2026-11-30 split): here only differing VERSIONS of one trip count — same
+    // identity, but the services carry different timetables for it (e.g. an old and a new
+    // timetable overlapping). So each signature also keeps the full-timetable hashes, and a
+    // day conflicts only when two services hold one signature with different timetable sets.
+    //
     // Perf: signatures are computed only for routes with ≥2 services.
     let multi_svc_routes: FxHashSet<&str> = route_services
         .iter()
         .filter(|(_, svcs)| svcs.len() >= 2)
         .map(|(&r, _)| r)
         .collect();
-    // route_id → (service_id → that service's operational trip signatures)
-    let mut route_svc_sigs: HashMap<&str, HashMap<&str, FxHashSet<u64>>> = HashMap::new();
+    // route_id → (service_id → operational trip signature → full-timetable hashes)
+    let mut route_svc_sigs: HashMap<&str, HashMap<&str, FxHashMap<u64, BTreeSet<u64>>>> =
+        HashMap::new();
     if !multi_svc_routes.is_empty() {
         use std::hash::{Hash, Hasher};
         for trip in &records.trips {
@@ -10463,15 +13788,21 @@ fn check_calendar_override_analytics(
                 .map(hms_to_secs)
                 .unwrap_or(u32::MAX)
                 .hash(&mut h);
+            let mut full = std::collections::hash_map::DefaultHasher::new();
             for st in stops.iter() {
                 idx.stop_id_of(st).hash(&mut h);
+                idx.stop_id_of(st).hash(&mut full);
+                st.arrival_time().hash(&mut full);
+                st.departure_time().hash(&mut full);
             }
             route_svc_sigs
                 .entry(route_id)
                 .or_default()
                 .entry(svc_id)
                 .or_default()
-                .insert(h.finish());
+                .entry(h.finish())
+                .or_default()
+                .insert(full.finish());
         }
     }
     // Do any services active on one day share the SAME signature?
@@ -10479,14 +13810,21 @@ fn check_calendar_override_analytics(
         let Some(svc_sigs) = route_svc_sigs.get(route_id) else {
             return false;
         };
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
+        // signature → full-timetable set of the first service holding it
+        let mut seen: FxHashMap<u64, &BTreeSet<u64>> = FxHashMap::default();
         for &s in svcs {
             let Some(sigs) = svc_sigs.get(s) else {
                 continue;
             };
-            for &sig in sigs {
-                if !seen.insert(sig) {
-                    return true;
+            for (&sig, fulls) in sigs {
+                match seen.get(&sig) {
+                    // Same trip in two services with different timetables → conflict;
+                    // identical timetables are an exact copy, left to TRP_036.
+                    Some(prev) if *prev != fulls => return true,
+                    Some(_) => {}
+                    None => {
+                        seen.insert(sig, fulls);
+                    }
                 }
             }
         }
@@ -10494,7 +13832,10 @@ fn check_calendar_override_analytics(
     };
 
     // ── OPR_019 / OPR_020: conflict analysis without config ─────────────
-    let mut date_services: HashMap<u32, Vec<&str>> = HashMap::new();
+    let mut day_profiles = headway_calendar::DayProfiles::new(
+        &derived.calendar_bitmap.active_dates,
+        route_services.values().filter(|s| s.len() >= 2).cloned(),
+    );
 
     for (&route_id, service_ids) in &route_services {
         if service_ids.len() < 2 {
@@ -10502,39 +13843,38 @@ fn check_calendar_override_analytics(
             continue;
         }
 
-        date_services.clear();
-        for &svc_id in service_ids {
-            if let Some(dates) = derived.calendar_bitmap.active_dates.get(svc_id) {
-                for &date in dates {
-                    date_services.entry(date).or_default().push(svc_id);
-                }
-            }
-        }
-
         // Sort conflict days.
         let mut plain_dates: Vec<u32> = Vec::new(); // no exception
-        let mut exc_dates: Vec<u32> = Vec::new(); // day with an exception for at least one service
-        let mut plain_patterns: Vec<String> = Vec::new();
-        let mut exc_patterns: Vec<String> = Vec::new();
+        // Day with an exception for at least one service, and the services active on it.
+        let mut exc_dates: Vec<(u32, &[&str])> = Vec::new();
+        // Active services joined with '+' → days.
+        let mut plain_patterns: BTreeMap<String, usize> = BTreeMap::new();
+        let mut exc_patterns: BTreeMap<String, usize> = BTreeMap::new();
 
-        for (&date, svcs) in &date_services {
-            if svcs.len() < 2 {
-                continue;
-            }
+        let profiles = day_profiles.take(service_ids.clone());
+        for headway_calendar::DayProfile { services, dates } in profiles.iter() {
             // If the same operational trip is not active from more than one service, there is no conflict.
-            if !day_has_conflict(route_id, svcs) {
+            if services.len() < 2 || !day_has_conflict(route_id, services) {
                 continue;
             }
-            let has_exc = svcs.iter().any(|&s| has_exc_date(s, date));
-            let mut sorted_svcs = svcs.clone();
-            sorted_svcs.sort_unstable();
-            let pattern = sorted_svcs.join("+");
-            if has_exc {
-                exc_dates.push(date);
-                exc_patterns.push(pattern);
-            } else {
-                plain_dates.push(date);
-                plain_patterns.push(pattern);
+            let pattern = services.join("+");
+            let exceptions = exception_dates(services);
+            let plain_before = plain_dates.len();
+            let exc_before = exc_dates.len();
+            for &date in dates.iter() {
+                if exceptions.iter().any(|list| list.binary_search(&date).is_ok()) {
+                    exc_dates.push((date, services));
+                } else {
+                    plain_dates.push(date);
+                }
+            }
+            for (patterns, days) in [
+                (&mut plain_patterns, plain_dates.len() - plain_before),
+                (&mut exc_patterns, exc_dates.len() - exc_before),
+            ] {
+                if days > 0 {
+                    *patterns.entry(pattern.clone()).or_default() += days;
+                }
             }
         }
 
@@ -10549,7 +13889,7 @@ fn check_calendar_override_analytics(
                 .join(", ");
             let patterns_str = summarize_patterns(&plain_patterns);
             let msg = format!(
-                "'{}' hattında {} günde birden fazla aktif servis var. Örnek tarihler: {}.",
+                "Route '{}' has more than one active service on {} days. Example dates: {}.",
                 route_id, count, sample_str
             );
             let mut n = k6_notice(
@@ -10564,7 +13904,7 @@ fn check_calendar_override_analytics(
                 Some(format!("{count}")),
                 Some("≤ 1/day".to_string()),
                 msg,
-                "Her takvim günü için yalnızca bir servis aktif olacak şekilde düzenleyin.",
+                "Arrange schedules so only one service is active per calendar day.",
             );
             n.details = Some({
                 let mut d = std::collections::BTreeMap::new();
@@ -10594,25 +13934,11 @@ fn check_calendar_override_analytics(
             let sample_detail: String = exc_dates
                 .iter()
                 .take(3)
-                .map(|d| {
-                    let svcs = date_services
-                        .get(d)
-                        .map(|v| {
-                            let mut s = v.clone();
-                            s.sort_unstable();
-                            s.join(", ")
-                        })
-                        .unwrap_or_default();
-                    if svcs.is_empty() {
-                        d.to_string()
-                    } else {
-                        format!("{d} ({svcs})")
-                    }
-                })
+                .map(|(d, services)| format!("{d} ({})", services.join(", ")))
                 .collect::<Vec<_>>()
                 .join("; ");
             let msg = format!(
-                "'{}' hattında {} exception gününde birden fazla aktif servis var — override çakışması riski. Örnek tarihler (parantezde çakışan çalışma takvimleri): {}.",
+                "Route '{}' has more than one active service on {} exception days — risk of an override conflict. Example dates (conflicting calendars in brackets): {}.",
                 route_id, count, sample_detail
             );
             let mut n = k6_notice(
@@ -10622,7 +13948,7 @@ fn check_calendar_override_analytics(
                 Some(format!("{count}")),
                 Some("≤ 1/day".to_string()),
                 msg,
-                "Override günlerinde base servisi calendar_dates.txt ile kaldırın (exception_type=2).",
+                "Remove the base service on override days via calendar_dates.txt (exception_type=2).",
             );
             n.details = Some({
                 let mut d = std::collections::BTreeMap::new();
@@ -10632,7 +13958,7 @@ fn check_calendar_override_analytics(
                     exc_dates
                         .iter()
                         .take(10)
-                        .map(|x| x.to_string())
+                        .map(|(date, _)| date.to_string())
                         .collect::<Vec<_>>()
                         .join(","),
                 );
@@ -10691,7 +14017,7 @@ fn check_calendar_override_analytics(
         if !dates_021.is_empty() {
             let count = dates_021.len();
             let msg = format!(
-                "'{}' hattında {} günde override servisi ({}) aktif ancak base servisi ({}) de aktif kalmış. İlk gün: {}.",
+                "Route '{}': on {} days the override service ({}) is active but the base service ({}) also stays active. First day: {}.",
                 rule.route_id, count, override_str, base_str, dates_021[0]
             );
             let mut n = k6_notice(
@@ -10706,7 +14032,7 @@ fn check_calendar_override_analytics(
                 None,
                 None,
                 msg,
-                "Override gününde base servisi calendar_dates.txt ile kaldırın (exception_type=2).",
+                "Remove the base service on the override day via calendar_dates.txt (exception_type=2).",
             );
             n.details = Some(build_override_details(
                 count,
@@ -10720,14 +14046,14 @@ fn check_calendar_override_analytics(
         if !dates_022.is_empty() {
             let count = dates_022.len();
             let msg = format!(
-                "'{}' hattında {} günde override servisi ({}) bekleniyor ancak aktif değil; base servis ({}) çalışıyor. İlk gün: {}.",
+                "Route '{}': on {} days the override service ({}) is expected but not active; the base service ({}) runs. First day: {}.",
                 rule.route_id, count, override_str, base_str, dates_022[0]
             );
             let mut n = k6_notice(
                 ctr, "OPR_022", EntityType::Route,
                 Some(rule.route_id.clone()), Some(rule.route_id.clone()),
                 "calendar_dates.txt", None, None, None, None, msg,
-                "Override günü için override servisini calendar_dates.txt ile ekleyin (exception_type=1).",
+                "Add the override service on the override day via calendar_dates.txt (exception_type=1).",
             );
             n.details = Some(build_override_details(
                 count,
@@ -10741,7 +14067,7 @@ fn check_calendar_override_analytics(
         if !dates_023.is_empty() {
             let count = dates_023.len();
             let msg = format!(
-                "'{}' hattında {} günde ne base ({}) ne override ({}) servisi aktif — hat servissiz kalmış. İlk gün: {}.",
+                "Route '{}': on {} days neither the base ({}) nor the override ({}) service is active — the route has no service. First day: {}.",
                 rule.route_id, count, base_str, override_str, dates_023[0]
             );
             let mut n = k6_notice(
@@ -10756,7 +14082,7 @@ fn check_calendar_override_analytics(
                 None,
                 None,
                 msg,
-                "Override penceresinde hem base hem override servisini aktif tutun.",
+                "Keep both base and override services active during the override window.",
             );
             n.details = Some(build_override_details(
                 count,
@@ -10793,18 +14119,18 @@ fn check_calendar_override_analytics(
                     .insert(ti_cal_ov.service_id(t));
             }
         }
+        // Once per service: routes share calendars that can hold tens of thousands of days.
+        let mut weekend_services: FxHashMap<&str, bool> = FxHashMap::default();
         for (route_id, service_ids) in &route_services {
             let has_weekend = service_ids.iter().any(|&svc| {
-                derived
-                    .calendar_bitmap
-                    .active_dates
-                    .get(svc)
-                    .is_some_and(|dates| {
+                *weekend_services.entry(svc).or_insert_with(|| {
+                    derived.calendar_bitmap.active_dates.get(svc).is_some_and(|dates| {
                         dates.iter().any(|&d| {
                             let jdn = yyyymmdd_to_jdn(d);
                             jdn % 7 == 5 || jdn % 7 == 6 // Cumartesi=5, Pazar=6
                         })
                     })
+                })
             });
             if !has_weekend {
                 let label = route_short_o4.get(*route_id).copied().unwrap_or(*route_id);
@@ -10812,12 +14138,16 @@ fn check_calendar_override_analytics(
                     ctr, "OPR_004", EntityType::Route,
                     Some(route_id.to_string()), Some(route_id.to_string()),
                     "trips.txt", None, None, None, None,
-                    format!("'{label}' kodlu hattın aktif servislerinde hafta sonu (Cumartesi/Pazar) günü yok."),
-                    "Bu bilgi notudur; aksiyon gerekmez.",
+                    format!("The active services of route '{label}' have no weekend day (Saturday/Sunday)."),
+                    "Informational notice; no action required.",
                 );
                 // The en/ja/fr templates are filled with `{route_label}`.
                 let details = notice.details.get_or_insert_with(Default::default);
                 details.insert("route_label".to_string(), label.to_string());
+                // Planner context: the route's calendars (all weekday-only).
+                let mut services: Vec<&str> = service_ids.iter().copied().collect();
+                services.sort_unstable();
+                details.insert("services", services.join(","));
                 notices.push(notice);
             }
         }
@@ -10863,10 +14193,13 @@ fn check_calendar_override_analytics(
                     "calendar.txt", None, None,
                     Some(format!("{max_gap}")),
                     Some(format!("≤ {gap_threshold}")),
-                    format!("'{svc_id}' servisinde {gap_start}-{gap_end} arasında {max_gap} günlük servis boşluğu var."),
-                    "Boşluk planlanmışsa görmezden gelin; aksi hâlde eksik günleri calendar_dates.txt ile ekleyin.",
+                    format!("Service '{svc_id}' has a service gap of {max_gap} days between {gap_start}-{gap_end}."),
+                    "If the gap is planned, ignore; otherwise add missing days via calendar_dates.txt.",
                 );
                 n012.service_id = Some(svc_id.clone());
+                let details = n012.details.get_or_insert_with(Default::default);
+                details.insert("gap_start", gap_start.to_string());
+                details.insert("gap_end", gap_end.to_string());
                 notices.push(n012);
             }
         }
@@ -10931,8 +14264,8 @@ fn check_calendar_override_analytics(
                     Some(route_id.to_string()), Some(route_id.to_string()),
                     "trips.txt", None, Some("shape_id"),
                     Some(format!("1 shape ({shape_id})")), None,
-                    format!("'{}' kodlu hattın tüm seferleri tek bir güzergah şekli kullanıyor ({shape_id}).", route_short_o15.get(*route_id).copied().unwrap_or(*route_id)),
-                    "Bu bilgi notu; gidiş-dönüş için ayrı shape_id kullanılması önerilir.",
+                    format!("All trips of route '{}' use a single shape ({shape_id}).", route_short_o15.get(*route_id).copied().unwrap_or(*route_id)),
+                    "Informational notice; separate shape_id for each direction is recommended.",
                 );
                 let mut d = std::collections::BTreeMap::new();
                 d.insert("shape_id".to_string(), shape_id.to_string());
@@ -10952,14 +14285,10 @@ fn check_calendar_override_analytics(
 }
 
 /// Count and summarize unique service combinations: "SVC_A+SVC_B: 12 days; SVC_A+SVC_C: 3 days".
-fn summarize_patterns(patterns: &[String]) -> String {
-    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for p in patterns {
-        *counts.entry(p.as_str()).or_default() += 1;
-    }
-    counts
+fn summarize_patterns(patterns: &BTreeMap<String, usize>) -> String {
+    patterns
         .iter()
-        .map(|(k, &v)| format!("{}: {} gün", k, v))
+        .map(|(k, &v)| format!("{}: {} days", k, v))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -11089,9 +14418,9 @@ fn check_pathway_analytics(
                         None,
                         None,
                         format!(
-                            "Platform '{platform}' (istasyon '{station_id}') pathway ağında tanımlanmış ama istasyonda location_type=2 entrance yok.",
+                            "Platform '{platform}' (station '{station_id}') is in the pathway network but the station has no location_type=2 entrance.",
                         ),
-                        "İstasyona giriş noktası (location_type=2) ekleyin ve pathway bağlantılarını tamamlayın.",
+                        "Add a station entrance (location_type=2) and complete the pathway connections.",
                     ));
                 }
             }
@@ -11143,9 +14472,9 @@ fn check_pathway_analytics(
                     None,
                     None,
                     format!(
-                        "Platform '{platform}' (istasyon '{station_id}') hiçbir entrance'tan (location_type=2) pathway graph üzerinden ulaşılamıyor.",
+                        "Platform '{platform}' (station '{station_id}') cannot be reached from any entrance (location_type=2) through the pathway graph.",
                     ),
-                    "Entrance ile bu platform arasındaki pathway bağlantılarını tamamlayın.",
+                    "Complete the pathway connections between an entrance and this platform.",
                 ));
             }
         }
@@ -11194,11 +14523,11 @@ fn check_pathway_analytics(
                 None,
                 None,
                 Some("max_slope > 8% or min_width < 0.9m".to_string()),
-                Some("max_slope ≤ 8% ve min_width ≥ 0.9m olan en az 1 path".to_string()),
+                Some("at least 1 path with max_slope ≤ 8% and min_width ≥ 0.9m".to_string()),
                 format!(
-                    "İstasyon '{station_id}' — entrance'tan platforma tekerlekli sandalye ile erişilebilir pathway rotası yok (tüm pathlarda max_slope > 8% veya min_width < 0.9m).",
+                    "Station '{station_id}' — no wheelchair-accessible pathway route from an entrance to a platform (all paths have max_slope > 8% or min_width < 0.9m).",
                 ),
-                "Accessibility koşullarını (max_slope ≤ 0.08, min_width ≥ 0.9) sağlayan bir entrance-to-platform rotası oluşturun.",
+                "Create an entrance-to-platform route meeting accessibility conditions (max_slope ≤ 0.08, min_width ≥ 0.9).",
             ));
         }
     }
@@ -11227,10 +14556,10 @@ fn check_pathway_analytics(
                         Some(format!("{speed:.2} m/s ({length}m / {tt}s)")),
                         Some(format!("≤ {MAX_PATHWAY_SPEED_MS} m/s")),
                         format!(
-                            "pathway_id '{}' length={length}m ve traversal_time={tt}s'den türetilen hız {speed:.2} m/s — makul sınır {MAX_PATHWAY_SPEED_MS} m/s.",
+                            "pathway_id '{}': the speed derived from length={length}m and traversal_time={tt}s is {speed:.2} m/s — the plausible limit is {MAX_PATHWAY_SPEED_MS} m/s.",
                             pw.pathway_id
                         ),
-                        "traversal_time ve length değerlerini gerçekçi olarak güncelleyin.",
+                        "Update traversal_time and length to realistic values.",
                     ));
                 }
             }
@@ -11259,6 +14588,36 @@ fn canonicalize_stop_components(mut components: Vec<Vec<&str>>) -> Vec<Vec<&str>
     });
     components
 }
+
+/// VAT planner context sizes: stops only one route serves (VAT_001), routes named per nearby
+/// stop or cluster (VAT_002/005/007), same-path trips compared (VAT_003), isolated clusters
+/// described and stops probed for the nearest main-network stop (VAT_005), other routes
+/// listed (VAT_006) and routes named per shape (VAT_008).
+const VAT001_ONLY_EXAMPLES: usize = 10;
+/// RTS_016 planner context: the calendars named per route.
+const RTS016_SERVICES: usize = 10;
+/// STP_037/038 planner context: the stops without wheelchair information most trips call at.
+const STP037_EXAMPLES: usize = 5;
+/// STP_020 planner context: a used stop this close is named as the likely record trips use.
+const STP020_NEAR_M: f64 = 150.0;
+/// STP_029 planner context: a station nearer than the parent within this distance is named.
+const STP_NEAR_STATION_M: f64 = 1000.0;
+/// STP_030 planner context: stops without a station this close to the station, the likely
+/// platforms (at most this many, nearest first).
+const STP030_NEAR_M: f64 = 300.0;
+const STP030_CANDIDATES: usize = 5;
+const VAT_NEARBY_ROUTES: usize = 10;
+const VAT003_EXAMPLES: usize = 5;
+/// VAT_003: schedules (nearest by departure, same pattern) whose median is the expected duration.
+const VAT003_LOCAL_K: usize = 6;
+/// VAT_003: other schedules of the pattern needed at the same duration for it to count as planned.
+const VAT003_SUPPORT_MIN: usize = 2;
+/// VAT_003: duration tolerance for that support (GTFS times are often minute-rounded).
+const VAT003_SUPPORT_TOL_SECS: u32 = 60;
+const VAT005_CLUSTERS: usize = 5;
+const VAT005_NEAREST_PROBE: usize = 20;
+const VAT006_OTHERS: usize = 5;
+const VAT008_ROUTES: usize = 20;
 
 fn check_vat_analytics(
     records: &EntityRecords,
@@ -11307,22 +14666,33 @@ fn check_vat_analytics(
     let mut stop_routes: FxHashMap<&str, FxHashSet<&str>> = FxHashMap::default();
     let mut route_trip_count: FxHashMap<&str, u32> = FxHashMap::default();
 
-    for (&trip_id, stop_times) in &idx.by_trip {
-        let route = match trip_route.get(trip_id) {
-            Some(&r) => r,
-            None => continue,
-        };
-        *route_trip_count.entry(route).or_insert(0) += 1;
+    // Route by route: the trips of a route share their stops, so a stop's `done_for` entry skips
+    // the repeats and each (route, stop) pair is inserted once, not once per stop_times row.
+    let mut trips_by_route: FxHashMap<&str, Vec<&[CompactStopTime]>> = FxHashMap::default();
+    for (&trip_id, &stop_times) in &idx.by_trip {
+        if let Some(&route) = trip_route.get(trip_id) {
+            trips_by_route.entry(route).or_default().push(stop_times);
+        }
+    }
+    let mut done_for: Vec<usize> = vec![usize::MAX; idx.k2.stop_intern.len()];
+    for (route_no, (&route, trips)) in trips_by_route.iter().enumerate() {
+        route_trip_count.insert(route, trips.len() as u32);
         let route_set = route_stops.entry(route).or_default();
-        for st in stop_times.iter() {
-            if idx.stop_id_of(st).is_empty() {
+        for st in trips.iter().flat_map(|stop_times| stop_times.iter()) {
+            let Some(done) = done_for.get_mut(st.stop_idx as usize) else {
+                continue; // no stop_id
+            };
+            if std::mem::replace(done, route_no) == route_no {
                 continue;
             }
             let sid = idx.stop_id_of(st);
-            route_set.insert(sid);
-            stop_routes.entry(sid).or_default().insert(route);
+            if !sid.is_empty() {
+                route_set.insert(sid);
+                stop_routes.entry(sid).or_default().insert(route);
+            }
         }
     }
+    drop(trips_by_route);
 
     // Stops appearing in transfers.
     let transfer_stops: FxHashSet<&str> = records
@@ -11369,11 +14739,14 @@ fn check_vat_analytics(
             false
         };
 
-        let route_list: Vec<(&str, &FxHashSet<&str>, u32)> = route_stops
+        let mut route_list: Vec<(&str, &FxHashSet<&str>, u32)> = route_stops
             .iter()
             .filter(|(_, stops)| stops.len() >= 5)
             .filter_map(|(&rid, stops)| route_type_map.get(rid).map(|&rt| (rid, stops, rt)))
             .collect();
+        // A pair is reported on its first route, and a route is reported once: in map order the
+        // same feed could name other routes after an unrelated change.
+        route_list.sort_unstable_by_key(|&(rid, _, _)| rid);
 
         // O(n²) → skip on large feeds.
         if route_list.len() <= 300 {
@@ -11433,9 +14806,9 @@ fn check_vat_analytics(
                         Some("route_id"),
                         Some(format!("Jaccard={:.0}%", jaccard * 100.0)),
                         None,
-                        format!("{} ve {} hatları %{:.0} oranda aynı durağı paylaşıyor — muhtemel kopya hat.",
+                        format!("Routes {} and {} share {:.0}% of their stops — probably a duplicate route.",
                             disp(rid_a, la), disp(rid_b, lb), jaccard * 100.0),
-                        "İki hattı birleştirin ya da güzergahları ayırt edilir biçimde farklılaştırın.",
+                        "Merge the two routes or differentiate them with distinct alignments.",
                     );
                     // Map: provide both routes so they can be drawn in different colors.
                     // route_b: lets the EN/JA message template name the second route (details
@@ -11443,6 +14816,25 @@ fn check_vat_analytics(
                     let mut d = std::collections::BTreeMap::new();
                     d.insert("routes".to_string(), format!("{rid_a},{rid_b}"));
                     d.insert("route_b".to_string(), rid_b.to_string());
+                    // Planner context: how many stops they share and which stops only one serves.
+                    d.insert("shared_stops".to_string(), inter.to_string());
+                    d.insert("stops_a".to_string(), stops_a.len().to_string());
+                    d.insert("stops_b".to_string(), stops_b.len().to_string());
+                    let only = |x: &FxHashSet<&str>, y: &FxHashSet<&str>| -> String {
+                        let mut v: Vec<&str> =
+                            x.iter().copied().filter(|s| !y.contains(s)).collect();
+                        v.sort_unstable();
+                        v.truncate(VAT001_ONLY_EXAMPLES);
+                        v.join(",")
+                    };
+                    let only_a = only(stops_a, stops_b);
+                    let only_b = only(stops_b, stops_a);
+                    if !only_a.is_empty() {
+                        d.insert("only_a".to_string(), only_a);
+                    }
+                    if !only_b.is_empty() {
+                        d.insert("only_b".to_string(), only_b);
+                    }
                     n.details = Some(d.into());
                     notices.push(n);
                 }
@@ -11484,14 +14876,15 @@ fn check_vat_analytics(
         .collect();
 
     // Is there a nearby separate stop serving a route that this stop DOES NOT serve?
-    // If so, there is a genuinely undefined transfer between stops.
-    let has_nearby_unlinked_route = |stop_id: &str, own: &FxHashSet<&str>| -> bool {
-        let Some(&(la, lo)) = xfer_stop_pos.get(stop_id) else {
-            return false;
-        };
+    // If so, there is a genuinely undefined transfer between stops. Returns the nearest such
+    // stop, its distance (km) and the routes it adds, so the planner knows where to link.
+    type NearbyStop<'a> = (&'a str, f64, Vec<&'a str>);
+    let nearby_unlinked_route = |stop_id: &str, own: &FxHashSet<&str>| -> Option<NearbyStop<'_>> {
+        let &(la, lo) = xfer_stop_pos.get(stop_id)?;
         let max_km = config.max_transfer_distance_m / 1000.0;
         let band = max_km / 111.0;
         let start = xfer_sorted_stops.partition_point(|&(l, _, _)| l < la - band);
+        let mut best: Option<NearbyStop<'_>> = None;
         for &(nla, nlo, nid) in &xfer_sorted_stops[start..] {
             if nla > la + band {
                 break;
@@ -11499,16 +14892,44 @@ fn check_vat_analytics(
             if nid == stop_id {
                 continue;
             }
-            if haversine_km(la, lo, nla, nlo) > max_km {
+            let dist = haversine_km(la, lo, nla, nlo);
+            if dist > max_km {
+                continue;
+            }
+            let closer = match &best {
+                None => true,
+                Some((bid, bd, _)) => dist < *bd || (dist == *bd && nid < *bid),
+            };
+            if !closer {
                 continue;
             }
             if let Some(nr) = stop_routes.get(nid) {
-                if nr.iter().any(|r| !own.contains(r)) {
-                    return true;
+                let mut added: Vec<&str> =
+                    nr.iter().copied().filter(|r| !own.contains(r)).collect();
+                if !added.is_empty() {
+                    added.sort_unstable();
+                    best = Some((nid, dist, added));
                 }
             }
         }
-        false
+        best
+    };
+    let nearby_details = |d: &mut std::collections::BTreeMap<String, String>,
+                          near: &NearbyStop<'_>| {
+        d.insert("nearby_stop_id".to_string(), near.0.to_string());
+        d.insert(
+            "nearby_distance_m".to_string(),
+            format!("{:.0}", near.1 * 1000.0),
+        );
+        d.insert(
+            "nearby_routes".to_string(),
+            near.2
+                .iter()
+                .take(VAT_NEARBY_ROUTES)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(","),
+        );
     };
 
     // ── VAT_002: undefined transfer hub (≥ 4 routes, no transfer) ────────────
@@ -11533,9 +14954,9 @@ fn check_vat_analytics(
             if has_parent.contains(stop_id) {
                 continue;
             }
-            if !has_nearby_unlinked_route(stop_id, routes) {
+            let Some(near) = nearby_unlinked_route(stop_id, routes) else {
                 continue;
-            }
+            };
             let name = stop_name_map.get(stop_id).copied().unwrap_or(stop_id);
             // Collect routes in stable order: route_ids for the map, readable labels for the message.
             let mut route_ids: Vec<&str> = routes.iter().copied().collect();
@@ -11556,13 +14977,14 @@ fn check_vat_analytics(
                 Some("stop_id"),
                 Some(format!("{} routes", routes.len())),
                 None,
-                format!("'{name}' (kod: '{stop_id}') durağından {} hat geçiyor ({routes_label_str}); transfers.txt'te aktarma tanımlı değil.",
+                format!("{} routes pass stop '{name}' (code: '{stop_id}') ({routes_label_str}); no transfer is defined in transfers.txt.",
                     routes.len()),
-                "transfers.txt'e bu durak için aktarma kayıtları ekleyin (transfer_type=2 ile bekleme süresi belirtin).",
+                "Review whether an explicit transfer in transfers.txt is needed for this stop.",
             );
             n002.details = Some({
                 let mut d = std::collections::BTreeMap::new();
                 d.insert("routes".to_string(), route_ids.join(","));
+                nearby_details(&mut d, &near);
                 d.into()
             });
             notices.push(n002);
@@ -11611,7 +15033,7 @@ fn check_vat_analytics(
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     for st in stops.iter() {
-                        idx.stop_id_of(st).hash(&mut h);
+                        st.stop_idx.hash(&mut h);
                     }
                     let pattern_hash = h.finish();
                     let key = match trip_shape.get(trip_id) {
@@ -11626,12 +15048,9 @@ fn check_vat_analytics(
             }
         }
 
-        // Intra-day (peak/off-peak) deseasonalization: measure duration's deviation from the
-        // expected value for its departure HOUR. If an hour has ≥BUCKET_MIN_TRIPS, use that
-        // hour's median; otherwise fall back to the pattern-global median (avoids data starvation
-        // in sparse hours). Robust-z is now on the residual; the minimum-minute floor is
-        // complementary (prevents flagging small deviations with tiny MAD). See issue #24.
-        const BUCKET_MIN_TRIPS: usize = 5;
+        // Intra-day deseasonalization (issue #24): the expected duration is the median of the
+        // nearest schedules by departure (VAT003_LOCAL_K), so peak/off-peak and gradual drift are
+        // followed; robust-z is on the residual and the minimum-minute floor is complementary.
         // Operational minimum deviation: residuals smaller than this (intra-day noise) are never flagged.
         // Deseasonalization compresses residuals, making σ alone overly sensitive; this floor acts
         // as an AND gate that filters small deviations (the issue #24 contributor's "minimum-minute
@@ -11640,7 +15059,7 @@ fn check_vat_analytics(
 
         for (_key, trips) in groups {
             // ── Date-expansion collapse ─────────────────────────────────────
-            // Some producers (TCDD pattern) write the same schedule with a SEPARATE trip_id
+            // Some producers (one trip_id per service day) write the same schedule with a SEPARATE trip_id
             // for every operating day. Records with identical pattern + departure + duration
             // are one SCHEDULE, not separate trips. Without collapsing them, two harms occurred:
             //   (1) Report inflation — 4 real schedules produced 40 notices.
@@ -11678,41 +15097,50 @@ fn check_vat_analytics(
                 continue;
             }
 
-            // Coarse time bands (instead of hourly): capture intra-day structure without starving
-            // buckets of data (the contributor's "coarse buckets degrade more gracefully" note).
-            let band = |dep: u32| -> u32 {
-                // % 24: banding uses the trip's FIRST departure. If a feed writes a cross-midnight
-                // trip's first departure as 24:xx+ (≥86400 sec, valid GTFS), raw hours would put it
-                // in the evening (band 4) instead of the night band (band 0); % 24 maps it correctly.
-                // NOTE: normalize_service_day does not shift the FIRST stop (it starts at offset 0),
-                // so this applies only when the feed itself writes a 24:xx first departure (defensive;
-                // no-op for feeds such as Toei that write 00:xx). See issue #26.
-                match (dep / 3600) % 24 {
-                    0..=5 => 0,   // night / early (24:xx, 25:xx… map here)
-                    6..=9 => 1,   // morning peak
-                    10..=15 => 2, // daytime
-                    16..=19 => 3, // evening peak
-                    _ => 4,       // evening / night (20:00–23:59)
-                }
+            // Expected duration = median of the same pattern's NEAREST schedules by departure
+            // (leave-one-out, both sides, no fixed time bands). Coarse bands (05/06–09/10–15/…)
+            // compared a trip with schedules hours away: a route drifting 45 → 53 → 60 min over
+            // the day had its 11:00 45-min trip flagged as "8 min short" against a 53-min band
+            // median while every neighbour also ran 45 (2026-11-20, two-round review with three
+            // external models and a synthetic + corpus experiment; see the rule card).
+            // Distance on the 24-hour clock: a 24:30 (service-day) departure is 00:30, i.e. next to
+            // the 02:00 night trips, not to the 21:00 evening ones (issue #26).
+            let clock_gap = |a: u32, b: u32| {
+                let g = (a % 86_400).abs_diff(b % 86_400);
+                g.min(86_400 - g)
             };
-            // Dense bands (≥BUCKET_MIN_TRIPS) use their own median; sparse bands fall back to global.
-            let mut by_band: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-            for &(_, d, dep, _, _) in &durs {
-                by_band.entry(band(dep)).or_default().push(d);
-            }
-            let mut band_med: FxHashMap<u32, f64> = FxHashMap::default();
-            for (b, mut bv) in by_band {
-                if bv.len() >= BUCKET_MIN_TRIPS {
-                    bv.sort_unstable();
-                    band_med.insert(b, bv[bv.len() / 2] as f64);
-                }
-            }
-            let reference = |dep: u32| band_med.get(&band(dep)).copied().unwrap_or(med_all);
+            let mut near: Vec<(u32, u32, &str)> = Vec::with_capacity(durs.len());
+            let refs: Vec<f64> = durs
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, _, dep, _, _))| {
+                    near.clear();
+                    near.extend(
+                        durs.iter()
+                            .enumerate()
+                            .filter(|&(j, _)| j != i)
+                            .map(|(_, o)| (clock_gap(o.2, dep), o.1, o.0)),
+                    );
+                    // Only WHICH schedules are the nearest matters, not their order.
+                    if near.len() > VAT003_LOCAL_K {
+                        near.select_nth_unstable(VAT003_LOCAL_K - 1);
+                    }
+                    let mut v: Vec<u32> = near.iter().take(VAT003_LOCAL_K).map(|x| x.1).collect();
+                    v.sort_unstable();
+                    let n = v.len();
+                    if n % 2 == 1 {
+                        v[n / 2] as f64
+                    } else {
+                        (v[n / 2 - 1] as f64 + v[n / 2] as f64) / 2.0
+                    }
+                })
+                .collect();
 
-            // residual = duration − hour-based expected value; MAD is computed on residuals.
+            // residual = duration − local expected value; MAD is computed on residuals.
             let mut res: Vec<f64> = durs
                 .iter()
-                .map(|&(_, d, dep, _, _)| d as f64 - reference(dep))
+                .zip(&refs)
+                .map(|(&(_, d, _, _, _), r)| d as f64 - r)
                 .collect();
             res.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let med_res = res[res.len() / 2];
@@ -11722,8 +15150,8 @@ fn check_vat_analytics(
 
             // Residual-z threshold (config; default 3.5 — issue #24, tightens deseasonalized residuals).
             let sigma = config.duration_outlier_sigma;
-            for &(trip_id, dur, dep_secs, route, repeats) in &durs {
-                let ref_med = reference(dep_secs);
+            for (idx, &(trip_id, dur, dep_secs, route, repeats)) in durs.iter().enumerate() {
+                let ref_med = refs[idx];
                 let residual = dur as f64 - ref_med;
                 // Both conditions together (AND): (1) operationally meaningful deviation (≥ floor),
                 // (2) statistical outlier (residual > σ·MAD). If mad_r≈0 (residuals are identical),
@@ -11733,30 +15161,42 @@ fn check_vat_analytics(
                 if !(mag_ok && stat_ok) {
                     continue;
                 }
+                // A duration that other schedules of the same pattern also run (±60 s, at least
+                // two besides this one, anywhere in the day) is a planned variant — e.g. trips
+                // alternating 47/53 min, or a 2-hourly long variant — not an outlier. Known
+                // limit: the same wrong duration copied onto ≥3 schedules supports itself.
+                let support = durs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, o)| j != idx && o.1.abs_diff(dur) <= VAT003_SUPPORT_TOL_SECS)
+                    .count();
+                if support >= VAT003_SUPPORT_MIN {
+                    continue;
+                }
 
                 let label = route_label.get(route).copied().unwrap_or(route);
                 let dep_suffix = format!(
-                    " {:02}:{:02} kalkışlı",
+                    " departing {:02}:{:02}",
                     dep_secs / 3600,
                     (dep_secs % 3600) / 60
                 );
                 let dur_min = dur / 60;
                 let ref_min = (ref_med as u32) / 60;
                 let yon = if residual >= 0.0 {
-                    "beklenenden uzun"
+                    "longer than expected"
                 } else {
-                    "beklenenden kısa"
+                    "shorter than expected"
                 };
                 let sigma_str = if mad_r >= 30.0 {
                     let z = residual / (mad_r / 1.4826);
                     format!("{z:+.1}σ, {yon}")
                 } else {
-                    format!("{:+}dk, {yon}", (residual / 60.0).round() as i64)
+                    format!("{:+} min, {yon}", (residual / 60.0).round() as i64)
                 };
                 // If the same schedule spans multiple trip_ids, say so in the message: the user
                 // should know how many records one finding affects (the fix applies to all).
                 let repeat_suffix = if repeats > 1 {
-                    format!(" Aynı tarife {repeats} sefer kaydında tekrarlanıyor.")
+                    format!(" The same timetable repeats in {repeats} trip records.")
                 } else {
                     String::new()
                 };
@@ -11771,14 +15211,28 @@ fn check_vat_analytics(
                     Some("trip_id"),
                     Some(format!("{dur_min}min (hour-based expected {ref_min}min)")),
                     None,
-                    format!("'{label}' hattının '{trip_id}'{dep_suffix} seferinin süresi {dur_min}dk — bu saatte beklenen ~{ref_min}dk ({sigma_str}).{repeat_suffix}"),
-                    "stop_times.txt zaman değerlerini ve sefer güzergahını doğrulayın.",
+                    format!("Trip '{trip_id}'{dep_suffix} of route '{label}' takes {dur_min} min — about {ref_min} min is expected at this hour ({sigma_str}).{repeat_suffix}"),
+                    "Review the stop_times.txt values and trip routes for this statistical outlier.",
                 );
+                let mut d = std::collections::BTreeMap::new();
                 if repeats > 1 {
-                    let mut d = std::collections::BTreeMap::new();
                     d.insert("duplicate_trips".to_string(), repeats.to_string());
-                    n.details = Some(d.into());
                 }
+                // Planner context: the trip's duration, the expected one, and the same path's
+                // other trips nearest in departure time with their durations.
+                d.insert("duration_min".to_string(), dur_min.to_string());
+                d.insert("expected_min".to_string(), ref_min.to_string());
+                d.insert("departure".to_string(), format_hms(dep_secs));
+                d.insert("pattern_trips".to_string(), durs.len().to_string());
+                let mut near: Vec<&(&str, u32, u32, &str, u32)> =
+                    durs.iter().filter(|o| o.0 != trip_id).collect();
+                near.sort_by_key(|o| (o.2.abs_diff(dep_secs), o.0));
+                for (i, o) in near.iter().take(VAT003_EXAMPLES).enumerate() {
+                    d.insert(format!("example_{i}_trip_id"), o.0.to_string());
+                    d.insert(format!("example_{i}_departure"), format_hms(o.2));
+                    d.insert(format!("example_{i}_minutes"), (o.1 / 60).to_string());
+                }
+                n.details = Some(d.into());
                 notices.push(n);
             }
         }
@@ -11932,11 +15386,83 @@ fn check_vat_analytics(
                     None,
                     Some(format!("{isolated_count} / {comp_count}")),
                     None,
-                    format!("Ağ grafında ana şebekeden (seferlerle bağlı en büyük durak kümesi) kopuk {comp_count} izole durak kümesi var ({isolated_count} durak) — bu duraklar kendi aralarında seferlerle bağlı ama ana şebekeye hiçbir seferle bağlanmıyor. Örnek: '{ex_name}' ('{example}')."),
-                    "Ayrı bir servis bölgesi değilse, ortak durakların başka rotalarla aynı stop_id'yi paylaştığını veya bağlantı seferlerinin tanımlı olduğunu kontrol edin (sık neden: aynı yerin platform-özel ayrı stop_id'lerle modellenmesi).",
+                    format!("The network graph has {comp_count} isolated stop clusters ({isolated_count} stops) cut off from the main network (the largest stop cluster linked by trips) — these stops are linked by trips among themselves but no trip links them to the main network. Example: '{ex_name}' ('{example}')."),
+                    "Verify that disconnected stops are linked to trips and that stop_times records are correct.",
                 );
                 let mut d = std::collections::BTreeMap::new();
                 d.insert("isolated_stops".to_string(), isolated_all.join(","));
+                // Planner context per cluster (first few): its size, the routes and an example
+                // trip running there, and the main network's nearest stop with its distance.
+                let shown = &isolated_comps[..isolated_comps.len().min(VAT005_CLUSTERS)];
+                let mut stop_cluster: FxHashMap<&str, usize> = FxHashMap::default();
+                for (ci, c) in shown.iter().enumerate() {
+                    for &sid in c.iter() {
+                        stop_cluster.insert(sid, ci);
+                    }
+                }
+                let mut cluster_trip: Vec<Option<&str>> = vec![None; shown.len()];
+                let mut cluster_routes: Vec<FxHashSet<&str>> =
+                    vec![FxHashSet::default(); shown.len()];
+                for (&trip_id, stops) in &idx.by_trip {
+                    let Some(&ci) = stops
+                        .first()
+                        .and_then(|st| stop_cluster.get(idx.stop_id_of(st)))
+                    else {
+                        continue;
+                    };
+                    if cluster_trip[ci].is_none_or(|t| trip_id < t) {
+                        cluster_trip[ci] = Some(trip_id);
+                    }
+                    if let Some(&r) = trip_route.get(trip_id) {
+                        cluster_routes[ci].insert(r);
+                    }
+                }
+                let main_pts: Vec<(&str, f64, f64)> = comp_nodes[main_idx]
+                    .iter()
+                    .filter_map(|s| stop_coords.get(s).map(|&(la, lo)| (*s, la, lo)))
+                    .collect();
+                for (ci, c) in shown.iter().enumerate() {
+                    d.insert(format!("cluster_{ci}_stops"), c.len().to_string());
+                    d.insert(format!("cluster_{ci}_stop_id"), c[0].to_string());
+                    if let Some(t) = cluster_trip[ci] {
+                        d.insert(format!("cluster_{ci}_trip_id"), t.to_string());
+                    }
+                    let mut routes: Vec<&str> = cluster_routes[ci].iter().copied().collect();
+                    routes.sort_unstable();
+                    if !routes.is_empty() {
+                        d.insert(
+                            format!("cluster_{ci}_routes"),
+                            routes
+                                .iter()
+                                .take(VAT_NEARBY_ROUTES)
+                                .copied()
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
+                    }
+                    let mut nearest: Option<(f64, &str)> = None;
+                    for sid in c.iter().take(VAT005_NEAREST_PROBE) {
+                        let Some(&(la, lo)) = stop_coords.get(sid) else {
+                            continue;
+                        };
+                        for &(mid, mla, mlo) in &main_pts {
+                            let dist = haversine_km(la, lo, mla, mlo);
+                            if nearest
+                                .is_none_or(|(bd, bid)| dist < bd || (dist == bd && mid < bid))
+                            {
+                                nearest = Some((dist, mid));
+                            }
+                        }
+                    }
+                    if let Some((dist, mid)) = nearest {
+                        d.insert(format!("cluster_{ci}_nearest_stop_id"), mid.to_string());
+                        d.insert(
+                            format!("cluster_{ci}_nearest_m"),
+                            format!("{:.0}", dist * 1000.0),
+                        );
+                    }
+                }
+                d.insert("cluster_count".to_string(), comp_count.to_string());
                 n005.details = Some(d.into());
                 notices.push(n005);
             }
@@ -11953,7 +15479,7 @@ fn check_vat_analytics(
                 let ratio = count as f64 / total_trips as f64;
                 if ratio >= 0.40 {
                     let label = route_label.get(route).copied().unwrap_or(route);
-                    notices.push(k6_notice(
+                    let mut n006 = k6_notice(
                         ctr,
                         "VAT_006",
                         EntityType::Route,
@@ -11964,10 +15490,30 @@ fn check_vat_analytics(
                         Some("route_id"),
                         Some(format!("{count}/{total_trips} (%{:.0})", ratio * 100.0)),
                         None,
-                        format!("'{label}' hattı feed'deki {total_trips} seferin {count}'ini (%{:.0}) oluşturuyor — hizmet yoğunluğu dengesiz.",
+                        format!("Route '{label}' makes up {count} of the {total_trips} trips in the feed ({:.0}%) — unbalanced service density.",
                             ratio * 100.0),
-                        "Yüksek sefer yoğunluğu operasyonel bir gerçeği yansıtıyorsa bu bilgi notudur. Değilse diğer hatlara sefer ekleyin.",
-                    ));
+                        "Informational notice if high trip density reflects operational reality. Otherwise, add trips to other routes.",
+                    );
+                    // Planner context: the trip counts and the next busiest routes.
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert("trips".to_string(), count.to_string());
+                    d.insert("total_trips".to_string(), total_trips.to_string());
+                    d.insert(
+                        "route_count".to_string(),
+                        route_trip_count.len().to_string(),
+                    );
+                    let mut others: Vec<(&str, u32)> = route_trip_count
+                        .iter()
+                        .filter(|(r, _)| **r != route)
+                        .map(|(&r, &c)| (r, c))
+                        .collect();
+                    others.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                    for (i, (r, c)) in others.iter().take(VAT006_OTHERS).enumerate() {
+                        d.insert(format!("other_{i}_route_id"), r.to_string());
+                        d.insert(format!("other_{i}_trips"), c.to_string());
+                    }
+                    n006.details = Some(d.into());
+                    notices.push(n006);
                 }
             }
         }
@@ -12012,9 +15558,9 @@ fn check_vat_analytics(
             // there) — if the neighboring stop serves a route passing through here, there is no new connection.
             let own_all = stop_routes.get(stop_id);
             let empty: FxHashSet<&str> = FxHashSet::default();
-            if !has_nearby_unlinked_route(stop_id, own_all.unwrap_or(&empty)) {
+            let Some(near) = nearby_unlinked_route(stop_id, own_all.unwrap_or(&empty)) else {
                 continue;
-            }
+            };
             let name = stop_name_map.get(stop_id).copied().unwrap_or(stop_id);
             // Determinism: FxHashSet iteration order is undefined. Previously take(5) came
             // BEFORE sorting → which 5 routes entered the message could vary between runs.
@@ -12037,12 +15583,13 @@ fn check_vat_analytics(
                 Some("stop_id"),
                 Some(format!("{}", routes.len())),
                 None,
-                format!("'{name}' (kod: '{stop_id}') {} hattın terminal durağı; transfers.txt'te aktarma tanımlı değil. Hatlar: {}.",
+                format!("Stop '{name}' (code: '{stop_id}') is the terminal of {} routes; no transfer is defined in transfers.txt. Routes: {}.",
                     routes.len(), labels.join(", ")),
-                "transfers.txt'e bu terminus durağı için aktarma kaydı ekleyin.",
+                "Review whether an explicit transfer in transfers.txt is needed at this terminus.",
             );
             let mut d = std::collections::BTreeMap::new();
             d.insert("routes".to_string(), route_ids.join(","));
+            nearby_details(&mut d, &near);
             n007.details = Some(d.into());
             notices.push(n007);
         }
@@ -12083,8 +15630,8 @@ fn check_vat_analytics(
                     Some((*route_id).to_string()), Some((*route_id).to_string()),
                     "trips.txt", None, None,
                     Some(count.to_string()), Some(format!("≤{}", config.max_trips_per_route)),
-                    format!("'{}' kodlu hat '{service_id}' çalışma takviminde {count} sefer içeriyor — veri birleştirme sorunu olabilir.", route_short_o24.get(*route_id).copied().unwrap_or(*route_id)),
-                    "Bu seferlerin doğru route_id ve service_id'ye atandığını kontrol edin.",
+                    format!("Route '{}' has {count} trips in calendar '{service_id}' — it may be a data merge problem.", route_short_o24.get(*route_id).copied().unwrap_or(*route_id)),
+                    "Check that trips are correctly assigned to routes; consider splitting very large routes.",
                 );
                 n.service_id = Some((*service_id).to_string());
                 n.details.get_or_insert_with(Default::default).insert(
@@ -12103,7 +15650,9 @@ fn check_vat_analytics(
     // OPR_025: average trip duration is under 60 seconds (feed-wide).
     {
         let mut trip_durations: Vec<u64> = Vec::new();
-        for stops in records.stop_times_index.iter_stops() {
+        // Planner context: (duration, trip) for the shortest trips.
+        let mut timed_trips: Vec<(u64, &str)> = Vec::new();
+        for (trip_id, stops) in records.stop_times_index.iter_trips() {
             let mut min_dep: Option<u32> = None;
             let mut max_dep: Option<u32> = None;
             for st in stops {
@@ -12116,19 +15665,31 @@ fn check_vat_analytics(
             if let (Some(f), Some(l)) = (min_dep, max_dep) {
                 if l > f {
                     trip_durations.push((l - f) as u64);
+                    timed_trips.push(((l - f) as u64, trip_id.as_str()));
                 }
             }
         }
         if trip_durations.len() >= 5 {
             let avg = trip_durations.iter().sum::<u64>() / trip_durations.len() as u64;
             if avg < 60 {
-                notices.push(k6_notice(
+                let mut n = k6_notice(
                     ctr, "OPR_025", EntityType::Feed,
                     None, None, "stop_times.txt", None, None,
                     Some(format!("{avg}s")), Some("≥60s".to_string()),
-                    format!("Ortalama sefer süresi {avg} saniye — bu kadar kısa süreler genellikle veri hatasını gösterir."),
-                    "stop_times.txt'deki departure_time ve arrival_time değerlerini kontrol edin.",
-                ));
+                    format!("The average trip duration is {avg} seconds — such short durations usually point to a data error."),
+                    "Review departure_time and arrival_time values in stop_times.txt for data errors.",
+                );
+                timed_trips.sort_unstable();
+                let details = n.details.get_or_insert_with(Default::default);
+                details.insert("trip_count", trip_durations.len().to_string());
+                for (i, (secs, trip)) in timed_trips.iter().take(OPR025_EXAMPLES).enumerate() {
+                    details.insert(format!("example_{i}_trip_id"), trip.to_string());
+                    details.insert(format!("example_{i}_seconds"), secs.to_string());
+                }
+                if let Some((_, trip)) = timed_trips.first() {
+                    details.insert("example_trip_id", trip.to_string());
+                }
+                notices.push(n);
             }
         }
     }
@@ -12152,16 +15713,33 @@ fn check_vat_analytics(
             for (shape_id, route_set) in &shape_routes {
                 if route_set.len() > threshold && route_set.len() >= 3 {
                     let pct = route_set.len() as f64 / total_routes as f64 * 100.0;
-                    notices.push(k6_notice(
+                    let mut n008 = k6_notice(
                         ctr, "VAT_008", EntityType::Shape,
                         Some((*shape_id).to_string()), None,
                         "trips.txt", None, None,
                         Some(format!("{:.0}% ({} routes)", pct, route_set.len())),
                         Some(format!("≤{threshold} routes")),
-                        format!("'{shape_id}' shape'i {} hatta ({pct:.0}%) kullanılıyor — olası yanlış shape ataması.",
+                        format!("Shape '{shape_id}' is used by {} routes ({pct:.0}%) — a possibly wrong shape assignment.",
                             route_set.len()),
-                        "Her hat ve yön için ayrı shape_id tanımlayın.",
-                    ));
+                        "Define a separate shape_id for each route and direction.",
+                    );
+                    // Planner context: the routes drawn with this shape.
+                    let mut routes: Vec<&str> = route_set.iter().copied().collect();
+                    routes.sort_unstable();
+                    let mut d = std::collections::BTreeMap::new();
+                    d.insert(
+                        "routes".to_string(),
+                        routes
+                            .iter()
+                            .take(VAT008_ROUTES)
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    d.insert("route_count".to_string(), routes.len().to_string());
+                    d.insert("total_routes".to_string(), total_routes.to_string());
+                    n008.details = Some(d.into());
+                    notices.push(n008);
                 }
             }
         }
@@ -12343,6 +15921,15 @@ mod tests {
 
     fn empty_derived() -> DerivedData {
         DerivedData::default()
+    }
+
+    fn active_test_service() -> DerivedData {
+        let mut derived = empty_derived();
+        derived.calendar_bitmap.active_dates.insert(
+            "SVC".to_string(),
+            [20260514].into_iter().collect(),
+        );
+        derived
     }
 
     fn stop(stop_id: &str, lat: f64, lon: f64) -> StopRecord {
@@ -12962,6 +16549,89 @@ mod tests {
     // Corpus evidence (mdb-2155): a fixed 1.0 km threshold made 41 of 42 findings false positives.
 
     #[test]
+    fn stm_026_groups_trips_of_one_route_direction_and_stop_pair() {
+        // A → B is ~200 km in three hours on two trips: an excessive gap, not an impossible speed.
+        let records = records_with(
+            vec![stop("A", 41.0, 29.0), stop("B", 42.8, 29.0)],
+            vec![route("R1", 3)],
+            vec![trip("T1", "R1"), trip("T2", "R1")],
+            vec![
+                stoptime("T1", 1, "A", (8, 0, 0), (8, 0, 0), 2),
+                stoptime("T1", 2, "B", (11, 0, 0), (11, 0, 0), 3),
+                stoptime("T2", 1, "A", (12, 0, 0), (12, 0, 0), 4),
+                stoptime("T2", 2, "B", (15, 0, 0), (15, 0, 0), 5),
+            ],
+        );
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let hits: Vec<&Notice> = result
+            .notices
+            .iter()
+            .filter(|n| n.rule_id == "STM_026")
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let d = hits[0].details.as_ref().unwrap();
+        assert_eq!(hits[0].entity_id.as_deref(), Some("T1"));
+        assert_eq!(d.get("trip_count").map(String::as_str), Some("2"));
+        assert_eq!(d.get("instance_count").map(String::as_str), Some("2"));
+        assert!(!result.notices.iter().any(|n| n.rule_id == "STM_012"));
+    }
+
+    #[test]
+    fn stm_012_groups_trips_of_one_route_direction_and_stop_pair() {
+        // A → B is ~29 km in one minute on three trips of R1 (one group); C → D on T4 is another pair.
+        let records = records_with(
+            vec![
+                stop("A", 41.0, 29.0),
+                stop("B", 41.26, 29.0),
+                stop("C", 40.0, 28.0),
+                stop("D", 40.26, 28.0),
+            ],
+            vec![route("R1", 3)],
+            vec![
+                trip("T1", "R1"),
+                trip("T2", "R1"),
+                trip("T3", "R1"),
+                trip("T4", "R1"),
+            ],
+            vec![
+                stoptime("T1", 1, "A", (8, 0, 0), (8, 0, 0), 2),
+                stoptime("T1", 2, "B", (8, 1, 0), (8, 1, 0), 3),
+                stoptime("T2", 1, "A", (9, 0, 0), (9, 0, 0), 4),
+                stoptime("T2", 2, "B", (9, 1, 0), (9, 1, 0), 5),
+                stoptime("T3", 1, "A", (10, 0, 0), (10, 0, 0), 6),
+                stoptime("T3", 2, "B", (10, 1, 0), (10, 1, 0), 7),
+                stoptime("T4", 1, "C", (11, 0, 0), (11, 0, 0), 8),
+                stoptime("T4", 2, "D", (11, 1, 0), (11, 1, 0), 9),
+            ],
+        );
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let mut hits: Vec<&Notice> = result
+            .notices
+            .iter()
+            .filter(|n| n.rule_id == "STM_012")
+            .collect();
+        hits.sort_by_key(|n| n.entity_id.clone());
+        assert_eq!(hits.len(), 2, "one finding per stop pair: {hits:?}");
+        let d = hits[0].details.as_ref().unwrap();
+        assert_eq!(hits[0].entity_type, EntityType::Trip, "identity is kept");
+        assert_eq!(hits[0].entity_id.as_deref(), Some("T1"));
+        assert_eq!(d.get("trip_count").map(String::as_str), Some("3"));
+        assert_eq!(d.get("segment_count").map(String::as_str), Some("3"));
+        assert_eq!(d.get("instance_count").map(String::as_str), Some("3"));
+        assert_eq!(d.get("trips").map(String::as_str), Some("T1,T2,T3"));
+        assert_eq!(hits[1].entity_id.as_deref(), Some("T4"));
+        assert_eq!(
+            hits[1]
+                .details
+                .as_ref()
+                .unwrap()
+                .get("trip_count")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn whole_minute_zero_gap_below_one_minute_reach_is_not_stm_012() {
         // ~1.1 km / bus: 66 km/h in a full minute — ordinary, threshold 120 → MUST STAY SILENT.
         let records = records_with(
@@ -13087,6 +16757,40 @@ mod tests {
     }
 
     #[test]
+    fn shape_index_views_match_sorted_points() {
+        use crate::k2::shapes::ShapePointRecord;
+        let mut ti = ShapeInternTable::new();
+        let p = |ti: &mut ShapeInternTable, s: &str, lat: f64, seq: u32| {
+            ShapePointRecord::new(ti.intern(s), Some(lat), Some(lat + 100.0), Some(seq), None, 0)
+        };
+        let mut records = records_with(vec![], vec![], vec![], vec![]);
+        // "A": consecutive, already in sequence order -> range view.
+        // "B": interleaved with "C" and out of order -> row-index view.
+        // "C": one point has no latitude -> left out.
+        records.shapes = vec![
+            p(&mut ti, "A", 1.0, 1),
+            p(&mut ti, "A", 2.0, 2),
+            p(&mut ti, "B", 30.0, 3),
+            p(&mut ti, "C", 7.0, 1),
+            p(&mut ti, "B", 10.0, 1),
+            ShapePointRecord::new(ti.intern("C"), None, Some(1.0), Some(2), None, 0),
+            p(&mut ti, "B", 20.0, 2),
+        ].into();
+        records.shape_interns = ti;
+        let idx = ShapeIndex::build(&records);
+        assert!(matches!(idx.runs["A"], ShapeRun::Range(0, 2)));
+        assert!(matches!(idx.runs["B"], ShapeRun::Idx(_)));
+        let lats = |s: &str| idx.get(s).unwrap().iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(lats("A"), vec![1.0, 2.0]);
+        assert_eq!(lats("B"), vec![10.0, 20.0, 30.0]);
+        assert_eq!(lats("C"), vec![7.0]);
+        assert_eq!(idx.get("B").unwrap().at(2), (30.0, 130.0));
+        assert_eq!(idx.get("B").unwrap().prefix(2).last(), Some((20.0, 120.0)));
+        assert_eq!(idx.get("B").unwrap().windows2().count(), 2);
+        assert_eq!(idx.bbox["B"], [10.0, 30.0, 110.0, 130.0]);
+    }
+
+    #[test]
     fn projected_speed_above_700_but_haversine_below_is_not_stm_012() {
         let mut shape_ti = ShapeInternTable::new();
         use crate::k2::shapes::ShapePointRecord;
@@ -13136,7 +16840,7 @@ mod tests {
                 None,
                 5,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -13198,7 +16902,7 @@ mod tests {
                 None,
                 5,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti;
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -13276,7 +16980,7 @@ mod tests {
                 4,
             ));
         }
-        records.shapes = shapes;
+        records.shapes = shapes.into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let hits: Vec<_> = result
@@ -13336,7 +17040,7 @@ mod tests {
                 4,
             ));
         }
-        records.shapes = shapes;
+        records.shapes = shapes.into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let hits: Vec<_> = result
@@ -13366,7 +17070,7 @@ mod tests {
         assert!(
             hits[0]
                 .message
-                .contains("8 güzergah şeklinde tekrarlanıyor"),
+                .contains("repeats in 8 shapes"),
             "mesaj tekrarı söylemeli: {}",
             hits[0].message
         );
@@ -13411,7 +17115,7 @@ mod tests {
                 ));
             }
         }
-        records.shapes = shapes;
+        records.shapes = shapes.into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let hits: Vec<_> = result
@@ -13463,7 +17167,7 @@ mod tests {
                 ));
             }
         }
-        records.shapes = shapes;
+        records.shapes = shapes.into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let hits: Vec<_> = result
@@ -13599,9 +17303,83 @@ mod tests {
             ],
         );
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let notice = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "STM_020")
+            .expect("STM_020 olmalı");
+        let details = notice.details.as_ref().expect("segment context");
+        assert_eq!(details.get("stop_a").map(String::as_str), Some("A"));
+        assert_eq!(details.get("stop_b").map(String::as_str), Some("B"));
+        assert_eq!(
+            details.get("stop_a_sequence").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            details.get("stop_b_sequence").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("section_start_time").map(String::as_str),
+            Some("08:00:30")
+        );
+        assert_eq!(
+            details.get("section_end_time").map(String::as_str),
+            Some("08:00:30")
+        );
+        assert_eq!(
+            details.get("stop_a_departure").map(String::as_str),
+            Some("08:00:30")
+        );
+        assert_eq!(
+            details.get("stop_b_arrival").map(String::as_str),
+            Some("08:00:30")
+        );
+        assert_eq!(
+            details.get("intermediate_stop_count").map(String::as_str),
+            Some("0")
+        );
         assert!(
-            result.notices.iter().any(|n| n.rule_id == "STM_020"),
-            "STM_020 olmalı"
+            details
+                .get("distance_meters")
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|distance| distance > 200),
+            "distance must be planner-visible"
+        );
+    }
+
+    #[test]
+    fn zero_travel_time_keeps_the_longest_segment_context() {
+        let records = records_with(
+            vec![
+                stop("A", 41.0, 29.0),
+                stop("B", 41.003, 29.003),
+                stop("C", 41.05, 29.05),
+            ],
+            vec![route("R1", 3)],
+            vec![trip("T1", "R1")],
+            vec![
+                stoptime("T1", 1, "A", (8, 0, 30), (8, 0, 30), 2),
+                stoptime("T1", 2, "B", (8, 0, 30), (8, 0, 30), 3),
+                stoptime("T1", 3, "C", (8, 0, 30), (8, 0, 30), 4),
+            ],
+        );
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let notice = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "STM_020")
+            .expect("longest zero-time segment");
+        let details = notice.details.as_ref().expect("segment context");
+        assert_eq!(details.get("stop_a").map(String::as_str), Some("B"));
+        assert_eq!(details.get("stop_b").map(String::as_str), Some("C"));
+        assert_eq!(
+            details.get("stop_a_sequence").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("stop_b_sequence").map(String::as_str),
+            Some("3")
         );
     }
 
@@ -13741,7 +17519,7 @@ mod tests {
                 stoptime("T4", 2, "B", (13, 10, 0), (13, 10, 0), 9),
             ],
         );
-        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let result = analyze(&records, &active_test_service(), &default_config(), 20260514);
         assert!(result.notices.iter().any(|n| n.rule_id == "OPR_001"));
     }
 
@@ -14012,7 +17790,7 @@ mod tests {
                 stoptime("T2", 2, "B", (8, 11, 0), (8, 11, 0), 5),
             ],
         );
-        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let result = analyze(&records, &active_test_service(), &default_config(), 20260514);
         assert!(result.notices.iter().any(|n| n.rule_id == "OPR_003"));
     }
 
@@ -14139,7 +17917,7 @@ mod tests {
             trips,
             stoptimes,
         );
-        let result = analyze(&records, &empty_derived(), &cfg, 20260514);
+        let result = analyze(&records, &active_test_service(), &cfg, 20260514);
         // After dedup [28800, 28860] → min headway = 60s < 120s (2 min) → OPR_003 must fire.
         assert!(
             result.notices.iter().any(|n| n.rule_id == "OPR_003"),
@@ -14360,6 +18138,39 @@ mod tests {
     }
 
     #[test]
+    fn calendar_dates_only_service_is_reported_against_calendar_dates() {
+        // mdb-1077 ships calendar_dates.txt without calendar.txt; findings must not name a
+        // file that is absent from the feed.
+        use crate::k5_derived::CalendarBitmap;
+        let active = |dates: &[u32]| dates.iter().copied().collect::<HashSet<u32>>();
+        let derived = DerivedData {
+            calendar_bitmap: CalendarBitmap {
+                active_dates: [
+                    ("DATES".to_string(), active(&[20251201, 20251215])),
+                    ("BASE".to_string(), active(&[20251201, 20251215])),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+        let dates_only = crate::k2::EntityRecords::default();
+        let result = analyze(&dates_only, &derived, &default_config(), 20260514);
+        let cal013 = result.notices.iter().find(|n| n.rule_id == "CAL_013").unwrap();
+        assert_eq!(cal013.file.as_deref(), Some("calendar_dates.txt"));
+        assert_eq!(cal013.field.as_deref(), Some("date"));
+
+        let with_base = crate::k2::EntityRecords {
+            calendars: vec![cal_rec("BASE", all_days(), (2025, 1, 1), (2025, 12, 31))],
+            ..Default::default()
+        };
+        let result = analyze(&with_base, &derived, &default_config(), 20260514);
+        let cal013 = result.notices.iter().find(|n| n.rule_id == "CAL_013").unwrap();
+        assert_eq!(cal013.file.as_deref(), Some("calendar.txt"));
+        assert_eq!(cal013.field.as_deref(), Some("end_date"));
+    }
+
+    #[test]
     fn calendar_dates_extended_service_no_cal_013() {
         // CAL_013 FP fix: even if calendar.txt end_date is in the past, if calendar_dates extends
         // the service through today/the future (combined max_date >= today), it has NOT EXPIRED
@@ -14534,13 +18345,13 @@ mod tests {
     /// is active from both services, it is a real override conflict and MUST be caught.
     /// Without this test, the negative test above could pass vacuously.
     #[test]
-    fn opr_019_still_catches_the_same_trip_active_from_two_services() {
+    fn opr_019_still_catches_two_versions_of_the_same_trip() {
         use crate::k5_derived::CalendarBitmap;
         let mut t1 = trip_with_service("T_BASE", "R1", "SVC_A");
         t1.direction_id = Some(0);
         let mut t2 = trip_with_service("T_OVERRIDE", "R1", "SVC_B");
         t2.direction_id = Some(0);
-        // Both trips are identical: 08:00 ANK → 20:00 KUR.
+        // Same trip (08:00 ANK → KUR), two versions: the override arrives at 20:30, not 20:00.
         let r = crate::k2::EntityRecords {
             stops: vec![stop("ANK", 39.9, 32.8), stop("KUR", 37.9, 41.8)],
             routes: vec![route("R1", 2)],
@@ -14550,7 +18361,7 @@ mod tests {
                 stoptime("T_BASE", 1, "ANK", (8, 0, 0), (8, 0, 0), 2),
                 stoptime("T_BASE", 2, "KUR", (20, 0, 0), (20, 0, 0), 3),
                 stoptime("T_OVERRIDE", 1, "ANK", (8, 0, 0), (8, 0, 0), 4),
-                stoptime("T_OVERRIDE", 2, "KUR", (20, 0, 0), (20, 0, 0), 5),
+                stoptime("T_OVERRIDE", 2, "KUR", (20, 30, 0), (20, 30, 0), 5),
             ],
             ..Default::default()
         };
@@ -14568,11 +18379,69 @@ mod tests {
         let result = analyze(&r, &derived, &default_config(), 20260518);
         assert!(
             result.notices.iter().any(|n| n.rule_id == "OPR_019"),
-            "aynı sefer iki servisten aktif → gerçek çakışma, OPR_019 çıkmalı"
+            "aynı seferin iki sürümü iki servisten aktif → gerçek çakışma, OPR_019 çıkmalı"
+        );
+        // An exact copy (same stops and every time) is TRP_036's finding, not OPR_019's.
+        let mut t1 = trip_with_service("T_BASE", "R1", "SVC_A");
+        t1.direction_id = Some(0);
+        let mut t2 = trip_with_service("T_COPY", "R1", "SVC_B");
+        t2.direction_id = Some(0);
+        let r = crate::k2::EntityRecords {
+            stops: vec![stop("ANK", 39.9, 32.8), stop("KUR", 37.9, 41.8)],
+            routes: vec![route("R1", 2)],
+            trips: vec![t1, t2],
+            trip_interns: take_ti(),
+            stop_times: vec![
+                stoptime("T_BASE", 1, "ANK", (8, 0, 0), (8, 0, 0), 2),
+                stoptime("T_BASE", 2, "KUR", (20, 0, 0), (20, 0, 0), 3),
+                stoptime("T_COPY", 1, "ANK", (8, 0, 0), (8, 0, 0), 4),
+                stoptime("T_COPY", 2, "KUR", (20, 0, 0), (20, 0, 0), 5),
+            ],
+            ..Default::default()
+        };
+        let result = analyze(&r, &derived, &default_config(), 20260518);
+        assert!(
+            !result.notices.iter().any(|n| n.rule_id == "OPR_019" || n.rule_id == "OPR_020"),
+            "birebir kopya TRP_036'nın bulgusu, OPR_019/020 çıkmamalı"
         );
     }
 
     // ── WP-R: CLD_007 only when a base schedule exists ───────────────────────
+
+    #[test]
+    fn cld_007_preserves_first_calendar_match_for_duplicate_service_id() {
+        use crate::k2::calendar_dates::CalendarDateIndex;
+        use crate::k5_derived::CalendarBitmap;
+
+        // The current implementation uses the first matching calendar row. Keep that
+        // behavior explicit: a later duplicate with Monday enabled must not change the
+        // result selected by `.find(...)`.
+        let no_monday = [Some(0); 7];
+        let mut calendar_dates = CalendarDateIndex::default();
+        calendar_dates.exception_count.insert("SVC".into(), 4);
+        let records = crate::k2::EntityRecords {
+            calendars: vec![
+                cal_rec("SVC", no_monday, (2026, 5, 1), (2026, 5, 31)),
+                cal_rec("SVC", all_days(), (2026, 5, 1), (2026, 5, 31)),
+            ],
+            calendar_dates,
+            ..Default::default()
+        };
+        let active_dates: std::collections::HashSet<u32> =
+            [20260518, 20260519, 20260520, 20260521].into_iter().collect();
+        let derived = DerivedData {
+            calendar_bitmap: CalendarBitmap {
+                active_dates: [("SVC".to_string(), active_dates)].into_iter().collect(),
+            },
+            ..Default::default()
+        };
+
+        let result = analyze(&records, &derived, &default_config(), 20260519);
+        assert!(
+            !result.notices.iter().any(|n| n.rule_id == "CLD_007"),
+            "ilk duplicate calendar kaydı pazartesi kapalıysa sonraki kayıt CLD_007'yi etkinleştirmemeli"
+        );
+    }
 
     /// In a feed intentionally defined only through `calendar_dates.txt`, EVERY active day is
     /// an exception; `count > active/2` is mathematically guaranteed, and the notice measures
@@ -15281,7 +19150,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![0.5, 15.0, 0.3], // 15 km > 10 km threshold
+                        jumps: vec![(0, 0.5), (1, 15.0), (2, 0.3)], // 15 km > 10 km threshold
                         total_length_km: 15.8,
                         bbox: (40.0, 42.0, 28.0, 30.0),
                     },
@@ -15308,7 +19177,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![0.5, 0.8, 0.3],
+                        jumps: vec![(0, 0.5), (1, 0.8), (2, 0.3)],
                         total_length_km: 1.6,
                         bbox: (40.0, 40.1, 28.0, 28.1),
                     },
@@ -15353,6 +19222,210 @@ mod tests {
         assert!(
             result.notices.iter().any(|n| n.rule_id == "STP_017"),
             "STP_017 olmalı"
+        );
+    }
+
+    // ── STP_047: two station records for the same place ──────────────────
+
+    fn stp047(stops: Vec<StopRecord>) -> Vec<Notice> {
+        let records = crate::k2::EntityRecords {
+            stops,
+            ..Default::default()
+        };
+        analyze(
+            &records,
+            &DerivedData::default(),
+            &default_config(),
+            20260514,
+        )
+        .notices
+        .into_iter()
+        .filter(|n| n.rule_id == "STP_047")
+        .collect()
+    }
+
+    fn child(id: &str, lat: f64, lon: f64, parent: &str) -> StopRecord {
+        let mut s = stop(id, lat, lon);
+        s.row
+            .insert("parent_station".to_string(), parent.to_string());
+        s
+    }
+
+    #[test]
+    fn stp_047_flags_a_station_pair_when_a_child_sits_on_the_other_station() {
+        // A and B ~30 m apart (0.00027°); A's child is ~1 m from B.
+        let found = stp047(vec![
+            station("A", 41.0, 29.0),
+            station("B", 41.00027, 29.0),
+            child("P", 41.000279, 29.0, "A"),
+            child("Q", 41.000261, 29.0, "A"),
+        ]);
+        assert_eq!(found.len(), 1, "one finding per station pair: {found:?}");
+        let d = found[0].details.as_ref().unwrap();
+        assert_eq!(found[0].entity_id.as_deref(), Some("A"));
+        assert_eq!(d.get("other_station_id").map(String::as_str), Some("B"));
+        assert_eq!(d.get("example_stop_id").map(String::as_str), Some("P"));
+        assert_eq!(d.get("distance_m").map(String::as_str), Some("30.0"));
+    }
+
+    #[test]
+    fn stp_047_skips_close_far_unrelated_and_reverse_duplicate_pairs() {
+        // A–B under 5 m: STP_016/017 own it.
+        assert!(stp047(vec![
+            station("A", 41.0, 29.0),
+            station("B", 41.000027, 29.0),
+            child("P", 41.000027, 29.0, "A")
+        ])
+        .is_empty());
+        // A–B over 150 m.
+        assert!(stp047(vec![
+            station("A", 41.0, 29.0),
+            station("B", 41.002, 29.0),
+            child("P", 41.002, 29.0, "A")
+        ])
+        .is_empty());
+        // The child is 3 m from B: not on it.
+        assert!(stp047(vec![
+            station("A", 41.0, 29.0),
+            station("B", 41.00027, 29.0),
+            child("P", 41.000243, 29.0, "A")
+        ])
+        .is_empty());
+        // Null Island stations.
+        assert!(stp047(vec![
+            station("A", 0.0, 0.0),
+            station("B", 0.00027, 0.0),
+            child("P", 0.00027, 0.0, "A")
+        ])
+        .is_empty());
+        // Each station's child sits on the other: still one finding for the pair.
+        let both = stp047(vec![
+            station("A", 41.0, 29.0),
+            station("B", 41.00027, 29.0),
+            child("P", 41.00027, 29.0, "A"),
+            child("Q", 41.0, 29.0, "B"),
+        ]);
+        assert_eq!(both.len(), 1);
+    }
+
+    // ── STP_046: empty-parent stop next to a station ─────────────────────
+
+    fn stp046(stops: Vec<StopRecord>) -> Vec<Notice> {
+        let records = crate::k2::EntityRecords {
+            stops,
+            ..Default::default()
+        };
+        analyze(
+            &records,
+            &DerivedData::default(),
+            &default_config(),
+            20260514,
+        )
+        .notices
+        .into_iter()
+        .filter(|n| n.rule_id == "STP_046")
+        .collect()
+    }
+
+    fn station(id: &str, lat: f64, lon: f64) -> StopRecord {
+        StopRecord {
+            location_type: Some(1),
+            ..stop(id, lat, lon)
+        }
+    }
+
+    #[test]
+    fn stp_046_flags_an_empty_parent_stop_under_2m_from_a_station() {
+        // ~1 m north of the station (0.000009° ≈ 1 m).
+        let found = stp046(vec![station("ST", 41.0, 29.0), stop("P", 41.000009, 29.0)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let d = found[0].details.as_ref().unwrap();
+        assert_eq!(found[0].entity_id.as_deref(), Some("P"));
+        assert_eq!(d.get("station_id").map(String::as_str), Some("ST"));
+        assert_eq!(d.get("distance_m").map(String::as_str), Some("1.0"));
+        assert_eq!(
+            d.get("station_has_platforms").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(d.get("stop_used").map(String::as_str), Some("false"));
+    }
+
+    #[test]
+    fn stp_046_skips_own_parent_far_stops_null_island_and_non_boardable_types() {
+        let mut child = stop("P", 41.000009, 29.0);
+        child
+            .row
+            .insert("parent_station".to_string(), "ST".to_string());
+        assert!(stp046(vec![station("ST", 41.0, 29.0), child]).is_empty());
+        // ~3 m away: not under 2 m.
+        assert!(stp046(vec![station("ST", 41.0, 29.0), stop("P", 41.000027, 29.0)]).is_empty());
+        // Null Island placeholder coordinates.
+        assert!(stp046(vec![station("ST", 0.0, 0.0), stop("P", 0.000009, 0.0)]).is_empty());
+        // Entrance, node and boarding area are not boardable stops.
+        for lt in [2, 3, 4] {
+            let other = StopRecord {
+                location_type: Some(lt),
+                ..stop("P", 41.000009, 29.0)
+            };
+            assert!(
+                stp046(vec![station("ST", 41.0, 29.0), other]).is_empty(),
+                "lt={lt}"
+            );
+        }
+    }
+
+    #[test]
+    fn stp_046_reports_one_finding_for_the_nearest_station_and_breaks_ties_by_id() {
+        // Two stations at the same point: one finding, the smaller station_id.
+        let tied = stp046(vec![
+            station("ST_B", 41.0, 29.0),
+            station("ST_A", 41.0, 29.0),
+            stop("P", 41.000009, 29.0),
+        ]);
+        assert_eq!(tied.len(), 1);
+        assert_eq!(
+            tied[0]
+                .details
+                .as_ref()
+                .unwrap()
+                .get("station_id")
+                .map(String::as_str),
+            Some("ST_A")
+        );
+        // A nearer station wins over a farther one, whatever the order.
+        let nearest = stp046(vec![
+            station("FAR", 41.000018, 29.0),
+            station("NEAR", 41.000014, 29.0),
+            stop("P", 41.000009, 29.0),
+        ]);
+        assert_eq!(nearest.len(), 1);
+        assert_eq!(
+            nearest[0]
+                .details
+                .as_ref()
+                .unwrap()
+                .get("station_id")
+                .map(String::as_str),
+            Some("NEAR")
+        );
+        // A station with a physical child reports it.
+        let mut platform = stop("Q", 41.1, 29.1);
+        platform
+            .row
+            .insert("parent_station".to_string(), "ST".to_string());
+        let with_child = stp046(vec![
+            station("ST", 41.0, 29.0),
+            platform,
+            stop("P", 41.000009, 29.0),
+        ]);
+        assert_eq!(
+            with_child[0]
+                .details
+                .as_ref()
+                .unwrap()
+                .get("station_has_platforms")
+                .map(String::as_str),
+            Some("true")
         );
     }
 
@@ -16085,12 +20158,27 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
-        assert!(
-            result.notices.iter().any(|n| n.rule_id == "STM_017"),
-            "STM_017 olmalı"
+        let notice = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "STM_017")
+            .expect("STM_017 olmalı");
+        let details = notice.details.as_ref().expect("STM_017 details olmalı");
+        assert_eq!(details.get("stop_count").map(String::as_str), Some("2"));
+        assert_eq!(
+            details.get("affected_stop_count").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("missing_0_stop_id").map(String::as_str),
+            Some("A")
+        );
+        assert_eq!(
+            details.get("missing_1_stop_id").map(String::as_str),
+            Some("B")
         );
     }
 
@@ -16128,7 +20216,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let stm017: Vec<_> = result
@@ -16151,6 +20239,29 @@ mod tests {
             stm017[0].observed_value.as_deref(),
             Some("2"),
             "etkilenen sefer sayısı 2 olmalı"
+        );
+        let details = stm017[0].details.as_ref().expect("özet details olmalı");
+        assert_eq!(
+            details.get("affected_trip_count").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("affected_shape_count").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            details.get("example_0_trip").map(String::as_str),
+            Some("T1")
+        );
+        assert_eq!(
+            details.get("example_1_trip").map(String::as_str),
+            Some("T2")
+        );
+        assert_eq!(
+            details
+                .get("example_0_affected_stop_count")
+                .map(String::as_str),
+            Some("2")
         );
     }
 
@@ -16196,7 +20307,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let mut stm017: Vec<_> = result
@@ -16213,6 +20324,72 @@ mod tests {
                 (gtfs_core::EntityType::Trip, Some("T3".to_string()), Some(6)),
             ],
             "kısmen dolu sdt'de trip-başına STM_017 beklenir"
+        );
+    }
+
+    fn stm017_partial(missing: usize) -> Vec<Notice> {
+        use crate::k2::shapes::ShapePointRecord;
+        let mut shape_ti = ShapeInternTable::new();
+        // T0 carries sdt; T1..=missing do not → partially populated.
+        let ids: Vec<String> = (0..=missing).map(|i| format!("T{i}")).collect();
+        let trips = ids.iter().map(|t| trip_sh(t, "R1", "S1")).collect();
+        let mut st = vec![
+            stoptime_with_dist("T0", 1, "A", (8, 0, 0), (8, 0, 0), 0.0, 2),
+            stoptime_with_dist("T0", 2, "B", (8, 10, 0), (8, 10, 0), 14.0, 3),
+        ];
+        for (i, t) in ids.iter().enumerate().skip(1) {
+            let line = 2 + 2 * i as u64;
+            st.push(stoptime(t, 1, "A", (9, 0, 0), (9, 0, 0), line));
+            st.push(stoptime(t, 2, "B", (9, 10, 0), (9, 10, 0), line + 1));
+        }
+        let mut records = records_with(
+            vec![stop("A", 41.0, 29.0), stop("B", 41.1, 29.1)],
+            vec![route("R1", 3)],
+            trips,
+            st,
+        );
+        records.stop_times.clear();
+        records.shapes = vec![
+            ShapePointRecord::new(
+                shape_ti.intern("S1"),
+                Some(41.0),
+                Some(29.0),
+                Some(1),
+                None,
+                2,
+            ),
+            ShapePointRecord::new(
+                shape_ti.intern("S1"),
+                Some(41.1),
+                Some(29.1),
+                Some(2),
+                None,
+                3,
+            ),
+        ].into();
+        records.shape_interns = shape_ti.clone();
+        analyze(&records, &empty_derived(), &default_config(), 20260514)
+            .notices
+            .into_iter()
+            .filter(|n| n.rule_id == "STM_017")
+            .collect()
+    }
+
+    #[test]
+    fn stm_017_partial_sdt_summarises_above_50_trips() {
+        assert_eq!(stm017_partial(50).len(), 50, "50 trips stay trip-level");
+        let over = stm017_partial(51);
+        assert_eq!(over.len(), 1, "51 trips become one summary");
+        let n = &over[0];
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(n.entity_type, gtfs_core::EntityType::Feed);
+        assert_eq!(n.observed_value.as_deref(), Some("51"));
+        assert_eq!(d.get("summary_mode").map(String::as_str), Some("partial"));
+        assert_eq!(d.get("affected_trip_count").map(String::as_str), Some("51"));
+        assert!(
+            n.message.contains("while other trips carry it"),
+            "{}",
+            n.message
         );
     }
 
@@ -16264,7 +20441,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![50.0],
+                        jumps: vec![(0, 50.0)],
                         total_length_km: 50.0,
                         bbox: (41.0, 41.5, 29.0, 29.5),
                     },
@@ -16297,7 +20474,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![50.0],
+                        jumps: vec![(0, 50.0)],
                         total_length_km: 50.0,
                         bbox: (41.0, 41.5, 29.0, 29.5),
                     },
@@ -16333,7 +20510,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![15.0],
+                        jumps: vec![(0, 15.0)],
                         total_length_km: 15.0,
                         bbox: (41.0, 41.5, 29.0, 29.5),
                     },
@@ -16364,7 +20541,7 @@ mod tests {
                 shapes: [(
                     "S1".to_string(),
                     ShapeSegments {
-                        segment_distances_km: vec![2.0],
+                        jumps: vec![(0, 2.0)],
                         total_length_km: 2.0,
                         bbox: (41.0, 41.02, 29.0, 29.02),
                     },
@@ -16399,7 +20576,7 @@ mod tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         records.shape_interns = shape_ti.clone();
         // default stop_far_from_shape_m = 150.0 → 350 000 m >> 150 m
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
@@ -16464,7 +20641,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let n = result
@@ -16478,7 +20655,7 @@ mod tests {
             "benzersiz durak sayılmalı (sefer örneği değil): {obs}"
         );
         assert!(
-            n.message.contains("1 duraktan"),
+            n.message.contains("from 1 stops"),
             "mesaj da benzersiz sayıyı yazmalı: {}",
             n.message
         );
@@ -16543,7 +20720,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
 
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
@@ -16635,7 +20812,7 @@ mod tests {
                 stop_times: sts,
                 ..Default::default()
             };
-            analyze(&r, &empty_derived(), &default_config(), 20260514)
+            analyze(&r, &active_test_service(), &default_config(), 20260514)
         };
         assert!(
             build(3).notices.iter().any(|n| n.rule_id == "OPR_001"),
@@ -16693,7 +20870,7 @@ mod tests {
                     None,
                     3,
                 ),
-            ];
+            ].into();
             records.shape_interns = shape_ti;
             analyze(&records, &empty_derived(), &default_config(), 20260514)
         };
@@ -16749,7 +20926,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti;
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let n = result
@@ -16792,7 +20969,7 @@ mod tests {
                 Some(1),
                 None,
                 2,
-            )];
+            )].into();
             records.shape_interns = shape_ti;
             // 13.4 km: above the urban threshold (10), below the rail threshold (30).
             let derived = DerivedData {
@@ -16800,7 +20977,7 @@ mod tests {
                     shapes: [(
                         "S1".to_string(),
                         ShapeSegments {
-                            segment_distances_km: vec![13.4],
+                            jumps: vec![(0, 13.4)],
                             total_length_km: 13.4,
                             bbox: (41.0, 41.5, 29.0, 29.5),
                         },
@@ -16853,7 +21030,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti;
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -16895,7 +21072,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti;
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -16922,7 +21099,7 @@ mod tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(!result.notices.iter().any(|n| n.rule_id == "GEO_009"));
@@ -16985,7 +21162,7 @@ mod tests {
             trips,
             sts,
         );
-        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let result = analyze(&records, &active_test_service(), &default_config(), 20260514);
         let opr: Vec<_> = result
             .notices
             .iter()
@@ -17100,7 +21277,7 @@ mod tests {
             trips,
             sts,
         );
-        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let result = analyze(&records, &active_test_service(), &default_config(), 20260514);
         assert!(
             !result.notices.iter().any(|n| n.rule_id == "OPR_005"),
             "tekdüze sıklıkta OPR_005 üretilmemeli"
@@ -17421,6 +21598,354 @@ mod tests {
         );
     }
 
+    /// Two-stop trip at the given departure hour.
+    fn trp036_times(trip: &str, h: u32) -> Vec<StopTimeRecord> {
+        vec![
+            stoptime(trip, 1, "A", (h, 0, 0), (h, 0, 0), 2),
+            stoptime(trip, 2, "B", (h, 10, 0), (h, 10, 0), 3),
+        ]
+    }
+
+    /// Test calendar: "TUE" runs on 2026-01-06, "WEEK" on 05–09 January, "DEAD" never; every other
+    /// service runs on Monday 2026-01-05 only.
+    fn trp036_derived(records: &crate::k2::EntityRecords) -> DerivedData {
+        let mut derived = empty_derived();
+        for t in &records.trips {
+            let svc = records.trip_interns.service_id(t);
+            let days: HashSet<u32> = match svc {
+                "TUE" => [20260106].into_iter().collect(),
+                "WEEK" => (20260105..=20260109).collect(),
+                "DEAD" => HashSet::new(),
+                _ => [20260105].into_iter().collect(),
+            };
+            derived.calendar_bitmap.active_dates.insert(svc.to_string(), days);
+        }
+        derived
+    }
+
+    fn trp036(trips: Vec<TripRecord>, st: Vec<StopTimeRecord>) -> Option<Notice> {
+        let records = records_with(vec![stop("A", 41.0, 29.0), stop("B", 41.01, 29.01)], vec![route("R1", 3), route("R2", 3)], trips, st);
+        let derived = trp036_derived(&records);
+        trp_036_duplicate_trips(&records, &derived, 0, &mut 0)
+    }
+
+    #[test]
+    fn trp_036_reports_md_example_as_one_feed_summary() {
+        // MD DuplicateTripsValidator example: trip1/trip2, same service, stops and times. A third
+        // copy on ANOTHER route still counts (route_id is not in the key).
+        let st = [trp036_times("trip1", 8), trp036_times("trip2", 8), trp036_times("trip3", 8), trp036_times("solo", 9)].concat();
+        let n = trp036(
+            vec![trip_with_service("trip1", "R1", "WEEKDAY"), trip_with_service("trip2", "R1", "WEEKDAY"),
+                 trip_with_service("trip3", "R2", "WEEKDAY"), trip_with_service("solo", "R1", "WEEKDAY")],
+            st,
+        ).expect("TRP_036");
+        assert_eq!(n.rule_id, "TRP_036");
+        assert_eq!(n.observed_value.as_deref(), Some("2"));
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(d.get("duplicate_groups").map(String::as_str), Some("1"));
+        assert_eq!(d.get("affected_trips").map(String::as_str), Some("3"));
+        assert_eq!(d.get("cross_route_groups").map(String::as_str), Some("1"));
+        assert_eq!(d.get("example_0_trip_ids").map(String::as_str), Some("trip1, trip2, trip3"));
+        assert_eq!(d.get("example_0_route_ids").map(String::as_str), Some("R1, R2"));
+        assert_eq!(d.get("example_0_departure").map(String::as_str), Some("08:00:00"));
+    }
+
+    #[test]
+    fn trp_036_ignores_shared_days_before_the_validation_date() {
+        // "WEEK" runs 2026-01-05..09, "MON" only 2026-01-05: they share Monday the 5th.
+        let st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        let records = records_with(vec![stop("A", 41.0, 29.0), stop("B", 41.01, 29.01)], vec![route("R1", 3)],
+            vec![trip_with_service("a", "R1", "MON"), trip_with_service("b", "R1", "WEEK")], st);
+        let derived = trp036_derived(&records);
+        // Validated on the 5th → the shared day is today → duplicate.
+        assert!(trp_036_duplicate_trips(&records, &derived, 20260105, &mut 0).is_some());
+        // Validated on the 6th → the only shared day is in the past → no rider sees it twice.
+        assert!(trp_036_duplicate_trips(&records, &derived, 20260106, &mut 0).is_none());
+    }
+
+    #[test]
+    fn trp_036_needs_a_shared_day_and_every_time() {
+        // Services on different days → not duplicates (one timetable per day pattern is legitimate).
+        let st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        assert!(trp036(vec![trip_with_service("a", "R1", "MON"), trip_with_service("b", "R1", "TUE")], st).is_none());
+        // Different service_id but a shared day (mdb-1832 4704 / 99994704) → duplicates, one day.
+        let st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        let n = trp036(vec![trip_with_service("a", "R1", "MON"), trip_with_service("b", "R1", "WEEK")], st)
+            .expect("shared Monday is a duplicate");
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(d.get("example_0_service_ids").map(String::as_str), Some("MON, WEEK"));
+        assert_eq!(d.get("example_0_shared_days").map(String::as_str), Some("1"));
+        assert_eq!(d.get("single_day_groups").map(String::as_str), Some("1"));
+        // A service with no active day never duplicates, even with itself.
+        let st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        assert!(trp036(vec![trip_with_service("a", "R1", "DEAD"), trip_with_service("b", "R1", "DEAD")], st).is_none());
+        // One departure differs by a minute → not duplicates.
+        let mut st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        st[3].departure_time = Some((8, 11, 0));
+        assert!(trp036(vec![trip_with_service("a", "R1", "S"), trip_with_service("b", "R1", "S")], st).is_none());
+        // Absent times compare as a value of their own (MD ABSENT_TIME): both absent → duplicates.
+        let mut st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        for r in [1, 3] {
+            st[r].arrival_time = None;
+        }
+        assert!(trp036(vec![trip_with_service("a", "R1", "S"), trip_with_service("b", "R1", "S")], st).is_some());
+    }
+
+    #[test]
+    fn trp_036_skips_flex_rows_and_repeated_trip_id() {
+        // A row without stop_id (GTFS-Flex location) → the trip is skipped, as in MD.
+        let mut st = [trp036_times("a", 8), trp036_times("b", 8)].concat();
+        st[0].stop_id = "".into();
+        st[2].stop_id = "".into();
+        assert!(trp036(vec![trip_with_service("a", "R1", "S"), trip_with_service("b", "R1", "S")], st).is_none());
+        // trips.txt repeating one trip_id (TRP_001) is not two duplicate trips.
+        assert!(trp036(vec![trip_with_service("a", "R1", "S"), trip_with_service("a", "R1", "S")], trp036_times("a", 8)).is_none());
+    }
+
+    #[test]
+    fn trp_036_frequency_trips_duplicate_only_when_windows_overlap() {
+        let win = |id: &str, s: u32, e: u32| FrequencyRecord {
+            trip_id: id.into(),
+            start_time: Some((s, 0, 0)),
+            end_time: Some((e, 0, 0)),
+            headway_secs: Some(900),
+            exact_times: None,
+            row: Default::default(),
+            line: 2,
+        };
+        let run = |freqs: Vec<FrequencyRecord>| {
+            let mut records = records_with(
+                vec![stop("A", 41.0, 29.0), stop("B", 41.01, 29.01)],
+                vec![route("R1", 3)],
+                vec![trip_with_service("a", "R1", "S"), trip_with_service("b", "R1", "S")],
+                [trp036_times("a", 8), trp036_times("b", 8)].concat(),
+            );
+            records.frequencies = freqs;
+            let derived = trp036_derived(&records);
+            trp_036_duplicate_trips(&records, &derived, 0, &mut 0)
+        };
+        // Template split by time of day (mdb-3357): disjoint windows → not a duplicate.
+        assert!(run(vec![win("a", 5, 12), win("b", 12, 21)]).is_none());
+        // Overlapping windows show the same departures 10:00–12:00 → duplicate.
+        let n = run(vec![win("a", 5, 12), win("b", 10, 21)]).expect("overlap is a duplicate");
+        let d = n.details.as_ref().expect("details");
+        assert_eq!(d.get("frequency_groups").map(String::as_str), Some("1"));
+        // A frequency-based trip and a plain trip are not duplicates of each other.
+        assert!(run(vec![win("a", 5, 12)]).is_none());
+    }
+
+    #[test]
+    fn agn_019_flags_timezone_hours_away_from_the_stops() {
+        let run = |lon: f64, tz: &str| {
+            let mut records = records_with(vec![stop("A", 41.0, lon), stop("B", 41.1, lon + 0.1), stop("Z", 0.0, 0.0)], vec![], vec![], vec![]);
+            records.agencies = vec![AgencyRecord {
+                agency_id: None,
+                agency_name: "A".into(),
+                agency_url: "https://a.example".into(),
+                agency_timezone: tz.into(),
+                agency_lang: None,
+                agency_phone: None,
+                agency_fare_url: None,
+                agency_email: None,
+                agency_cemv_support: None,
+                row: Default::default(),
+                line: 2,
+            }];
+            agn_019_timezone_far_from_stops(&records, &mut 0)
+        };
+        // Istanbul (lon 29) with its own zone, and Casablanca-like legitimate gaps → silent.
+        assert!(run(29.0, "Europe/Istanbul").is_none());
+        assert!(run(-7.6, "Africa/Casablanca").is_none());
+        // Across the date line: Samoa +13 at lon −171.8 is ~0.5 h off on the circle → silent.
+        assert!(run(-171.8, "Pacific/Apia").is_none());
+        // Türkiye stops with UTC (FlixBus mdb-2922 pattern) → ~2 h off → notice.
+        let n = run(32.0, "UTC").expect("AGN_019");
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(n.observed_value.as_deref(), Some("UTC"));
+        assert_eq!(d.get("zone_offset_hours").map(String::as_str), Some("+0.00"));
+        // Washington DC stops with America/Los_Angeles → notice; invalid zone → silent (AGN_004).
+        assert!(run(-77.0, "America/Los_Angeles").is_some());
+        assert!(run(-77.0, "Mars/Olympus").is_none());
+        // Bethel, Alaska (ntd-387): 1.79 h from solar time but 12° from Anchorage → silent.
+        assert!(run(-161.8, "America/Anchorage").is_none());
+        // Savannah-like New_York zone with stops near Greenwich (mdb-351) → still a notice.
+        assert!(run(0.5, "America/New_York").is_some());
+    }
+
+    #[test]
+    fn cal_026_flags_feed_period_more_than_14_days_past_service() {
+        // trp036_derived: "WEEK" runs 2026-01-05..09, "TUE" 2026-01-06, "DEAD" never.
+        let run = |svc: &str, start: Option<(u32, u32, u32)>, end: Option<(u32, u32, u32)>| {
+            let mut records = records_with(vec![stop("A", 41.0, 29.0)], vec![route("R1", 3)], vec![trip_with_service("t", "R1", svc)], vec![]);
+            records.feed_info = vec![crate::k2::feed_info::FeedInfoRecord {
+                feed_publisher_name: "P".into(),
+                feed_publisher_url: "https://example.org".into(),
+                feed_lang: "en".into(),
+                feed_start_date: start,
+                feed_end_date: end,
+                feed_version: None,
+                feed_contact_email: None,
+                feed_contact_url: None,
+                row: Default::default(),
+                line: 2,
+            }];
+            let derived = trp036_derived(&records);
+            let counts: HashMap<&str, u32> = [(svc, 1)].into_iter().collect();
+            cal_026_feed_period_beyond_service(&records, &derived, &counts, &mut 0)
+        };
+        // Exactly 14 days on both sides → no notice.
+        assert!(run("WEEK", Some((2025, 12, 22)), Some((2026, 1, 23))).is_none());
+        // 15 days after the last service day → notice.
+        let n = run("WEEK", Some((2026, 1, 5)), Some((2026, 1, 24))).expect("CAL_026");
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(d.get("days_after").map(String::as_str), Some("15"));
+        assert_eq!(d.get("days_before").map(String::as_str), Some("0"));
+        assert_eq!(d.get("service_end").map(String::as_str), Some("20260109"));
+        // Only feed_start_date present and far before → notice; dates inside the window → none.
+        assert!(run("WEEK", Some((2025, 11, 1)), None).is_some());
+        assert!(run("WEEK", Some((2026, 1, 6)), Some((2026, 1, 8))).is_none());
+        // No feed dates, or no active service day → no notice.
+        assert!(run("WEEK", None, None).is_none());
+        assert!(run("DEAD", Some((2020, 1, 1)), Some((2030, 1, 1))).is_none());
+    }
+
+    #[test]
+    fn stp_050_summarises_rows_with_no_pickup_and_no_drop_off() {
+        let row = |trip: &str, seq: u32, stop_id: &str, m: u32, pu: Option<u32>, dof: Option<u32>| {
+            let line = u64::from(seq) + if trip == "t1" { 1 } else { 11 };
+            let mut r = stoptime(trip, seq, stop_id, (8, m, 0), (8, m, 0), line);
+            r.pickup_type = pu;
+            r.drop_off_type = dof;
+            r
+        };
+        let stops = || vec![stop("A", 41.0, 29.0), stop("B", 41.01, 29.01), stop("C", 41.02, 29.02)];
+        let trips = || vec![trip_with_service("t1", "R1", "S"), trip_with_service("t2", "R1", "S")];
+        // Only one side closed, or empty fields → no notice.
+        let st = vec![
+            row("t1", 1, "A", 0, None, None), row("t1", 2, "B", 5, Some(1), None), row("t1", 3, "C", 9, None, Some(1)),
+            row("t2", 1, "A", 0, None, None), row("t2", 2, "B", 5, None, None), row("t2", 3, "C", 9, None, None),
+        ];
+        let records = records_with(stops(), vec![route("R1", 3)], trips(), st);
+        assert!(stp_050_unusable_stop_visits(&records, &mut 0).is_none());
+        // B unusable on t1 only (some visits); C unusable as last stop on both (every visit).
+        let st = vec![
+            row("t1", 1, "A", 0, None, None), row("t1", 2, "B", 5, Some(1), Some(1)), row("t1", 3, "C", 9, Some(1), Some(1)),
+            row("t2", 1, "A", 0, None, None), row("t2", 2, "B", 5, None, None), row("t2", 3, "C", 9, Some(1), Some(1)),
+        ];
+        let records = records_with(stops(), vec![route("R1", 3)], trips(), st);
+        let n = stp_050_unusable_stop_visits(&records, &mut 0).expect("STP_050");
+        assert_eq!(n.rule_id, "STP_050");
+        assert_eq!(n.observed_value.as_deref(), Some("3"));
+        let d = n.details.as_ref().unwrap();
+        let g = |k: &str| d.get(k).map(String::as_str);
+        assert_eq!(g("affected_trips"), Some("2"));
+        assert_eq!(g("affected_stops"), Some("2"));
+        assert_eq!(g("rows_middle"), Some("1"));
+        assert_eq!(g("rows_last_stop"), Some("2"));
+        assert_eq!(g("rows_first_stop"), Some("0"));
+        assert_eq!(g("stops_unusable_on_every_visit"), Some("1"));
+        assert_eq!(g("stops_unusable_on_some_visits"), Some("1"));
+        assert_eq!(g("example_0_stop_id"), Some("C"));
+        assert_eq!(g("example_1_total_visits"), Some("2"));
+    }
+
+    #[test]
+    fn stp_049_reports_own_timezone_only_when_inherited_one_differs() {
+        let loc = |id: &str, lt: Option<u32>, parent: &str, tz: &str| {
+            let mut s = stop(id, 41.0, 29.0);
+            s.location_type = lt;
+            if !parent.is_empty() {
+                s.row.insert("parent_station".into(), parent.into());
+            }
+            if !tz.is_empty() {
+                s.stop_timezone = Some(tz.into());
+            }
+            s
+        };
+        let run = |stops: Vec<StopRecord>| {
+            let mut records = records_with(stops, vec![], vec![], vec![]);
+            records.agencies = vec![AgencyRecord {
+                agency_id: None,
+                agency_name: "A".into(),
+                agency_url: "https://a.example".into(),
+                agency_timezone: "Europe/Istanbul".into(),
+                agency_lang: None,
+                agency_phone: None,
+                agency_fare_url: None,
+                agency_email: None,
+                agency_cemv_support: None,
+                row: Default::default(),
+                line: 2,
+            }];
+            stp_049_ignored_stop_timezone(&records, &mut 0)
+        };
+        // Parent empty, own = agency timezone → inherits the same zone, no effect (MD would flag).
+        assert!(run(vec![loc("ST", Some(1), "", ""), loc("P", Some(0), "ST", "Europe/Istanbul")]).is_none());
+        // Parent empty, own differs from agency → ignored, reported (inherited from agency).
+        let n = run(vec![loc("ST", Some(1), "", ""), loc("P", Some(0), "ST", "Europe/Berlin")]).expect("STP_049");
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(n.observed_value.as_deref(), Some("1"));
+        assert_eq!(d.get("example_0_inherited_timezone").map(String::as_str), Some("Europe/Istanbul"));
+        assert_eq!(d.get("example_0_inherited_from").map(String::as_str), Some("agency"));
+        // Both set and different → reported (MD misses it); boarding area inherits via platform.
+        let n = run(vec![
+            loc("ST", Some(1), "", "Europe/Berlin"),
+            loc("P", Some(0), "ST", "Europe/Paris"),
+            loc("B", Some(4), "P", "Europe/Rome"),
+        ])
+        .expect("STP_049");
+        assert_eq!(n.observed_value.as_deref(), Some("2"));
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(d.get("example_0_stop_id").map(String::as_str), Some("B"));
+        assert_eq!(d.get("example_0_inherited_timezone").map(String::as_str), Some("Europe/Paris"));
+        // Same zone as the station, a station itself, no parent, invalid own zone → nothing.
+        assert!(run(vec![
+            loc("ST", Some(1), "", "Europe/Berlin"),
+            loc("P", Some(0), "ST", "Europe/Berlin"),
+            loc("X", Some(0), "", "Europe/Rome"),
+            loc("Y", Some(0), "ST", "Not/AZone"),
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn stp_020_marks_rt_only_platform_without_suppressing() {
+        // MobilityData #2262: platform P2 of station ST is unused while its sibling P1 is served
+        // and P2 has a platform_code → kept, with the RT-platform note in details. X (no
+        // parent) and P3 (no platform_code) are ordinary STP_020 findings.
+        let child = |id: &str, parent: &str, code: &str| {
+            let mut s = stop(id, 41.0, 29.0);
+            s.row.insert("parent_station".into(), parent.into());
+            if !code.is_empty() {
+                s.row.insert("platform_code".into(), code.into());
+            }
+            s
+        };
+        let mut station = stop("ST", 41.0, 29.0);
+        station.location_type = Some(1);
+        let records = records_with(
+            vec![station, child("P1", "ST", "1"), child("P2", "ST", "2"), child("P3", "ST", ""), stop("X", 41.5, 29.5)],
+            vec![route("R1", 2)],
+            vec![trip("T1", "R1")],
+            vec![
+                stoptime("T1", 1, "P1", (8, 0, 0), (8, 0, 0), 2),
+                stoptime("T1", 2, "P1", (8, 10, 0), (8, 10, 0), 3),
+            ],
+        );
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let get = |id: &str| result.notices.iter().find(|n| n.rule_id == "STP_020" && n.entity_id.as_deref() == Some(id));
+        let p2 = get("P2").expect("P2 still reported (no suppression)");
+        let d = p2.details.as_ref().expect("details");
+        assert_eq!(d.get("rt_platform_parent_station").map(String::as_str), Some("ST"));
+        assert_eq!(d.get("rt_platform_code").map(String::as_str), Some("2"));
+        assert_eq!(d.get("rt_platform_used_sibling_id").map(String::as_str), Some("P1"));
+        assert_eq!(d.get("rt_platform_feed_count").map(String::as_str), Some("1"));
+        for id in ["P3", "X"] {
+            let n = get(id).expect("ordinary STP_020");
+            assert!(n.details.as_ref().is_none_or(|d| !d.contains_key("rt_platform_code")), "{id}");
+        }
+    }
+
     #[test]
     fn stop_used_only_via_location_group_is_not_stp_020() {
         // GTFS-Flex: stop_times carries location_group_id and stop_id is empty. The stops in
@@ -17508,7 +22033,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -17550,7 +22075,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -17560,6 +22085,196 @@ mod tests {
         assert!(
             !result.notices.iter().any(|n| n.rule_id == "SHP_017"),
             "tamamen ters shape → SHP_017 olmamalı (SHP_016 öncelikli)"
+        );
+    }
+
+    #[test]
+    fn skipping_far_shape_blocks_gives_the_same_answer_as_measuring_every_segment() {
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut skipped = 0;
+        for round in 0..60 {
+            // A wandering line that can cross itself, stand still or drive back along itself.
+            let n = 2 + (rnd() * 700.0) as usize;
+            let (mut la, mut lo) = (41.0, 29.0);
+            let mut line: Vec<(f64, f64)> = Vec::new();
+            for i in 0..n {
+                if round % 3 == 0 && i > n / 2 {
+                    line.push(line[n - i]);
+                    continue;
+                }
+                if rnd() > 0.1 {
+                    la += (rnd() - 0.45) * 0.002;
+                    lo += (rnd() - 0.45) * 0.002;
+                }
+                line.push((la, lo));
+            }
+            let mut records = records_with(vec![], vec![], vec![], vec![]);
+            let mut ti = crate::k2::shapes::ShapeInternTable::new();
+            let sh = ti.intern("S");
+            records.shapes = line
+                .iter()
+                .enumerate()
+                .map(|(i, p)| crate::k2::shapes::ShapePointRecord::new(sh, Some(p.0), Some(p.1), Some(i as u32), None, 2))
+                .collect();
+            records.shape_interns = ti;
+            let idx = ShapeIndex::build(&records);
+            let pts = idx.get("S").unwrap();
+            let all = ShapePts { boxes: &[], ..pts };
+            let mut cum = vec![0.0];
+            for w in line.windows(2) {
+                cum.push(cum[cum.len() - 1] + haversine_km(w[0].0, w[0].1, w[1].0, w[1].1));
+            }
+            for k in 0..40 {
+                // On a shape point, near the line, or far away.
+                let p = line[(rnd() * n as f64) as usize];
+                let off = [0.0, 0.0005, 0.02, 3.0][k % 4];
+                let (lat, lon) = (p.0 + (rnd() - 0.5) * off, p.1 + (rnd() - 0.5) * off);
+                let scale = 111.0 * lat.to_radians().cos();
+                skipped += usize::from(pts.near_blocks(lat, lon, scale, 111.0, 0).flatten().count() < n - 1);
+                assert_eq!(project_arc_km(pts, &cum, lat, lon), project_arc_km(all, &cum, lat, lon));
+                assert_eq!(project_arc_detail(pts, &cum, lat, lon), project_arc_detail(all, &cum, lat, lon));
+                assert_eq!(point_to_polyline_dist_m(lat, lon, pts), point_to_polyline_dist_m(lat, lon, all));
+                for safe in [0.0, 0.01] {
+                    assert_eq!(seg_min_dist_km(pts, lat, lon, scale, safe), seg_min_dist_km(all, lat, lon, scale, safe));
+                }
+                for r in [100.0, 400.0] {
+                    assert_eq!(shape_positions_near(pts, &cum, lat, lon, r), shape_positions_near(all, &cum, lat, lon, r));
+                }
+            }
+        }
+        assert!(skipped > 1000, "the test must exercise skipping, skipped {skipped}");
+    }
+
+    #[test]
+    fn stops_by_lat_finds_what_a_full_scan_finds() {
+        // A grid around the point, dense near the radius, at three latitudes.
+        for lat0 in [0.0, 52.5, -68.0] {
+            let stops: Vec<StopRecord> = (0..2500)
+                .map(|i| {
+                    let (a, b) = ((i % 50) as f64 - 25.0, (i / 50) as f64 - 25.0);
+                    stop(&format!("S{i}"), lat0 + a * 0.0004, 10.0 + b * 0.0006)
+                })
+                .collect();
+            let index = StopsByLat::new(stops.iter());
+            for radius in [300.0, 1000.0] {
+                let mut found: Vec<(f64, &str)> = index.within(lat0, 10.0, radius).collect();
+                let mut all: Vec<(f64, &str)> = stops
+                    .iter()
+                    .map(|s| {
+                        let m = haversine_km(lat0, 10.0, s.stop_lat.unwrap(), s.stop_lon.unwrap()) * 1000.0;
+                        (m, s.stop_id.as_str())
+                    })
+                    .filter(|s| s.0 <= radius)
+                    .collect();
+                found.sort_by(|a, b| a.1.cmp(b.1));
+                all.sort_by(|a, b| a.1.cmp(b.1));
+                assert!(all.len() > 50 && all.len() < stops.len());
+                assert_eq!(found, all);
+            }
+        }
+    }
+
+    #[test]
+    fn trip_list_parts_split_on_trips_within_the_limit() {
+        let max = gtfs_core::notice::MAX_NOTICE_VALUE_CHARS;
+        let trips: Vec<String> = (0..max / 4).map(|i| format!("şefer{i:05}")).collect();
+        let parts = trip_list_parts(&trips);
+        assert_eq!(parts[0], ("trips_parts".to_string(), (parts.len() - 1).to_string()));
+        assert!(parts.len() > 3);
+        assert_eq!((parts[1].0.as_str(), parts[2].0.as_str()), ("trips", "trips_2"));
+        for (i, (_, part)) in parts[1..].iter().enumerate() {
+            let chars = part.chars().count();
+            assert!(chars <= max);
+            // Full: the next trip (10 characters and a comma) did not fit.
+            assert!(i + 2 == parts.len() || chars + 11 > max);
+        }
+        let joined = parts[1..].iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(",");
+        assert_eq!(joined, trips.join(","));
+    }
+
+    #[test]
+    fn stop_shapes_lists_each_shape_of_a_stop_once_in_order() {
+        use crate::k2::stop_times::StopTimeRecord;
+        let row = |trip: &str, stop: &str, seq: u32| StopTimeRecord {
+            trip_id: trip.into(),
+            stop_id: stop.into(),
+            stop_sequence: Some(seq),
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        for trip in ["T1", "T2", "T3"] {
+            rows.extend([row(trip, "A", 1), row(trip, "B", 2), row(trip, "A", 3)]);
+        }
+        rows.push(row("T4", "C", 1)); // no shape
+        let records = records_with(vec![], vec![], vec![], rows);
+        let trip_shape = HashMap::from([("T1", 7), ("T2", 3), ("T3", 7)]);
+        let idx = StopTimesIndex::build(&records, &trip_shape, &records.stop_times_index);
+        assert_eq!(idx.stop_shapes.get("A"), Some(&vec![3, 7]));
+        assert_eq!(idx.stop_shapes.get("B"), Some(&vec![3, 7]));
+        assert_eq!(idx.stop_shapes.get("C"), None);
+    }
+
+    #[test]
+    fn sd_trips_resolves_a_repeated_trip_id_field_by_field() {
+        // The last record wins, but an empty headsign/shape or an unknown route type must not
+        // erase an earlier value (the six separate maps this replaced behaved that way).
+        let records = records_with(
+            vec![],
+            vec![],
+            vec![trip_hs("T", "R1", "Merkez"), trip_sh("T", "R2", "S1"), trip("T", "R9")],
+            vec![],
+        );
+        let sd = SdTrips::build(&records, &HashMap::from([("R1", 3), ("R2", 0)]));
+        assert_eq!(sd.route("T"), Some("R9"));
+        assert_eq!(sd.headsign("T"), Some("Merkez"));
+        let shape = sd.shape_idx("T").map(|i| records.trip_interns.shape_ids[i as usize].as_str());
+        assert_eq!(shape, Some("S1"));
+        assert_eq!(sd.route_type("T"), Some(0));
+        assert_eq!(sd.typed_len(), 1);
+        assert!(sd.contains("T") && !sd.contains("X"));
+        assert_eq!((sd.route("X"), sd.shape_idx("X"), sd.service("X")), (None, None, None));
+    }
+
+    #[test]
+    fn shp_016_stays_silent_for_a_forward_trip_on_the_middle_of_a_long_shape() {
+        // mdb-3716 (GB rail): Preston → Crewe runs on a Carstairs → Rugby shape; the first stop
+        // projects past the shape's midpoint, but the last stop lies further along it — the trip
+        // runs WITH the shape, so the shape is not reversed.
+        let mut shape_ti = ShapeInternTable::new();
+        use crate::k2::shapes::ShapePointRecord;
+        // Shape heading east 29.0 → 29.4; stops at 29.25 → 29.35 (both in the second half).
+        let mut records = records_with(
+            vec![stop("A", 41.0, 29.25), stop("B", 41.0, 29.35)],
+            vec![route("R1", 3)],
+            vec![trip_sh("T1", "R1", "S1")],
+            vec![
+                stoptime("T1", 1, "A", (8, 0, 0), (8, 0, 0), 2),
+                stoptime("T1", 2, "B", (8, 10, 0), (8, 10, 0), 3),
+            ],
+        );
+        records.shapes = (0..=8)
+            .map(|i| {
+                ShapePointRecord::new(
+                    shape_ti.intern("S1"),
+                    Some(41.0),
+                    Some(29.0 + 0.05 * f64::from(i)),
+                    Some(i + 1),
+                    None,
+                    i + 2,
+                )
+            })
+            .collect();
+        records.shape_interns = shape_ti.clone();
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        assert!(
+            !result.notices.iter().any(|n| n.rule_id == "SHP_016"),
+            "uzun shape'in ortasında ileri giden sefer → SHP_016 olmamalı"
         );
     }
 
@@ -17637,7 +22352,7 @@ mod tests {
                 None,
                 6,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -17683,7 +22398,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -17724,6 +22439,85 @@ mod tests {
     }
 
     #[test]
+    fn shp_024_reports_a_stop_once_per_shape_in_trip_order() {
+        use crate::k2::shapes::ShapePointRecord;
+        use crate::k2::stop_times::StopTimeRecord;
+        // A lies 11 km off the place its distance points to, on two shapes.
+        let trips = vec![
+            trip_sh("T1", "R1", "S2"),
+            trip_sh("T2", "R1", "S1"),
+            trip_sh("T3", "R1", "S2"),
+            trip_sh("T4", "R1", "S1"),
+        ];
+        let mut rows = Vec::new();
+        for trip in ["T1", "T2", "T3", "T4"] {
+            for (seq, stop, dist) in [(1, "B", 0.0), (2, "A", 5.0), (3, "C", 10.0)] {
+                rows.push(StopTimeRecord {
+                    trip_id: trip.into(),
+                    stop_id: stop.into(),
+                    stop_sequence: Some(seq),
+                    shape_dist_traveled: Some(dist),
+                    ..Default::default()
+                });
+            }
+        }
+        let stops = vec![stop("A", 41.1, 29.05), stop("B", 41.0, 29.0), stop("C", 41.0, 29.1)];
+        let mut records = records_with(stops, vec![route("R1", 3)], trips, rows);
+        records.shape_interns = ShapeInternTable::new();
+        let mut points = Vec::new();
+        for shape in ["S1", "S2"] {
+            let shape = records.shape_interns.intern(shape);
+            // Not in sequence order in the file.
+            for (seq, lon, dist) in [(2, 29.1, 10.0), (1, 29.0, 0.0)] {
+                let line = points.len() as u32 + 2;
+                points.push(ShapePointRecord::new(shape, Some(41.0), Some(lon), Some(seq), Some(dist), line));
+            }
+        }
+        records.shapes = points.into();
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        let found: Vec<String> = result
+            .notices
+            .iter()
+            .filter(|n| n.rule_id == "SHP_024")
+            .map(|n| {
+                let d = n.details.as_ref().unwrap();
+                let get = |key: &str| d.get(key).unwrap().to_string();
+                format!("{} {} {} {}", n.entity_id.as_deref().unwrap(), get("shape_id"), get("trip_id"), get("implied_lon"))
+            })
+            .collect();
+        assert_eq!(found, ["A S2 T1 29.050000", "A S1 T2 29.050000"]);
+    }
+
+    #[test]
+    fn shp_023_028_029_ignore_points_without_a_shape_id() {
+        use crate::k2::shapes::ShapePointRecord;
+        let mut records = records_with(vec![], vec![], vec![], vec![]);
+        records.shape_interns = ShapeInternTable::new();
+        let shape = records.shape_interns.intern("S1");
+        // Per shape: a repeated point (SHP_023), a move under 1.1 m (SHP_029), a real move (SHP_028).
+        // Index 0 is the empty shape_id.
+        let mut points = Vec::new();
+        for shape in [0, shape] {
+            for (i, lat) in [41.0, 41.0, 41.000005, 41.1].into_iter().enumerate() {
+                let line = points.len() as u32 + 2;
+                let seq = Some(i as u32 + 1);
+                points.push(ShapePointRecord::new(shape, Some(lat), Some(29.0), seq, Some(5.0), line));
+            }
+        }
+        records.shapes = points.into();
+        let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
+        for rule in ["SHP_023", "SHP_028", "SHP_029"] {
+            let shapes: Vec<Option<&str>> = result
+                .notices
+                .iter()
+                .filter(|n| n.rule_id == rule)
+                .map(|n| n.entity_id.as_deref())
+                .collect();
+            assert_eq!(shapes, [Some("S1")], "{rule}");
+        }
+    }
+
+    #[test]
     fn equal_dist_diff_coords_produces_shp_028() {
         let mut shape_ti = ShapeInternTable::new();
         use crate::k2::shapes::ShapePointRecord;
@@ -17755,7 +22549,7 @@ mod tests {
                 Some(100.0),
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let ids: Vec<&str> = result.notices.iter().map(|n| n.rule_id.as_str()).collect();
@@ -17814,7 +22608,7 @@ mod tests {
                 Some(100.0),
                 4,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let ids: Vec<&str> = result.notices.iter().map(|n| n.rule_id.as_str()).collect();
@@ -17871,7 +22665,7 @@ mod tests {
                 Some(100.0),
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let ids: Vec<&str> = result.notices.iter().map(|n| n.rule_id.as_str()).collect();
@@ -18103,7 +22897,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18151,7 +22945,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18192,7 +22986,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18239,7 +23033,7 @@ mod tests {
                 None,
                 3,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let trip = result
@@ -18298,7 +23092,7 @@ mod tests {
                 None,
                 4,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         let n017 = result
@@ -18361,13 +23155,75 @@ mod tests {
         assert_eq!(reps, vec![Some("T1")]);
     }
 
+    fn shp017_run(shape: &[(f64, f64)], stops: &[(&str, f64, f64)], route_type: u32) -> bool {
+        use crate::k2::shapes::ShapePointRecord;
+        let mut shape_ti = ShapeInternTable::new();
+        let mut records = records_with(
+            stops.iter().map(|&(id, la, lo)| stop(id, la, lo)).collect(),
+            vec![route("R1", route_type)],
+            vec![trip_sh("T1", "R1", "S1")],
+            stops
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, _, _))| {
+                    let m = 10 * i as u32;
+                    stoptime("T1", i as u32 + 1, id, (8, m, 0), (8, m, 0), i as u64 + 2)
+                })
+                .collect(),
+        );
+        records.shapes = shape
+            .iter()
+            .enumerate()
+            .map(|(i, &(la, lo))| {
+                ShapePointRecord::new(
+                    shape_ti.intern("S1"),
+                    Some(la),
+                    Some(lo),
+                    Some(i as u32 + 1),
+                    None,
+                    i as u32 + 2,
+                )
+            })
+            .collect();
+        records.shape_interns = shape_ti.clone();
+        analyze(&records, &empty_derived(), &default_config(), 20260514)
+            .notices
+            .iter()
+            .any(|n| n.rule_id == "SHP_017")
+    }
+
     #[test]
-    fn backtrack_that_recovers_no_shp_017() {
+    fn shp_017_matches_a_corridor_driven_out_and_back() {
+        // East 29.00 → 29.10, then back west on the same road to 29.03. C (29.05) is on the
+        // way back: behind B by its nearest position, but in order on the second pass.
+        let shape = [(41.0, 29.00), (41.0, 29.10), (41.0, 29.03)];
+        let stops = [("A", 41.0, 29.02), ("B", 41.0, 29.08), ("C", 41.0, 29.05)];
+        assert!(
+            !shp017_run(&shape, &stops, 3),
+            "the return pass is a valid forward position"
+        );
+        // Same road, but the shape ends at 29.10: C has no forward position → out of order.
+        assert!(shp017_run(&[(41.0, 29.00), (41.0, 29.10)], &stops, 3));
+    }
+
+    #[test]
+    fn shp_017_skips_a_stop_far_from_the_shape_and_widens_the_radius_for_rail() {
+        // C is behind B but 220 m off the shape: a location problem (SHP_012), not order.
+        let shape = [(41.0, 29.00), (41.0, 29.10)];
+        let far = [("A", 41.0, 29.02), ("B", 41.0, 29.08), ("C", 41.002, 29.05)];
+        assert!(!shp017_run(&shape, &far, 3));
+        // On rail the radius is 400 m, so C is matched and found out of order.
+        assert!(shp017_run(&shape, &far, 2));
+    }
+
+    #[test]
+    fn a_stop_behind_on_a_straight_shape_is_shp_017_even_if_later_stops_go_on() {
         let mut shape_ti = ShapeInternTable::new();
         use crate::k2::shapes::ShapePointRecord;
         // Backtrack recovery filter (#17): straight eastbound shape 29.00 → 29.10 (lat 41.0).
         // stop_times: A(29.00) → B(29.03) → C(29.015: B'nin ~1.3km gerisi, >500m tolerans) → D(29.05).
-        // C jumps backward, BUT D exceeds the previous maximum (B) within 3 stops → recovery → NO SHP_017.
+        // C is behind B on a straight shape (no loop, no second pass): no forward position exists for C,
+        // so it is out of order; the old "recovers within 3 stops" filter hid this (2026-11-19).
         let mut records = records_with(
             vec![
                 stop("A", 41.0, 29.00),
@@ -18409,11 +23265,13 @@ mod tests {
                 None,
                 4,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
-        assert!(!result.notices.iter().any(|n| n.rule_id == "SHP_017"),
-            "geri sıçrayıp 3 durak içinde toparlanan trip SHP_017 üretmemeli (backtrack kurtarma filtresi)");
+        assert!(
+            result.notices.iter().any(|n| n.rule_id == "SHP_017"),
+            "C is behind B on a straight shape: out of order even if D is further on"
+        );
     }
 
     // ── STP_029: stop far from parent_station ────────────────────────────────
@@ -18845,7 +23703,7 @@ mod tests {
                 None,
                 5,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18910,7 +23768,7 @@ mod tests {
                 None,
                 5,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18962,7 +23820,7 @@ mod tests {
                 None,
                 4,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -18972,6 +23830,85 @@ mod tests {
     }
 
     // ── DQ_018: all-caps text field ─────────────────────────────────────────
+
+    fn dq018_for(count: usize) -> Vec<Notice> {
+        let stops = (0..count)
+            .map(|i| {
+                let mut s = stop(&format!("S{i}"), 41.0 + i as f64 * 0.001, 29.0);
+                s.stop_name = Some(if i % 2 == 0 {
+                    "MERKEZ DURAK".into()
+                } else {
+                    "OTOGAR PERONU".into()
+                });
+                s
+            })
+            .collect();
+        let records = records_with(stops, vec![route("R1", 3)], vec![trip("T1", "R1")], vec![]);
+        analyze(&records, &empty_derived(), &default_config(), 20260514)
+            .notices
+            .into_iter()
+            .filter(|n| n.rule_id == "DQ_018")
+            .collect()
+    }
+
+    #[test]
+    fn dq_019_summarises_a_field_above_50_values_and_keeps_smaller_ones() {
+        let lower = |count: usize| -> Vec<Notice> {
+            let stops = (0..count)
+                .map(|i| {
+                    let mut s = stop(&format!("S{i}"), 41.0 + i as f64 * 0.001, 29.0);
+                    s.stop_name = Some("merkez durak".into());
+                    s
+                })
+                .collect();
+            let records = records_with(stops, vec![route("R1", 3)], vec![trip("T1", "R1")], vec![]);
+            analyze(&records, &empty_derived(), &default_config(), 20260514)
+                .notices
+                .into_iter()
+                .filter(|n| n.rule_id == "DQ_019")
+                .collect()
+        };
+        assert_eq!(lower(50).len(), 50);
+        let over = lower(51);
+        assert_eq!(over.len(), 1);
+        let d = over[0].details.as_ref().unwrap();
+        assert_eq!(over[0].entity_id.as_deref(), Some("stops.txt:stop_name"));
+        assert_eq!(d.get("instance_count").map(String::as_str), Some("51"));
+        assert_eq!(
+            d.get("message_variant").map(String::as_str),
+            Some("summary")
+        );
+        assert!(
+            over[0].message.contains("are all lower case"),
+            "{}",
+            over[0].message
+        );
+    }
+
+    #[test]
+    fn dq_018_summarises_a_field_above_50_values_and_keeps_smaller_ones() {
+        let at = dq018_for(50);
+        assert_eq!(at.len(), 50, "50 values stay separate");
+        assert!(at.iter().all(|n| n.entity_type == EntityType::Stop));
+
+        let over = dq018_for(51);
+        assert_eq!(over.len(), 1, "51 values become one summary: {over:?}");
+        let n = &over[0];
+        let d = n.details.as_ref().unwrap();
+        assert_eq!(n.entity_type, EntityType::File);
+        assert_eq!(n.entity_id.as_deref(), Some("stops.txt:stop_name"));
+        assert_eq!(n.observed_value.as_deref(), Some("51"));
+        assert_eq!(d.get("affected_records").map(String::as_str), Some("51"));
+        assert_eq!(d.get("distinct_values").map(String::as_str), Some("2"));
+        assert_eq!(
+            d.get("example_values").map(String::as_str),
+            Some("MERKEZ DURAK | OTOGAR PERONU")
+        );
+        assert_eq!(
+            d.get("example_ids").map(String::as_str),
+            Some("S0, S1, S2, S3, S4, S5, S6, S7, S8, S9")
+        );
+    }
 
     #[test]
     fn all_caps_stop_name_produces_dq_018() {
@@ -19115,7 +24052,7 @@ mod tests {
                 None,
                 5,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -19168,7 +24105,7 @@ mod tests {
                 None,
                 4,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = analyze(&records, &empty_derived(), &default_config(), 20260514);
         assert!(
@@ -19246,6 +24183,42 @@ mod tests {
             result.notices.iter().any(|n| n.rule_id == "VAT_001"),
             "VAT_001 olmalı"
         );
+    }
+
+    #[test]
+    fn vat_001_pairs_follow_route_id_order() {
+        let ids: Vec<String> = (1..=8).map(|r| format!("R{r}")).collect();
+        let r = crate::k2::EntityRecords {
+            stops: (1..=6)
+                .map(|i| stop(&format!("S{i}"), 41.0 + i as f64 * 0.01, 29.0))
+                .collect(),
+            routes: ids.iter().map(|id| route(id, 3)).collect(),
+            trips: ids.iter().map(|id| trip(&format!("T{id}"), id)).collect(),
+            trip_interns: take_ti(),
+            stop_times: ids
+                .iter()
+                .flat_map(|id| {
+                    (1..=6).map(move |i| {
+                        stoptime(&format!("T{id}"), i, &format!("S{i}"), (8, i, 0), (8, i, 0), 2)
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let result = analyze(&r, &empty_derived(), &default_config(), 20260514);
+        let pairs: Vec<String> = result
+            .notices
+            .iter()
+            .filter(|n| n.rule_id == "VAT_001")
+            .map(|n| n.details.as_ref().unwrap().get("routes").unwrap().to_string())
+            .collect();
+        let mut expected = Vec::new();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                expected.push(format!("{},{}", ids[i], ids[j]));
+            }
+        }
+        assert_eq!(pairs, expected);
     }
 
     #[test]
@@ -19346,9 +24319,8 @@ mod tests {
     /// (The old code excluded only the location_type=1 station ITSELF, not its children.)
     #[test]
     fn vat_002_skips_child_stops_of_a_modelled_station() {
-        use std::collections::HashMap as StdMap;
         let mut platform = stop("P1", 41.0, 29.0);
-        let mut row: StdMap<String, String> = StdMap::new();
+        let mut row = crate::k2::common::RowMap::default();
         row.insert("parent_station".to_string(), "GAR".to_string());
         platform.row = row;
         let mut sts: Vec<_> = (1..=4)
@@ -19454,7 +24426,7 @@ mod tests {
 
     // ── WP-C: date-expansion collapse ──────────────────────────────────────
     //
-    // Some producers (the TCDD pattern) write the same timetable as a separate trip_id
+    // Some producers (one trip_id per service day) write the same timetable as a separate trip_id
     // for every operating day. These duplicates inflate the report and distort MAD.
 
     /// If the same timetable spans 10 dates, emit ONE notice, not 10; the message says how
@@ -19524,7 +24496,7 @@ mod tests {
             "kopya sayısı details'ta taşınmalı"
         );
         assert!(
-            n.message.contains("10 sefer kaydında tekrarlanıyor"),
+            n.message.contains("repeats in 10 trip records"),
             "mesaj kaç kaydı ilgilendirdiğini söylemeli: {}",
             n.message
         );
@@ -19791,6 +24763,121 @@ mod tests {
         );
     }
 
+    /// VAT_003 scenario feed: each scenario is its own route and stop pair (its own pattern);
+    /// `trips` are (departure seconds, duration minutes). Returns flagged trip ids per scenario.
+    fn vat003_flags(scenarios: &[(&str, Vec<(u32, u32)>)]) -> std::collections::HashMap<String, usize> {
+        let mut trips_vec = Vec::new();
+        let mut sts = Vec::new();
+        let mut stops = Vec::new();
+        let mut routes = Vec::new();
+        for (k, (name, trips)) in scenarios.iter().enumerate() {
+            routes.push(route(name, 3));
+            let (a, b) = (format!("{name}_A"), format!("{name}_B"));
+            stops.push(stop(&a, 41.0 + k as f64 * 0.05, 29.0));
+            stops.push(stop(&b, 41.0 + k as f64 * 0.05, 29.1));
+            for (i, &(dep, min)) in trips.iter().enumerate() {
+                let tid = format!("{name}#{i:02}");
+                trips_vec.push(trip(&tid, name));
+                let arr = dep + min * 60;
+                let hms = |x: u32| (x / 3600, x % 3600 / 60, x % 60);
+                sts.push(stoptime(&tid, 1, &a, hms(dep), hms(dep), 2));
+                sts.push(stoptime(&tid, 2, &b, hms(arr), hms(arr), 3));
+            }
+        }
+        let r = crate::k2::EntityRecords {
+            stops,
+            routes,
+            trips: trips_vec,
+            trip_interns: take_ti(),
+            stop_times: sts,
+            ..Default::default()
+        };
+        let result = analyze(&r, &empty_derived(), &default_config(), 20260514);
+        let mut out = std::collections::HashMap::new();
+        for n in result.notices.iter().filter(|n| n.rule_id == "VAT_003") {
+            let id = n.entity_id.as_deref().unwrap_or_default();
+            *out.entry(id.split('#').next().unwrap_or_default().to_string()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    /// 06:00–21:30 every 30 min (32 schedules), durations from `f(departure)`.
+    fn vat003_day(f: impl Fn(u32) -> u32) -> Vec<(u32, u32)> {
+        (0..32).map(|i| 6 * 3600 + i * 1800).map(|d| (d, f(d))).collect()
+    }
+
+    fn vat003_with(mut v: Vec<(u32, u32)>, at: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        for &(dep, min) in at {
+            if let Some(x) = v.iter_mut().find(|x| x.0 == dep) {
+                x.1 = min;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn vat_003_planned_variants_are_quiet_and_single_errors_are_found() {
+        // Scenario set from the 2026-11-20 experiment (local reference + planned-variant
+        // support). H(h, m) = seconds.
+        let h = |hh: u32, mm: u32| hh * 3600 + mm * 60;
+        let drift = |d: u32| if d < h(12, 0) { 45 } else if d < h(15, 0) { 50 } else { 60 };
+        let flat = |_: u32| 45;
+        let scenarios = vec![
+            // Planned structure: nothing to report.
+            ("ALT", vat003_day(|d| if (d / 1800) % 2 == 0 { 47 } else { 53 })),
+            ("DRIFT", vat003_day(drift)),
+            ("STEP", vat003_day(|d| if d < h(13, 0) { 45 } else { 65 })),
+            // The screenshot case: a band median of 53 against neighbours that all run 45.
+            ("NEIGHBOURS", vat003_day(|d| if d < h(13, 0) { 45 } else if d < h(16, 0) { 60 } else { 53 })),
+            // Single errors: found.
+            ("P10", vat003_with(vat003_day(flat), &[(h(11, 0), 55)])),
+            ("M30", vat003_with(vat003_day(flat), &[(h(11, 0), 15)])),
+            ("DRIFT_ERR", vat003_with(vat003_day(drift), &[(h(13, 0), 70)])),
+            ("COPY2", vat003_with(vat003_day(flat), &[(h(11, 0), 75), (h(11, 30), 75)])),
+            ("SPARSE", vec![(h(8, 0), 45), (h(10, 0), 45), (h(12, 0), 65), (h(14, 0), 45), (h(16, 0), 45), (h(18, 0), 45)]),
+        ];
+        let got = vat003_flags(&scenarios);
+        let n = |k: &str| got.get(k).copied().unwrap_or(0);
+        for quiet in ["ALT", "DRIFT", "STEP", "NEIGHBOURS"] {
+            assert_eq!(n(quiet), 0, "{quiet}: planned structure must not be flagged ({got:?})");
+        }
+        for (k, want) in [("P10", 1), ("M30", 1), ("DRIFT_ERR", 1), ("COPY2", 2), ("SPARSE", 1)] {
+            assert_eq!(n(k), want, "{k}: single errors must be found ({got:?})");
+        }
+    }
+
+    #[test]
+    fn vat_003_after_midnight_departures_are_compared_with_night_trips() {
+        // Issue #26 with the local reference: 24:15 is 00:15 on the clock, so its neighbours are
+        // the 01:00–02:30 night trips (20–38 min), not the 20:00–21:30 evening ones (50–68 min).
+        // Durations step by 2 min so no duration has support and only the reference decides;
+        // compared on the service-day line the owl trips would be "~46 min short".
+        let h = |hh: u32, mm: u32| hh * 3600 + mm * 60;
+        let night = (0..10u32).map(|i| (h(1, 10 * i), 20 + 2 * i));
+        let evening = (0..10u32).map(|i| (h(20, 10 * i), 50 + 2 * i));
+        let owl = [(h(24, 15), 17), (h(24, 45), 15)];
+        let all: Vec<(u32, u32)> = night.chain(evening).chain(owl).collect();
+        let got = vat003_flags(&[("OWL", all)]);
+        assert_eq!(got.get("OWL").copied().unwrap_or(0), 0, "owl trips are normal night trips ({got:?})");
+    }
+
+    #[test]
+    fn vat_003_duration_of_another_profile_is_a_known_limit() {
+        // Documented limits (rule card): a wrong duration that ≥3 schedules share, or that equals
+        // another legitimate profile's duration, counts as a planned variant and is not reported.
+        // Only the total trip duration is seen, so these cannot be told apart from real variants.
+        let h = |hh: u32, mm: u32| hh * 3600 + mm * 60;
+        let flat = |_: u32| 45;
+        let profile = |d: u32| if d < h(9, 0) || d >= h(18, 0) { 45 } else { 60 };
+        let scenarios = vec![
+            ("COPY3", vat003_with(vat003_day(flat), &[(h(11, 0), 75), (h(11, 30), 75), (h(12, 0), 75)])),
+            ("COLLIDE", vat003_with(vat003_day(profile), &[(h(13, 0), 45)])),
+        ];
+        let got = vat003_flags(&scenarios);
+        assert_eq!(got.get("COPY3").copied().unwrap_or(0), 0, "{got:?}");
+        assert_eq!(got.get("COLLIDE").copied().unwrap_or(0), 0, "{got:?}");
+    }
+
     #[test]
     fn vat_003_owl_trips_banded_by_clock_time_not_service_day() {
         // Issue #26: trips crossing midnight (owl trips) are encoded as 24:xx+ in service-day
@@ -19847,10 +24934,13 @@ mod tests {
                 3,
             ));
         }
-        // Owl event: 24:35 departure, 40 minutes — ABNORMAL for the night band.
+        // Owl event: 24:35 departure, 60 minutes — ABNORMAL for the night trips. (It was 40
+        // minutes before the local-reference rewrite; 40 is the evening schedules' duration, so
+        // the planned-variant support now treats it as a known profile: that collision is the
+        // rule's documented limit, see `vat_003_duration_of_another_profile_is_a_known_limit`.)
         trips_vec.push(trip("WINC", "R1"));
         sts.push(stoptime("WINC", 1, "A", (24, 35, 0), (24, 35, 0), 2));
-        sts.push(stoptime("WINC", 2, "B", (25, 15, 0), (25, 15, 0), 3));
+        sts.push(stoptime("WINC", 2, "B", (25, 35, 0), (25, 35, 0), 3));
         let r = crate::k2::EntityRecords {
             stops: vec![stop("A", 41.0, 29.0), stop("B", 41.1, 29.1)],
             routes: vec![route("R1", 3)],
@@ -20362,6 +25452,9 @@ mod tests {
     fn fin_019_uses_separate_configurable_feed_info_horizon() {
         let cases = [
             ("3 days", (2026, 5, 17), true),
+            ("6 days", (2026, 5, 20), true),
+            // Exactly 7 days: the end date is inclusive, the next 7 days are covered.
+            ("7 days", (2026, 5, 21), false),
             ("10 days", (2026, 5, 24), false),
             ("29 days", (2026, 6, 12), false),
             ("31 days", (2026, 6, 14), false),
@@ -20386,6 +25479,7 @@ mod tests {
         for (label, end, expected) in [
             ("10 days", (2026, 5, 24), true),
             ("29 days", (2026, 6, 12), true),
+            ("30 days", (2026, 6, 13), false),
             ("31 days", (2026, 6, 14), false),
         ] {
             let records = records_with_feed_end(Some(end));

@@ -2,7 +2,7 @@
 
 🇹🇷 [Türkçe](RULES.md) · 🇬🇧 [English](RULES.en.md) · 🇯🇵 [日本語](RULES.ja.md) · 🇫🇷 **Français**
 
-619 règles, 38 groupes. Chaque règle est identifiée par un ID unique, un niveau de gravité et une classe.
+657 règles, 39 groupes. Chaque règle est identifiée par un ID unique, un niveau de gravité et une classe.
 Niveaux de gravité : **CRITIQUE** (bloquant pour la publication) · **ÉLEVÉE** · **MOYENNE** · **FAIBLE** · **INFO**
 Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · **Quality** (qualité GTFS) · **Analytics** (analytique GTFS)
 
@@ -46,6 +46,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | ARC_034 | Ligne d’en-tête répétée comme enregistrement de données | ÉLEVÉE | Spec |
 | ARC_035 | Fichier obligatoire vide | CRITIQUE | Spec |
 | ARC_036 | En-tête de flux ZIP en contradiction avec le répertoire central | FAIBLE | Quality |
+| ARC_038 | Même nom de fichier plusieurs fois dans le ZIP | MOYENNE | Quality |
 | ARC_037 | Caractère non ASCII dans un champ d’identifiant | FAIBLE | Quality |
 
 ## BKR — Règles de réservation
@@ -98,6 +99,8 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | AGN_016 | agency_phone suspect ou factice | INFO | Quality |
 | AGN_017 | agency_lang incohérent entre agences | FAIBLE | Interop |
 | AGN_018 | agency_id vide dans un flux à agence unique | INFO | Quality |
+| AGN_019 | agency_timezone éloigné de l’emplacement des arrêts | FAIBLE | Quality |
+| AGN_020 | agency_phone contient du texte en plus du numéro | FAIBLE | Spec |
 
 ## STP — Arrêts
 
@@ -121,7 +124,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | STP_016 | Deux arrêts aux coordonnées identiques | MOYENNE | Quality |
 | STP_017 | Deux arrêts trop proches l’un de l’autre | FAIBLE | Quality |
 | STP_018 | Aucun arrêt trouvé | CRITIQUE | Spec |
-| STP_019 | stop_name trop long | FAIBLE | Quality |
+| STP_019 | stop_name trop long | INFO | Quality |
 | STP_020 | Arrêt sans aucune course | MOYENNE | Analytics |
 | STP_021 | Le parent de la zone d’embarquement n’est pas un quai | ÉLEVÉE | Quality |
 | STP_022 | stop_code manquant | MOYENNE | Quality |
@@ -137,15 +140,49 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | STP_034 | stop_url identique à l’URL de l’agence | FAIBLE | Quality |
 | STP_035 | stop_url identique à l’URL de la ligne | FAIBLE | Quality |
 | STP_036 | La station possède un parent_station (invalide) | FAIBLE | Spec |
-| STP_037 | Certains arrêts n’indiquent pas l’accessibilité en fauteuil roulant | MOYENNE | Quality |
+| STP_037 | Certains arrêts n’indiquent pas l’accessibilité en fauteuil roulant | INFO | Quality |
 | STP_038 | Aucun arrêt n’indique l’accessibilité en fauteuil roulant | INFO | Quality |
 | STP_039 | stop_code en double | FAIBLE | Quality |
 | STP_040 | Le nom de l’arrêt contient un mot redondant (arrêt ou station) | FAIBLE | Quality |
 | STP_044 | platform_code contient un mot redondant (quai ou voie) | FAIBLE | Quality |
 | STP_045 | platform_code sans parent_station | INFO | Quality |
+| STP_046 | Arrêt sans parent_station juste à côté d’une station | FAIBLE | Quality |
+| STP_047 | Deux enregistrements de station pour le même lieu | FAIBLE | Quality |
+| STP_049 | Fuseau horaire d’arrêt ignoré (hérite d’un autre fuseau de la station) | FAIBLE | Quality |
+| STP_050 | Passage à l’arrêt sans montée ni descente | INFO | Quality |
 | STP_041 | Le nom de l’arrêt enfant ne reprend pas celui de la station parente | FAIBLE | Quality |
 | STP_042 | stop_url invalide | FAIBLE | Spec |
 | STP_043 | stop_access utilisé dans un contexte interdit | MOYENNE | Spec |
+
+## CAL — Calendrier
+
+| Règle | Titre | Gravité | Classe |
+|---|---|---|---|
+| CAL_026 | La période de validité du flux dépasse la fenêtre de service | INFO | Quality |
+| CAL_001 | service_id en double | CRITIQUE | Spec |
+| CAL_002 | Valeur invalide dans un champ de jour du calendrier | CRITIQUE | Spec |
+| CAL_003 | start_date invalide | CRITIQUE | Spec |
+| CAL_004 | end_date invalide | CRITIQUE | Spec |
+| CAL_005 | start_date postérieure à end_date | CRITIQUE | Interop |
+| CAL_006 | Tous les jours de la grille hebdomadaire sont désactivés | INFO | Quality |
+| CAL_007 | Interruption dans la période de service | INFO | Analytics |
+| CAL_008 | Le service expire prochainement | INFO | Analytics |
+| CAL_009 | Tous les services du jeu de données ont expiré | INFO | Analytics |
+| CAL_010 | Le service compte trop peu de jours actifs | MOYENNE | Analytics |
+| CAL_011 | Service inutilisé | FAIBLE | Quality |
+| CAL_012 | Interruption de service dans un futur proche | INFO | Analytics |
+| CAL_013 | Période de service expirée | INFO | Analytics |
+| CAL_014 | Dates de service hors de la plage de validité de feed_info | INFO | Interop |
+| CAL_015 | Toutes les dates du calendrier sont futures (aucune course active aujourd’hui) | INFO | Analytics |
+| CAL_016 | Le service s’étend jusqu’à une date très lointaine | INFO | Quality |
+| CAL_017 | Le calendrier n’a pas encore commencé (toutes les dates actives sont futures) | INFO | Analytics |
+| CAL_018 | Le service n’a aucun jour de semaine actif (tous les jours à 0, aucun remplacé par calendar_dates) | INFO | Quality |
+| CAL_020 | La fenêtre de validité du jeu de données dépasse 5 ans | INFO | Quality |
+| CAL_021 | Actif aujourd’hui mais aucun service dans les jours à venir | INFO | Analytics |
+| CAL_022 | service_id manquant | CRITIQUE | Spec |
+| CAL_023 | end_date du calendrier très lointaine (suspect) | MOYENNE | Quality |
+| CAL_024 | Calendrier inactif dans les 7 prochains jours | INFO | Analytics |
+| CAL_025 | Champ de jour du calendrier vide | CRITIQUE | Spec |
 
 ## RTS — Lignes
 
@@ -160,7 +197,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | RTS_007 | route_text_color n’est pas une couleur hexadécimale valide | MOYENNE | Spec |
 | RTS_008 | Contraste insuffisant entre la couleur de la ligne et celle du texte | MOYENNE | Quality |
 | RTS_010 | route_short_name trop long | FAIBLE | Quality |
-| RTS_011 | route_long_name trop long | FAIBLE | Quality |
+| RTS_011 | route_long_name trop long | INFO | Quality |
 | RTS_012 | Ligne sans aucune course | MOYENNE | Quality |
 | RTS_013 | continuous_pickup invalide | FAIBLE | Spec |
 | RTS_016 | Ligne sans aucun jour de service actif | FAIBLE | Quality |
@@ -206,11 +243,12 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | TRP_024 | Type de ligne incohérent au sein de l’enchaînement | FAIBLE | Quality |
 | TRP_025 | Forte proportion de courses sans information d’accessibilité en fauteuil roulant | INFO | Quality |
 | TRP_026 | Course dont l’ensemble des dates actives est vide | MOYENNE | Analytics |
-| TRP_028 | Certaines courses n’indiquent pas l’accessibilité en fauteuil roulant | MOYENNE | Quality |
+| TRP_028 | Certaines courses n’indiquent pas l’accessibilité en fauteuil roulant | INFO | Quality |
 | TRP_029 | Aucune course n’indique l’accessibilité en fauteuil roulant | INFO | Quality |
 | TRP_031 | route_id manquant | CRITIQUE | Spec |
 | TRP_034 | Le champ safe_duration n’est pas un nombre | MOYENNE | Spec |
 | TRP_035 | trips.txt contient un service_id vide | CRITIQUE | Spec |
+| TRP_036 | Courses en double (même jour, arrêts et horaires) | FAIBLE | Quality |
 
 ## STM — Horaires d’arrêt
 
@@ -236,7 +274,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | STM_020 | Temps de parcours nul (distance > 200 m) | ÉLEVÉE | Quality |
 | STM_021 | Distance entre arrêts nulle ou négative | INFO | Analytics |
 | STM_022 | timepoint invalide | MOYENNE | Spec |
-| STM_024 | Incohérence d’unité pour shape_dist_traveled | INFO | Quality |
+| STM_024 | Incohérence d’unité pour shape_dist_traveled | MOYENNE | Spec |
 | STM_025 | Durée de segment très courte | INFO | Analytics |
 | STM_026 | Distance excessive entre deux arrêts | INFO | Analytics |
 | STM_028 | Durée de course trop longue | ÉLEVÉE | Analytics |
@@ -254,7 +292,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | STM_060 | Zone, fenêtre et prise en charge/dépose se chevauchent simultanément au sein d’une course | ÉLEVÉE | Spec |
 | STM_061 | Vitesse impossible entre des arrêts éloignés non consécutifs | ÉLEVÉE | Interop |
 | STM_059 | booking_rule_id recommandé lorsque pickup_type/drop_off_type=2 | FAIBLE | Quality |
-| STM_041 | stop_id et location_id/group_id ne peuvent pas être utilisés ensemble | ÉLEVÉE | Spec |
+| STM_041 | Plusieurs champs parmi stop_id, location_id et location_group_id | ÉLEVÉE | Spec |
 | STM_042 | stop_headsign contient des caractères non pris en charge par Google Transit | FAIBLE | Interop |
 | STM_043 | Course au nombre d’arrêts extrême (>200) | INFO | Analytics |
 | STM_044 | Le fichier stop_times dépasse 2 000 000 d’enregistrements (avertissement de performance WASM) | INFO | Analytics |
@@ -288,41 +326,12 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | LOC_003 | L’objet Feature n’a pas la propriété obligatoire « id » | CRITIQUE | Spec |
 | LOC_004 | L’anneau du polygone n’est pas fermé | MOYENNE | Spec |
 | LOC_005 | La FeatureCollection ne contient aucun objet Feature | FAIBLE | Quality |
-| LOC_006 | La superficie du polygone dépasse 500 km² | MOYENNE | Quality |
+| LOC_006 | La superficie du polygone dépasse 500 km² | INFO | Quality |
 | LOC_007 | Identifiant « id » d’objet Feature en double dans la FeatureCollection | MOYENNE | Spec |
 | LOC_008 | Membre « type » absent ou différent de « Feature » | MOYENNE | Spec |
 | LOC_009 | Objet « properties » manquant dans l’objet Feature | MOYENNE | Spec |
 | LOC_011 | Polygone invalide : un anneau s’auto-intersecte ou un trou se situe à l’extérieur | ÉLEVÉE | Spec |
 | LOC_010 | Le membre « coordinates » de la géométrie est absent ou n’est pas un tableau — la géométrie de la zone ne peut pas être résolue | CRITIQUE | Spec |
-
-## CAL — Calendrier
-
-| Règle | Titre | Gravité | Classe |
-|---|---|---|---|
-| CAL_001 | service_id en double | CRITIQUE | Spec |
-| CAL_002 | Valeur invalide dans un champ de jour du calendrier | CRITIQUE | Spec |
-| CAL_003 | start_date invalide | CRITIQUE | Spec |
-| CAL_004 | end_date invalide | CRITIQUE | Spec |
-| CAL_005 | start_date postérieure à end_date | CRITIQUE | Interop |
-| CAL_006 | Tous les jours de la grille hebdomadaire sont désactivés | INFO | Quality |
-| CAL_007 | Interruption dans la période de service | INFO | Analytics |
-| CAL_008 | Le service expire prochainement | ÉLEVÉE | Analytics |
-| CAL_009 | Tous les services du jeu de données ont expiré | INFO | Analytics |
-| CAL_010 | Le service compte trop peu de jours actifs | MOYENNE | Analytics |
-| CAL_011 | Service inutilisé | FAIBLE | Quality |
-| CAL_012 | Interruption de service dans un futur proche | INFO | Analytics |
-| CAL_013 | Période de service expirée | INFO | Analytics |
-| CAL_014 | Dates de service hors de la plage de validité de feed_info | INFO | Interop |
-| CAL_015 | Toutes les dates du calendrier sont futures (aucune course active aujourd’hui) | INFO | Analytics |
-| CAL_016 | Le service s’étend jusqu’à une date très lointaine | INFO | Quality |
-| CAL_017 | Le calendrier n’a pas encore commencé (toutes les dates actives sont futures) | INFO | Analytics |
-| CAL_018 | Le service n’a aucun jour de semaine actif (tous les jours à 0, aucun remplacé par calendar_dates) | INFO | Quality |
-| CAL_020 | La fenêtre de validité du jeu de données dépasse 5 ans | FAIBLE | Quality |
-| CAL_021 | Actif aujourd’hui mais aucun service dans les jours à venir | INFO | Analytics |
-| CAL_022 | service_id manquant | CRITIQUE | Spec |
-| CAL_023 | end_date du calendrier très lointaine (suspect) | MOYENNE | Quality |
-| CAL_024 | Calendrier inactif dans les 7 prochains jours | INFO | Analytics |
-| CAL_025 | Champ de jour du calendrier vide | CRITIQUE | Spec |
 
 ## CLD — Dates de calendrier
 
@@ -332,7 +341,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | CLD_002 | Format de date invalide | CRITIQUE | Spec |
 | CLD_003 | exception_type manquant ou invalide | CRITIQUE | Spec |
 | CLD_004 | Un service défini uniquement par calendar_dates n’a aucune date active | ÉLEVÉE | Quality |
-| CLD_005 | Date hors plage | CRITIQUE | Quality |
+| CLD_005 | Date hors plage | INFO | Quality |
 | CLD_006 | Trop de jours d’exception | INFO | Analytics |
 | CLD_007 | Nombre excessif d’exceptions de calendrier | INFO | Analytics |
 
@@ -400,9 +409,9 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | TRF_010 | Temps de correspondance trop long | MOYENNE | Analytics |
 | TRF_011 | Correspondance définie mais distance importante | INFO | Quality |
 | TRF_012 | Enregistrement de correspondance en double | CRITIQUE | Spec |
-| TRF_013 | Type de correspondance incohérent avec le contexte | CRITIQUE | Quality |
+| TRF_013 | Type de correspondance incohérent avec le contexte | CRITIQUE | Spec |
 | TRF_014 | Aucune course pour une correspondance sans changement de véhicule | ÉLEVÉE | Spec |
-| TRF_015 | Correspondance sans changement de véhicule invalide | ÉLEVÉE | Quality |
+| TRF_015 | Correspondance sans changement de véhicule invalide | ÉLEVÉE | Spec |
 | TRF_016 | Conditions de correspondance contradictoires | CRITIQUE | Spec |
 | TRF_017 | Correspondance de course sur la mauvaise ligne | ÉLEVÉE | Spec |
 | TRF_018 | La correspondance de course référence la même course | MOYENNE | Quality |
@@ -575,7 +584,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | PTH_011 | Le cheminement forme une boucle | ÉLEVÉE | Quality |
 | PTH_012 | Aucun cheminement accessible vers la station | ÉLEVÉE | Spec |
 | PTH_013 | Analyse des cheminements accessibles | INFO | Analytics |
-| PTH_014 | Le cheminement franchit la limite de la station | CRITIQUE | Quality |
+| PTH_014 | Le cheminement franchit la limite de la station | MOYENNE | Quality |
 | PTH_015 | Le cheminement mène à un arrêt inatteignable | MOYENNE | Analytics |
 | PTH_016 | Sortie définie comme bidirectionnelle | ÉLEVÉE | Spec |
 | PTH_017 | max_slope n’est pas un nombre | MOYENNE | Spec |
@@ -629,7 +638,7 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | FIN_017 | Le jeu de données expire dans un futur très lointain | INFO | Quality |
 | FIN_018 | feed_contact_email et feed_contact_url tous deux manquants | FAIBLE | Quality |
 | FIN_019 | La validité du jeu de données expire sous 7 jours | FAIBLE | Quality |
-| FIN_020 | Fenêtre de validité du jeu de données inférieure à 7 jours | MOYENNE | Quality |
+| FIN_020 | Fenêtre de validité du jeu de données inférieure à 7 jours | INFO | Quality |
 
 ## TRN — Traductions
 
@@ -651,6 +660,20 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | TRN_017 | Traduction de stop_times sans record_sub_id — l’enregistrement est ambigu | MOYENNE | Spec |
 | TRN_015 | record_id et field_value sont tous deux vides | ÉLEVÉE | Spec |
 | TRN_016 | field_value ne correspond à aucun enregistrement — la traduction n’est jamais appliquée | MOYENNE | Spec |
+
+## LIC — Licences
+
+| Règle | Titre | Gravité | Classe |
+|---|---|---|---|
+| LIC_001 | Licence manquante | CRITIQUE | Spec |
+| LIC_002 | Deux licences indiquées | CRITIQUE | Spec |
+| LIC_003 | Table sous licence inconnue | MOYENNE | Interop |
+| LIC_004 | Table sous licence en double | CRITIQUE | Spec |
+| LIC_005 | Table sous licence absente | INFO | Quality |
+| LIC_006 | Licence du flux absente | INFO | Quality |
+| LIC_007 | Identifiant SPDX absent de la liste | INFO | Quality |
+| LIC_008 | Noms de table en conflit | CRITIQUE | Interop |
+| LIC_009 | URL de licence invalide | CRITIQUE | Spec |
 
 ## ATR — Attributions
 
@@ -816,3 +839,23 @@ Classes : **Spec** (validité GTFS) · **Interop** (interopérabilité GTFS) · 
 | JPN_031 | GTFS-JP : zone_id absent à un arrêt desservi par une tarification zonale | ÉLEVÉE | Interop |
 | JPN_032 | GTFS-JP V3 : agency_id n’a pas le format du numéro d’entreprise | MOYENNE | Interop |
 | JPN_033 | GTFS-JP : espace de noms jp réservé utilisé par un fichier ou champ personnalisé | MOYENNE | Interop |
+| JPN_034 | GTFS-JP : service de semaine les jours fériés | FAIBLE | Quality |
+| JPN_035 | GTFS-JP : jp_trip_desc_symbol sans jp_trip_desc | FAIBLE | Quality |
+| JPN_036 | GTFS-JP : un nom d’arrêt avec plusieurs lectures kana | FAIBLE | Quality |
+| JPN_037 | GTFS-JP : nom d’arrêt anglais traduit au lieu d’être romanisé | FAIBLE | Quality |
+| JPN_038 | GTFS-JP : chiffre de contrôle du 法人番号 erroné | FAIBLE | Quality |
+| JPN_039 | GTFS-JP : coordonnées d’arrêt hors du Japon | FAIBLE | Quality |
+| JPN_040 | GTFS-JP v4 : champ recommandé manquant | INFO | Quality |
+| JPN_041 | GTFS-JP : katakana demi-chasse dans une lecture kana | INFO | Quality |
+| JPN_042 | GTFS-JP v4 : champ inutile au Japon renseigné | INFO | Quality |
+| JPN_043 | GTFS-JP : le flux contient des fichiers GTFS-Flex | INFO | Quality |
+| JPN_044 | GTFS-JP v4 : feed_version sans date | INFO | Quality |
+| JPN_045 | GTFS-JP : numéro de téléphone sans tirets | INFO | Quality |
+| JPN_046 | GTFS-JP : caractères pleine chasse dans platform_code | INFO | Quality |
+| JPN_047 | GTFS-JP : numéro de quai dans le nom d’arrêt | FAIBLE | Quality |
+| JPN_048 | GTFS-JP v4 : traduction anglaise manquante | INFO | Quality |
+| JPN_049 | GTFS-JP : kanji, chiffres ou lettres latines dans une lecture kana | FAIBLE | Quality |
+| JPN_050 | GTFS-JP : numéro de téléphone avec texte ou caractères pleine chasse | FAIBLE | Quality |
+| JPN_051 | GTFS-JP : URL avec caractères non ASCII non encodés | FAIBLE | Quality |
+| JPN_052 | GTFS-JP : route_color et route_text_color non renseignés ensemble | FAIBLE | Quality |
+| JPN_053 | GTFS-JP : tiret au lieu du signe de voyelle longue dans une lecture kana | INFO | Quality |

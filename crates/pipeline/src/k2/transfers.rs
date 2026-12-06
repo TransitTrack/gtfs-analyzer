@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_u32, validate_enum,
-    RowMap,
+    RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -20,14 +20,43 @@ pub struct TransferRecord {
     pub line: u64,
 }
 
+/// Planner context on the row checks (TRF_001/002/004/005): the stops, trips, routes, type
+/// and time written on the transfer row — the same keys K4 adds to its transfer findings.
+/// Only `details` keys are added.
+fn add_transfer_row_context(findings: &mut [gtfs_core::Notice], row: &RowMap) {
+    // GGL_001 is raised in this loop too; another group's finding is left untouched.
+    for finding in findings
+        .iter_mut()
+        .filter(|n| n.rule_id.starts_with("TRF_"))
+    {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for key in [
+            "from_stop_id",
+            "to_stop_id",
+            "from_trip_id",
+            "to_trip_id",
+            "from_route_id",
+            "to_route_id",
+            "transfer_type",
+            "min_transfer_time",
+        ] {
+            if let Some(value) = get_trimmed_field(row, key).filter(|v| !v.is_empty()) {
+                details.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+}
+
 pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let from_stop_id = get_raw_field(&row_map, "from_stop_id")
             .unwrap_or("")
             .to_string();
@@ -53,8 +82,8 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                             Some("transfer_type"),
                             Some(v.to_string()),
                             Some("0–5".to_string()),
-                            format!("transfer_type '{v}' geçersiz."),
-                            "transfer_type'ı geçerli bir GTFS enum değerine ayarlayın (0–5).",
+                            super::common::K2Message::parse_failure(format!("transfer_type '{v}' is invalid.")),
+                            "Set transfer_type to a valid GTFS enum value (0–5).",
                         ));
                     }
                 }
@@ -73,7 +102,7 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                     get_trimmed_field(&row_map, "transfer_type").map(str::to_string),
                     Some("0–5".to_string()),
                     err,
-                    "transfer_type'ı geçerli bir GTFS enum değerine ayarlayın (0–5).",
+                    "Set transfer_type to a valid GTFS enum value (0–5).",
                 ));
                 None
             }
@@ -98,8 +127,8 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                 Some("from_stop_id"),
                 Some(String::new()),
                 None,
-                "from_stop_id zorunludur.".to_string(),
-                "Aktarma kaydına from_stop_id ekleyin.",
+                "from_stop_id is required.".to_string(),
+                "Add from_stop_id to the transfer record.",
             ));
         }
 
@@ -116,8 +145,8 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                 Some("to_stop_id"),
                 Some(String::new()),
                 None,
-                "to_stop_id zorunludur.".to_string(),
-                "Aktarma kaydına to_stop_id ekleyin.",
+                "to_stop_id is required.".to_string(),
+                "Add to_stop_id to the transfer record.",
             ));
         }
 
@@ -137,7 +166,7 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                     get_trimmed_field(&row_map, "min_transfer_time").map(str::to_string),
                     Some(">= 0".to_string()),
                     err,
-                    "min_transfer_time için sıfır veya pozitif bir tamsayı girin.",
+                    "Enter zero or a positive integer for min_transfer_time.",
                 ));
                 None
             }
@@ -155,8 +184,8 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                 Some("min_transfer_time"),
                 Some(String::new()),
                 None,
-                "transfer_type=2 için min_transfer_time zorunludur.".to_string(),
-                "min_transfer_time alanını doldurun.",
+                "min_transfer_time is required for transfer_type=2.".to_string(),
+                "Fill in min_transfer_time.",
             ));
         }
 
@@ -167,11 +196,12 @@ pub fn validate_transfers(file: &RawFile) -> (Vec<TransferRecord>, Vec<gtfs_core
                 &mut counter, "GGL_001", EntityType::Row, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some("transfer_type"),
                 Some(ttype.to_string()), None,
-                format!("transfer_type={ttype} (in-seat aktarma) Google Transit tarafından yoksayılıyor."),
-                "Google Transit uyumluluğu gerekiyorsa transfer_type değerini 0–3 arasında seçin.",
+                format!("transfer_type={ttype} (in-seat transfer) is ignored by Google Transit."),
+                "Select a transfer_type between 0 and 3 for Google Transit compatibility.",
             ));
         }
 
+        add_transfer_row_context(&mut notices[first_notice..], &row_map);
         records.push(TransferRecord {
             from_stop_id,
             to_stop_id,
@@ -249,6 +279,29 @@ mod tests {
             !notices.iter().any(|n| n.rule_id == "GGL_001"),
             "GGL_001 tetiklenmemeli"
         );
+    }
+
+    #[test]
+    fn trf_row_checks_carry_the_rows_values_but_not_ggl_001() {
+        let file = make_file(vec![vec!["", "S2", "5"]]);
+        let (_, notices) = validate_transfers(&file);
+        let ggl = notices
+            .iter()
+            .find(|n| n.rule_id == "GGL_001")
+            .expect("GGL_001");
+        assert!(ggl
+            .details
+            .as_ref()
+            .is_none_or(|d| !d.contains_key("to_stop_id")));
+        let file = make_file(vec![vec!["", "S2", "0"]]);
+        let (_, notices) = validate_transfers(&file);
+        let d = notices
+            .iter()
+            .find(|n| n.rule_id == "TRF_001")
+            .and_then(|n| n.details.as_ref())
+            .expect("TRF_001 details");
+        assert_eq!(d.get("to_stop_id").map(String::as_str), Some("S2"));
+        assert_eq!(d.get("transfer_type").map(String::as_str), Some("0"));
     }
 
     #[test]

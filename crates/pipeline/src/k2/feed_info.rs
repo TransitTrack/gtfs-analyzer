@@ -3,7 +3,7 @@ use gtfs_core::EntityType;
 use super::common::{
     build_row_map, get_lexical_field, get_trimmed_field, looks_like_bcp47, looks_like_email,
     looks_like_url, make_k2_notice, parse_service_date, whitespace_only_format_failure,
-    whitespace_trimmed_service_date, RowMap,
+    whitespace_trimmed_service_date, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -26,9 +26,10 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
 
         let publisher_name = get_trimmed_field(&row_map, "feed_publisher_name")
             .unwrap_or("")
@@ -46,8 +47,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                 Some("feed_publisher_name"),
                 Some(String::new()),
                 None,
-                "feed_publisher_name zorunludur.".to_string(),
-                "feed_publisher_name alanını doldurun.",
+                "feed_publisher_name is required.".to_string(),
+                "Fill in the feed_publisher_name field.",
             ));
         }
 
@@ -66,8 +67,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                 Some("feed_publisher_url"),
                 Some(publisher_url.clone()),
                 None,
-                "feed_publisher_url eksik veya geçersiz.".to_string(),
-                "feed_publisher_url için geçerli bir http/https URL'si girin.",
+                super::common::K2Message::parse_failure("feed_publisher_url is missing or invalid.".to_string()),
+                "Enter a valid http/https URL for feed_publisher_url.",
             ));
         }
 
@@ -86,8 +87,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                 Some("feed_lang"),
                 Some(feed_lang.clone()),
                 None,
-                "feed_lang eksik veya geçersiz.".to_string(),
-                "feed_lang için geçerli bir IETF BCP 47 dil etiketi girin.",
+                super::common::K2Message::parse_failure("feed_lang is missing or invalid.".to_string()),
+                "Enter a valid IETF BCP 47 language tag for feed_lang.",
             ));
         }
 
@@ -107,8 +108,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                     Some("default_lang"),
                     Some(lang.clone()),
                     None,
-                    "default_lang geçerli bir BCP 47 dil etiketi değil.".to_string(),
-                    "default_lang için geçerli bir IETF BCP 47 dil etiketi girin.",
+                    "default_lang is not a valid BCP 47 language tag.".to_string(),
+                    "Enter a valid IETF BCP 47 language tag for default_lang.",
                 );
                 if whitespace_only_format_failure(lang, looks_like_bcp47) {
                     n.whitespace_derived = true;
@@ -148,8 +149,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                 &mut counter, "FIN_014", EntityType::Feed, None,
                 Some(&row_map), &file.name, Some(line), None,
                 None, None,
-                "feed_start_date ve/veya feed_end_date eksik; feed geçerlilik aralığı belirlenemiyor.".to_string(),
-                "feed_start_date ve feed_end_date alanlarını YYYYMMDD formatında doldurun.",
+                "feed_start_date and/or feed_end_date is missing; the feed validity period cannot be determined.".to_string(),
+                "Fill in feed_start_date and feed_end_date in YYYYMMDD format.",
             ));
         }
         if let (Some(start), Some(end)) = (feed_start_date, feed_end_date) {
@@ -167,7 +168,7 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                     Some(format!("≤ {}-{:02}-{:02}", end.0, end.1, end.2)),
                     format!("feed_start_date ({}-{:02}-{:02}) feed_end_date ({}-{:02}-{:02})'den sonra.",
                         start.0, start.1, start.2, end.0, end.1, end.2),
-                    "feed_start_date'i feed_end_date'den önce veya eşit olarak ayarlayın.",
+                    "Set feed_start_date to be equal to or before feed_end_date.",
                 ));
             }
         }
@@ -187,8 +188,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                 Some("feed_version"),
                 Some(String::new()),
                 None,
-                "feed_version önerilen ancak eksik.".to_string(),
-                "Sürüm takibi için feed_version alanını doldurun.",
+                "feed_version is recommended but missing.".to_string(),
+                "Fill in feed_version for version tracking.",
             ));
         }
 
@@ -208,8 +209,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                     Some("feed_contact_email"),
                     Some(email.to_string()),
                     None,
-                    "feed_contact_email geçerli bir e-posta adresi değil.".to_string(),
-                    "feed_contact_email için geçerli bir e-posta adresi kullanın; değerin başında veya sonunda boşluk bırakmayın.",
+                    "feed_contact_email is not a valid email address.".to_string(),
+                    "Use a valid e-mail address for feed_contact_email, with no leading or trailing spaces.",
                 ));
             }
         }
@@ -230,8 +231,8 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
                     Some("feed_contact_url"),
                     Some(url.to_string()),
                     None,
-                    "feed_contact_url geçerli bir URL değil.".to_string(),
-                    "feed_contact_url için geçerli bir http/https URL'si kullanın.",
+                    "feed_contact_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for feed_contact_url.",
                 ));
             }
         }
@@ -264,10 +265,10 @@ pub fn validate_feed_info(file: &RawFile) -> (Vec<FeedInfoRecord>, Vec<gtfs_core
             Some(records.len().to_string()),
             Some("1".to_string()),
             format!(
-                "feed_info.txt'de {} kayıt var; yalnızca 1 satır olmalıdır.",
+                "feed_info.txt has {} records; it must have exactly 1 row.",
                 records.len()
             ),
-            "feed_info.txt'de yalnızca bir kayıt bırakın.",
+            "Keep only one record in feed_info.txt.",
         ));
     }
 
@@ -298,11 +299,44 @@ fn parse_date_field(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 Some("YYYYMMDD".to_string()),
                 err,
-                "Alanı geçerli bir GTFS servis tarihi formatına (YYYYMMDD) ayarlayın.",
+                "Set the field to a valid GTFS service date format (YYYYMMDD).",
             ));
             // Same decision as calendar: the rule used the raw value, while the validity window
             // carries the trimmed date. Otherwise `" 20260301"` would suppress CAL_014 (mdb-3155).
             whitespace_trimmed_service_date(row_map, field)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smol_str::SmolStr;
+
+    fn feed_info(row: Vec<&str>) -> RawFile {
+        RawFile {
+            name: "feed_info.txt".to_string(),
+            headers: ["feed_publisher_name", "feed_publisher_url", "feed_lang"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            rows: vec![row.into_iter().map(SmolStr::from).collect()],
+            bytes: 0,
+            raw_text: None,
+            zip_entry_name: None,
+        }
+    }
+
+    /// The whitespace gate must not depend on the message language (issue #201): a valid URL or
+    /// language tag padded with spaces is still marked as whitespace-derived.
+    #[test]
+    fn padded_publisher_url_and_feed_lang_are_whitespace_derived() {
+        let (_, notices) =
+            validate_feed_info(&feed_info(vec!["P", " https://example.org ", " en "]));
+        for rule in ["FIN_002", "FIN_003"] {
+            let found: Vec<_> = notices.iter().filter(|n| n.rule_id == rule).collect();
+            assert_eq!(found.len(), 1, "{rule}: {notices:?}");
+            assert!(found[0].whitespace_derived, "{rule} must be whitespace-derived");
         }
     }
 }

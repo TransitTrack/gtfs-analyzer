@@ -6,11 +6,15 @@ use std::process::ExitCode;
 use chrono::{Datelike, Local};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use gtfs_config::{merge_delta, GtfsJpProfile, ValidatorConfig};
+use gtfs_core::i18n::{RuleCard, RuleCards};
 use gtfs_core::{
     AuthoritySource, Notice, RuleClass, Severity, ValidateResult, ValidationResult,
     ValidationStatus,
 };
-use gtfs_pipeline::{validate_bytes, validate_bytes_without_name_index};
+use gtfs_pipeline::{validate_bytes_with_clock, ValidationClock};
+
+mod feed_bytes;
+use feed_bytes::read_feed;
 use gtfs_rules::RULES;
 use serde::Serialize;
 
@@ -148,7 +152,8 @@ struct ValidateArgs {
     #[arg(long, value_enum)]
     gtfs_jp_profile: Option<GtfsJpProfileArg>,
 
-    /// Validation date as YYYYMMDD. Defaults to the local current date.
+    /// Validation date as YYYYMMDD. Defaults to the current date in the feed's agency_timezone
+    /// (the local date when the feed has no valid timezone).
     #[arg(long, value_parser = parse_today)]
     today: Option<u32>,
 }
@@ -327,10 +332,7 @@ impl Filters {
                 return false;
             }
         }
-        if !self.classes.is_empty() && !self.classes.contains(&notice.rule_class) {
-            return false;
-        }
-        true
+        self.classes.is_empty() || self.classes.contains(&notice.rule_class)
     }
 
     fn describe(&self) -> Vec<String> {
@@ -388,11 +390,20 @@ fn run_validate(args: ValidateArgs) -> ExitCode {
 
     suppress_pipeline_timing_by_default();
 
-    let today = args.today.unwrap_or_else(today_yyyymmdd);
-    let mut result = if args.include_name_index {
-        validate_bytes(&zip_bytes, &config, today)
-    } else {
-        validate_bytes_without_name_index(&zip_bytes, &config, today)
+    // --today is used verbatim; otherwise "today" is now in the feed's agency_timezone
+    // (machine-local date only when the feed has no valid zone).
+    let clock = match args.today {
+        Some(today) => ValidationClock::Fixed(today),
+        None => ValidationClock::Now {
+            utc_epoch_secs: chrono::Utc::now().timestamp(),
+            local_fallback: today_yyyymmdd(),
+            zone_date: gtfs_pipeline::validation_date::chrono_zone_date,
+        },
+    };
+    let mut result = validate_bytes_with_clock(&zip_bytes, &config, clock, args.include_name_index);
+    let today = match &result {
+        ValidateResult::Ok(vr) => vr.validation_date,
+        ValidateResult::Fatal(_) => args.today.unwrap_or_else(today_yyyymmdd),
     };
 
     let filters = Filters {
@@ -417,9 +428,11 @@ fn run_validate(args: ValidateArgs) -> ExitCode {
     }
 
     if args.json && !args.compact_json {
+        gtfs_pipeline::diagnostic_mem_log("CLI before JSON write");
         if let Err(err) = write_json_result(&result, &filters, args.pretty, args.output.as_deref()) {
             return cli_error(err);
         }
+        gtfs_pipeline::diagnostic_mem_log("CLI after JSON write");
         return exit_code(
             &result,
             args.fail_on.map(Into::into),
@@ -455,21 +468,6 @@ fn run_validate(args: ValidateArgs) -> ExitCode {
             .map(Into::into)
             .collect::<Vec<RuleClass>>(),
     )
-}
-
-/// Reads the feed ZIP, or the whole of stdin when the path is `-`.
-///
-/// The pipeline needs the archive as one buffer (the ZIP central directory sits
-/// at the end), so a piped feed is read to memory rather than streamed.
-fn read_feed(path: &Path) -> Result<Vec<u8>, String> {
-    if path.as_os_str() == "-" {
-        let mut buf = Vec::new();
-        return std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut buf)
-            .map(|_| buf)
-            .map_err(|err| format!("failed to read the feed from stdin: {err}"));
-    }
-
-    std::fs::read(path).map_err(|err| format!("failed to read '{}': {err}", path.display()))
 }
 
 fn load_config(path: Option<&PathBuf>) -> Result<ValidatorConfig, String> {
@@ -613,9 +611,17 @@ fn cap_notices_per_rule(vr: &mut ValidationResult, cap: u32) {
 /// Flat JSON envelope. Deliberately *not* `ValidateResult`'s serde shape: that
 /// one is an externally tagged enum (`{"Ok":{…}}` / `{"Fatal":{…}}`) consumed by
 /// the WASM/UI boundary, which must keep its representation.
+/// Version of the JSON envelope layout (`--json` and `--compact-json`). Bump it only
+/// when an existing field is removed, renamed or changes meaning; adding a field
+/// does not change it. External consumers (the R package among them) check it.
+const JSON_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Serialize)]
 struct JsonOk<'a> {
     status: &'static str,
+    schema_version: u32,
+    engine_version: &'static str,
+    engine_commit: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     filtered: Option<FilterMeta>,
     #[serde(flatten)]
@@ -625,6 +631,9 @@ struct JsonOk<'a> {
 #[derive(Serialize)]
 struct JsonFatal<'a> {
     status: &'static str,
+    schema_version: u32,
+    engine_version: &'static str,
+    engine_commit: &'static str,
     code: &'a gtfs_core::FatalCode,
     message: &'a str,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -634,6 +643,7 @@ struct JsonFatal<'a> {
 #[derive(Serialize)]
 struct CompactJsonOk {
     status: &'static str,
+    schema_version: u32,
     engine: &'static str,
     engine_version: String,
     engine_commit: &'static str,
@@ -686,6 +696,8 @@ struct CompactR9Item {
     rule_class: &'static str,
     message: String,
     remediation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<RuleCard>,
     labels: Vec<gtfs_core::R9Label>,
     priority_score: f64,
     score_delta: f64,
@@ -759,6 +771,9 @@ fn write_json_result(
             ValidateResult::Fatal(err) => {
                 let payload = JsonFatal {
                     status: "fatal",
+                    schema_version: JSON_SCHEMA_VERSION,
+                    engine_version: env!("CARGO_PKG_VERSION"),
+                    engine_commit: provenance::COMMIT,
                     code: &err.code,
                     message: &err.message,
                     params: &err.params,
@@ -776,6 +791,9 @@ fn write_json_result(
                     } else {
                         "ok"
                     },
+                    schema_version: JSON_SCHEMA_VERSION,
+                    engine_version: env!("CARGO_PKG_VERSION"),
+                    engine_commit: provenance::COMMIT,
                     filtered: filter_meta(filters),
                     result: vr,
                 };
@@ -822,6 +840,9 @@ fn render_compact_json(
         ValidateResult::Fatal(err) => {
             let payload = JsonFatal {
                 status: "fatal",
+                schema_version: JSON_SCHEMA_VERSION,
+                engine_version: env!("CARGO_PKG_VERSION"),
+                engine_commit: provenance::COMMIT,
                 code: &err.code,
                 message: &err.message,
                 params: &err.params,
@@ -843,6 +864,7 @@ fn render_compact_json(
                 } else {
                     "ok"
                 },
+                schema_version: JSON_SCHEMA_VERSION,
                 engine: "gtfs-analyzer",
                 engine_version: env!("CARGO_PKG_VERSION").to_owned(),
                 engine_commit: provenance::COMMIT,
@@ -894,17 +916,19 @@ fn compact_reports(
 
     let translator = Translator::new(lang)
         .map_err(|err| format!("failed to load compact result translator: {err}"))?;
-    // Turkish is emitted natively for concrete notices, but the registry has no
-    // Turkish message/remediation dictionary because it has no context-free
-    // templates. Keep the compact rule-level contract populated by using the
-    // canonical English catalog for that one case.
-    let english_catalog = if translator.is_none() {
+    // Turkish messages are emitted natively for concrete notices, but there is no
+    // Turkish message/remediation dictionary because they have no context-free
+    // templates yet (issue #201). Keep the compact rule-level contract populated by
+    // using the canonical English catalog for that one case.
+    let english_catalog = if lang == gtfs_core::i18n::Lang::Tr {
         Translator::new(gtfs_core::i18n::Lang::En)
             .map_err(|err| format!("failed to load compact English catalog: {err}"))?
     } else {
         None
     };
-    let catalog = translator.as_ref().or(english_catalog.as_ref());
+    let catalog = english_catalog.as_ref().or(translator.as_ref());
+    let cards = RuleCards::new(lang)
+        .map_err(|err| format!("failed to load compact planner cards: {err}"))?;
     let items = vr
         .reports
         .r9
@@ -959,6 +983,7 @@ fn compact_reports(
                 rule_class: class_str(rule.rule_class),
                 message,
                 remediation,
+                card: cards.get(rule.id),
                 labels: item.labels.clone(),
                 priority_score: item.priority_score,
                 score_delta: item.score_delta,
@@ -1016,6 +1041,7 @@ fn lang_name(lang: LangArg) -> &'static str {
         LangArg::En => "en",
         LangArg::Ja => "ja",
         LangArg::Fr => "fr",
+        LangArg::Es => "es",
     }
 }
 
@@ -1146,6 +1172,8 @@ struct RuleRow<'a> {
     title: &'a str,
     message: String,
     remediation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<RuleCard>,
 }
 
 fn run_rules(args: RulesArgs) -> ExitCode {
@@ -1165,7 +1193,11 @@ fn run_rules(args: RulesArgs) -> ExitCode {
     } else {
         None
     };
-    let catalog = translator.as_ref().or(english_catalog.as_ref());
+    let catalog = english_catalog.as_ref().or(translator.as_ref());
+    let cards = match RuleCards::new(args.lang.into()) {
+        Ok(cards) => cards,
+        Err(err) => return cli_error(err),
+    };
 
     let rows: Vec<RuleRow> = RULES
         .iter()
@@ -1194,6 +1226,7 @@ fn run_rules(args: RulesArgs) -> ExitCode {
                 .and_then(|catalog| catalog.rule_remediation(meta.id))
                 .unwrap_or("")
                 .to_owned(),
+            card: cards.get(meta.id),
         })
         .collect();
 

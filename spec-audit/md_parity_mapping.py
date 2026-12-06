@@ -94,6 +94,10 @@ def _filename(sample: dict[str, Any]) -> str:
 def _field(sample: dict[str, Any]) -> str:
     value = sample.get("fieldName", sample.get("field_name", sample.get("field")))
     if not value:
+        # MobilityData <= 8.0.1 wrote `columnName` in `non_ascii_or_non_printable_char`; 9.0 renamed it
+        # to `fieldName` like every other notice. Read both so 8.0.1 and 9.0.1 reports map the same.
+        value = sample.get("columnName")
+    if not value:
         value = sample.get("childFieldName", sample.get("child_field_name"))
     if not value:
         # `duplicate_key` gives ALL primary-key columns as one string
@@ -226,6 +230,10 @@ CONTEXT_MAPPINGS: tuple[ContextMapping, ...] = (
     _ctx("invalid_float", "STP_005", filename=("stops.txt",), fields=("stop_lon",), label="stops.txt::stop_lon"),
     _ctx("missing_required_field", "STP_002", filename=("stops.txt",), fields=("stop_id",), label="stops.txt::stop_id"),
     _ctx("missing_required_field", "FAR_003", filename=("fare_attributes.txt",), fields=("currency_type",), label="fare_attributes.txt::currency_type"),
+    # 2026-11-13: two contexts that fell to `context_unresolved` and showed as MD-only although we
+    # report them. mdb-1078 row 2061183: empty trip_id and stop_sequence in stop_times.txt.
+    _ctx("missing_required_field", "STM_046", filename=("stop_times.txt",), fields=("trip_id",), label="stop_times.txt::trip_id"),
+    _ctx("missing_required_field", "STM_005", filename=("stop_times.txt",), fields=("stop_sequence",), label="stop_times.txt::stop_sequence"),
     _ctx("invalid_email", "AGN_009", filename=("agency.txt",), fields=("agency_email",), label="agency.txt::agency_email"),
     # 🔴 MISSING CONTEXT (run 17, 2026-09-12): once ONE context is recorded for a code, static
     # mapping is disabled and EVERY unrecorded context becomes `context_unresolved`. Two codes
@@ -259,6 +267,9 @@ CONTEXT_MAPPINGS: tuple[ContextMapping, ...] = (
     _ctx("foreign_key_violation", "TRP_002", filename=("trips.txt",), fields=("route_id",), label="trips.txt::route_id"),
     _ctx("foreign_key_violation", "STM_001", filename=("stop_times.txt",), fields=("trip_id",), label="stop_times.txt::trip_id"),
     _ctx("foreign_key_violation", "STM_002", filename=("stop_times.txt",), fields=("stop_id",), label="stop_times.txt::stop_id"),
+    # 2026-11-13: mdb-624 timeframes.txt points at service_ids that do not exist; TFR_002 reports
+    # the same 7 rows MobilityData does, but the context was missing and the pair showed as MD-only.
+    _ctx("foreign_key_violation", "TFR_002", filename=("timeframes.txt",), fields=("service_id",), label="timeframes.txt::service_id"),
     _ctx("foreign_key_violation", "BKR_017", "BKR_018", filename=("stop_times.txt",), fields=("pickup_booking_rule_id", "drop_off_booking_rule_id"), label="stop_times.txt::booking_rule_id"),
     _ctx("foreign_key_violation", "FRL_002", filename=("fare_rules.txt",), fields=("route_id",), label="fare_rules.txt::route_id"),
     _ctx("foreign_key_violation", "FRL_003", filename=("fare_rules.txt",), fields=("origin_id",), label="fare_rules.txt::origin_id"),
@@ -438,11 +449,18 @@ UNMAPPED_DECISIONS = {
         "there is no rule to write; the divergence measures their parser, not the data.",
     ),
     "stop_has_too_many_matches_for_shape": (
-        "disjoint",
-        "DISJOINT: SHP_022 only runs for trips without shape_dist_traveled and uses a "
-        "geometric fallback; MobilityData checks when shape_dist_traveled is present. "
-        "The populations are disjoint, so this MD code is reviewed but intentionally "
-        "has no Analyzer mapping.",
+        "structural-fault-owns-it",
+        "Re-adjudicated 2026-11-13; the earlier 'disjoint' reason was wrong. MobilityData's geometric "
+        "matching runs on every trip, with or without shape_dist_traveled, and raises this code when a "
+        "shape has more than 20 local distance minima within 100 m of a stop. That is a symptom, and on "
+        "the feeds read the cause is already reported. mdb-1947, mdb-1933 and mdb-3412: two routes "
+        "share one shape_id with repeated shape_pt_sequence values, so the sorted points zigzag "
+        "between them (SHP_008 duplicate key). tdg-83746: shape '110' repeats a 22 km route 36 times "
+        "for a 60-minute trip (SHP_014 end far from last stop, SHP_012, SHP_026 36,000 points). "
+        "mdb-2596: trip '2sun2' runs 10 hours and visits the stop 15 times (OPR_007 repeated pattern, "
+        "STM_043 360 stops). mdb-1900: the shape enters 100 m of the stop 1-3 times; MobilityData "
+        "counts 23-24 because small zigzags inside that radius each make a new minimum, so the count "
+        "measures shape noise rather than a defect. No separate rule is written.",
     ),
     # 🔴 2026-08-19: these two codes were RECORDED as "genuine-gap", and the DECISION WAS WRONG.
     # The ledger said "would need its own rule"; the rules already existed and fired.
@@ -492,6 +510,11 @@ UNMAPPED_DECISIONS = {
     # adjudicated, and ONLY THEN land here.
     # Source: 2×20-feed campaign (memory: project_20feed_campaign) + MD_PARITY_GUIDE.
 BY_DESIGN = {
+    "transfer_with_suspicious_mid_trip_in_seat":
+        "Kullanıcı kararı 2026-12-02: eklenmedi. Korpusta yalnız mdb-3716 National Rail (GB), 3.387 uyarı; "
+        "4.529 koltukta aktarma satırının ölçümü: 1.726 birleşme, 1.647 bölünme (sefer ortası meşru), 153 "
+        "Caledonian Sleeper gece beklemesi; gerçek hata 0. MD kendi açıklamasında 'bilerek modelliyorsanız "
+        "yok sayın' der.",
     "missing_trip_edge":
         "OTORİTE AYRIMI, gerekçesi k6_analytics.rs'te yazılı ve ölçüldü. Spec `arrival_time` "
         "için 'Required for the first and last stop in a trip' der — NORMATİF. `departure_time` "
@@ -1018,6 +1041,80 @@ MAPPED_DIVERGENCE_DECISIONS = {
         "All 33 feeds carrying this code are the same wrapped-root population as "
         "missing_required_file, and none emit ARC_008. Same cause, same decision.",
     ),
+    # ── mdb-1077 (OpenOV) against MobilityData 8.0.1, 2026-11-25 ─────────────
+    "duplicate_route_name": (
+        "scope-difference",
+        "RTS_019 compares route names case-insensitively (rule card decision); MobilityData "
+        "compares them exactly. mdb-1077: all 53 MobilityData pairs are ours too; the one extra "
+        "pair is 165823 'Lochem West - Station' / 165940 'Lochem west - Station', which riders "
+        "see as the same name.",
+    ),
+    "fast_travel_between_far_stops": (
+        "tolerance-by-design",
+        "STM_061 uses a 120 km/h bus limit where MobilityData uses 150 (user decision "
+        "2026-11-13), and groups trips by route, direction and stop pair. mdb-1077: the trip "
+        "counts in our 101 notices sum to 2,949 against MobilityData's 2,623 trip notices; the "
+        "stricter limit is expected to add trips.",
+    ),
+    # ── MobilityData 9.0.1, corpus run32 (46957073005), 2026-12-03 ─────────────────
+    "duplicate_trips": (
+        "scope-difference",
+        "MobilityData 9.0 compares the service_id string; TRP_036 compares active service days and counts "
+        "only days from the validation date on (4ba904cc4), and treats frequencies.txt trips as copies only "
+        "when their windows overlap. run32: 492 feeds both, 269 MD-only (past shared days, frequency "
+        "templates), 189 ours-only (different service_ids running on the same days, e.g. jbda-chitetsu "
+        "'土日祝'/'指' 47 shared days). MD reports each copy, TRP_036 one feed summary.",
+    ),
+    "parent_station_missing_timezone": (
+        "scope-difference",
+        "MobilityData warns whenever a child location has stop_timezone and its station has none. STP_049 "
+        "reports only when the written zone is really ignored, i.e. the inherited zone differs (card, user "
+        "decision 2026-11-30). run32: 3 MD feeds; mdb-1026 (IDFM) children say Europe/Paris, the agency is "
+        "Europe/Paris, so nothing is ignored and STP_049 stays silent.",
+    ),
+    "translation_unknown_field_name": (
+        "scope-difference",
+        "run32: the 8 MD-only feeds (jbda-mie-kotsu-*) translate GTFS-JP fields such as trips.jp_trip_desc. "
+        "MobilityData does not know the GTFS-JP extension; TRN_002 accepts the fields of the active profile.",
+    ),
+    "too_many_consecutive_stop_times_with_same_time": (
+        "scope-difference",
+        "MobilityData counts runs of more than five consecutive stop_times with the same time per occurrence, "
+        "after interpolating empty times; STM_053 counts runs of three or more per route and does not invent "
+        "times. Curitiba (mdb-3225, MD 67,617): every one of its 69,843 trips starts and ends at the same "
+        "time with empty times between, which MobilityData fills with one value; we report the same defect "
+        "as STM_029 (trip duration 0 s) on all 69,843 trips.",
+    ),
+    "transfer_walking_speed_too_fast": (
+        "tolerance-by-design",
+        "Same 2 m/s bound. MobilityData 9.0 also warns on min_transfer_time=0 at any distance above 0; "
+        "TRF_020 treats 0 as an instant transfer and reports it only beyond 100 m (50 s at 2 m/s). Local "
+        "corpus 12-03: of 168k rows with 0 s, 82k are under 20 m (same-platform transfers) and ~6.2k "
+        "beyond 100 m (mdb-2898: 0 s for 428 m). run32 (before the 0 s branch): 92 of 117 MD feeds also "
+        "got TRF_020; MD-only feeds were 0 s rows such as mdb-1031 (236 m, 0 s ×1,483).",
+    ),
+    "translation_unknown_field_value": (
+        "aggregation",
+        "Same defect as TRN_016 (88 of 88 MD feeds also get TRN_016 in run32); MobilityData reports each "
+        "translation row, TRN_016 one summary per feed, so our count is lower by design.",
+    ),
+    "stops_too_close": (
+        "scope-difference",
+        "MobilityData reports every pair of stops (location_type 0) under 2 m, including two platforms of "
+        "the same station. STP_016/017 skip siblings under one parent_station on purpose (VBB: 88% of near "
+        "pairs were sibling platforms, card 2026-07-24), and STP_017's threshold is stop_too_close_m (5 m), "
+        "so we also report 2-5 m pairs MobilityData does not. run32: 1,351 of 1,470 MD feeds also get "
+        "STP_016/017; the 8 MD-only feeds available locally are all sibling pairs (MobilityData's own "
+        "reimplementation on 826 local feeds: 20,563 sibling pairs, 25,551 non-sibling).",
+    ),
+    "stop_too_far_from_shape": (
+        "tolerance-by-design",
+        "SHP_012 reports one notice per shape with its far stops; MobilityData one per "
+        "(shape, stop). Rail routes use 200 m instead of 100 m (rule card: station coordinates "
+        "sit on the platform or building, the shape on the track). mdb-1077 with the CLI "
+        "uncapped: 845 shapes, 1,244 (shape, stop) pairs against MobilityData's 1,251; of its "
+        "1,000 sample pairs we lack 17, all route_type 2 at 102-184 m.",
+    ),
 }
 
 
@@ -1059,14 +1156,12 @@ NO_MD_EQUIVALENT: dict[str, str] = {
     "ARC_013": "CSV ayrıştırma hatası. MD'nin `csv_parsing_failed`'i onların ayrıştırıcısının 4096 karakterlik alan sınırıdır (mdb-982'de mesajı bunu yazar) ve aynı feed'i biz sorunsuz okuyoruz — UNMAPPED_DECISIONS'ta kayıtlı. Bizim ARC_013'ümüz gerçek bir ayrıştırma hatasıdır; ikisini eşlemek onların ayrıştırıcı sınırını bizim körlüğümüz gibi gösterirdi.",
     "ARC_034": "Başlık satırı veri satırı olarak tekrarlanmış. MD katalogunda karşılığı yok; onların tarafında bu kusur `unexpected_enum_value` ve `invalid_timezone` gibi TÜREV bulgulara dağılır ve asıl sebep hiç söylenmez (#168).",
     "ARC_033": "RFC 4180 kaçırılmamış tırnak. MD'nin `new_line_in_value`'su bunun SEMPTOMUNU (tırnak kapanmayınca sonraki satırın devam sayılması) anlatır, ihlalin kendisini değil.",
-    "ARC_026": "Hatalı satır sonu karakteri. Katalogda satır sonu biçimini denetleyen kod yok.",
     "ATR_009": "attributions.txt'te route_id/trip_id/agency_id birlikte kullanılmış. MD'nin `attribution_without_role`'ü ROL yokluğunu ölçer, hedef alanların çakışmasını değil.",
     "STM_049": "Gece yarısı sonrası kalkışın 00:xx yazılması. MD'nin `timeframe_start_or_end_time_greater_than_twenty_four_hours`'ı timeframes.txt içindir ve TERS yönü ölçer.",
     "TRP_019": "Continuous servis aktifken shape_id eksik. MD'nin `forbidden_continuous_pickup_drop_off`'u continuous alanların YASAK olduğu bağlamı ölçer; shape gerekliliğini değil.",
     "FRQ_012": "exact_times=1 iken end_time headway sınırına denk geliyor. `overlapping_frequency` ve `start_and_end_range_equal` farklı olgulardır.",
     "TRF_022": "1-to-n devamlılıkta devam seferlerinin service_id'leri çelişiyor. MD'nin in-seat kodları rota MODUNU ve durak konumunu ölçer, takvim tutarlılığını değil.",
     "TRF_023": "n-to-1 devamlılıkta gelen seferlerin service_id'leri çelişiyor. TRF_022 ile aynı gerekçe.",
-    "TRN_002": "field_name bu tablo için geçersiz. MD'nin üç çeviri kodu table_name'i, referansı ve boş olması gereken alanı ölçer; field_name'in tablo için geçerliliğini değil.",
     "TRN_011": "field_name çevrilebilir bir içerik türüne benzemiyor (ad/desc/url/email/phone/headsign sezgisi). MD'nin üç çeviri kodu table_name'i, kayıt referansını ve boş olması gereken alanı ölçer; hangi ALANLARIN çevrilebilir olduğunu hiçbiri denetlemez.",
     "TRN_015": "record_id ve field_value ikisi de boş. MD'nin `translation_unexpected_value`'su TERSİNİ ölçer (dolu olmamalıyken dolu).",
     "STM_060": "Aynı seferde geojson bölgesi + zaman penceresi + pickup/drop_off eşzamanlı örtüşmesi. Spec bunu yasaklar; MD'de kod yok ve bizde de geometri saklanmadığı için kapsam sınırlıdır.",

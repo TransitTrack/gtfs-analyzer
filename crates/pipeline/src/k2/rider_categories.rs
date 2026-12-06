@@ -1,8 +1,8 @@
 use gtfs_core::EntityType;
 
 use super::common::{
-    build_row_map, get_lexical_field, get_raw_field, get_trimmed_field, looks_like_url,
-    make_k2_notice, parse_u32, validate_enum, RowMap,
+    add_row_fields, build_row_map, get_lexical_field, get_raw_field, get_trimmed_field,
+    looks_like_url, make_k2_notice, parse_u32, validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -21,6 +21,15 @@ pub struct RiderCategoryRecord {
     pub line: u64,
 }
 
+/// Planner context for rider category findings (K2, K3 and K4): the category as written.
+pub const RIDER_CATEGORY_FIELDS: &[&str] = &[
+    "rider_category_id",
+    "rider_category_name",
+    "min_age",
+    "max_age",
+    "is_default_fare_category",
+];
+
 pub fn validate_rider_categories(
     file: &RawFile,
 ) -> (Vec<RiderCategoryRecord>, Vec<gtfs_core::Notice>) {
@@ -28,9 +37,11 @@ pub fn validate_rider_categories(
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let id = get_raw_field(&row_map, "rider_category_id")
             .unwrap_or("")
             .to_string();
@@ -51,9 +62,9 @@ pub fn validate_rider_categories(
                 Some(line),
                 Some("rider_category_name"),
                 None,
-                Some("dolu".to_string()),
-                "rider_category_name zorunludur.".to_string(),
-                "Her yolcu kategorisi için bir isim girin.",
+                Some("non-empty".to_string()),
+                "rider_category_name is required.".to_string(),
+                "Provide a name for each rider category.",
             ));
         }
 
@@ -72,8 +83,8 @@ pub fn validate_rider_categories(
                             Some("is_default_fare_category"),
                             Some(v.to_string()),
                             Some("0 or 1".to_string()),
-                            "is_default_fare_category geçerli bir enum değeri değil.".to_string(),
-                            "0 (varsayılan değil) veya 1 (varsayılan) kullanın.",
+                            "is_default_fare_category is not a valid enum value.".to_string(),
+                            "Use 0 (not the default) or 1 (default).",
                         ));
                     }
                 }
@@ -92,7 +103,7 @@ pub fn validate_rider_categories(
                     get_trimmed_field(&row_map, "is_default_fare_category").map(str::to_string),
                     Some("0 or 1".to_string()),
                     err,
-                    "0 veya 1 kullanın.",
+                    "Use 0 or 1.",
                 ));
                 None
             }
@@ -113,7 +124,7 @@ pub fn validate_rider_categories(
                     get_trimmed_field(&row_map, "min_age").map(str::to_string),
                     Some(">= 0".to_string()),
                     err,
-                    "min_age için negatif olmayan bir tam sayı girin.",
+                    "Enter a non-negative integer for min_age.",
                 ));
                 None
             }
@@ -134,7 +145,7 @@ pub fn validate_rider_categories(
                     get_trimmed_field(&row_map, "max_age").map(str::to_string),
                     Some(">= 0".to_string()),
                     err,
-                    "max_age için negatif olmayan bir tam sayı girin.",
+                    "Enter a non-negative integer for max_age.",
                 ));
                 None
             }
@@ -153,8 +164,8 @@ pub fn validate_rider_categories(
                     Some("max_age"),
                     Some(mx.to_string()),
                     Some(format!(">= {mn}")),
-                    format!("max_age ({mx}) min_age ({mn}) değerinden küçük olamaz."),
-                    "max_age değerini min_age'e eşit veya daha büyük yapın.",
+                    format!("max_age ({mx}) cannot be less than min_age ({mn})."),
+                    "Set max_age to be greater than or equal to min_age.",
                 ));
             }
         }
@@ -176,12 +187,17 @@ pub fn validate_rider_categories(
                     Some("eligibility_url"),
                     Some(url.clone()),
                     None,
-                    "eligibility_url geçerli bir URL değil.".to_string(),
-                    "eligibility_url için geçerli bir http/https URL'si kullanın.",
+                    "eligibility_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for eligibility_url.",
                 ));
             }
         }
 
+        add_row_fields(
+            &row_map,
+            RIDER_CATEGORY_FIELDS,
+            &mut notices[first_notice..],
+        );
         records.push(RiderCategoryRecord {
             rider_category_id: id,
             rider_category_name: name,

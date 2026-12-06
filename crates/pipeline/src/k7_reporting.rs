@@ -50,8 +50,13 @@ pub fn report_with_whitespace_suppressions(
     coverage_complete: bool,
     early_suppressions: WhitespaceSuppressions,
 ) -> K7Result {
-    let notices =
-        prepare_notices(all_notices, records, derived, already_deduped, early_suppressions);
+    let notices = prepare_notices(
+        all_notices,
+        records,
+        derived,
+        already_deduped,
+        early_suppressions,
+    );
     report_prepared(notices, records, derived, file_stats, coverage_complete)
 }
 
@@ -145,8 +150,6 @@ pub fn suppress_whitespace_derivatives(
     derived: &DerivedData,
     early_suppressions: WhitespaceSuppressions,
 ) -> Vec<Notice> {
-    let references = WhitespaceReferences::from_records(records);
-
     // 🔴 IMMUTABLE (#134): every suppressed finding MUST BE DECLARED SOMEWHERE. The declaration
     // is written to the finding's OWN file's `DQ_016` root; if that file has no root, there
     // is nowhere to write the declaration and the finding disappears WITHOUT A TRACE — worse
@@ -160,6 +163,13 @@ pub fn suppress_whitespace_derivatives(
         .filter(|n| n.rule_id == "DQ_016")
         .filter_map(|n| n.file.clone())
         .collect();
+    // Without a DQ_016 root nothing below can suppress or annotate a finding (every branch
+    // requires the root), so skip building the raw + trimmed identity sets: on mdb-2014 they
+    // added ~2.2 GB to the browser's WASM memory for no effect.
+    if files_with_root.is_empty() {
+        return notices;
+    }
+    let references = WhitespaceReferences::from_records(records);
 
     let mut suppressed: BTreeMap<String, (u64, BTreeSet<String>)> = files_with_root
         .iter()
@@ -231,7 +241,9 @@ pub fn suppress_whitespace_derivatives(
         let Some((count, rules)) = suppressed.get(file) else {
             continue;
         };
-        let details = root.details.get_or_insert_with(gtfs_core::NoticeDetails::new);
+        let details = root
+            .details
+            .get_or_insert_with(gtfs_core::NoticeDetails::new);
         details.insert("suppressed_derivative_count".to_string(), count.to_string());
         details.insert(
             "suppressed_derivative_rules".to_string(),
@@ -261,7 +273,7 @@ pub fn suppress_whitespace_derivatives(
 /// never runs on a feed carrying only that rule's finding.
 const JOIN_DERIVATIVE_RULES: &[&str] = &[
     "TRP_011", "TRP_026", "TRP_003", "OPR_011", "CAL_011", "STP_020", "SHP_018", "SHP_019",
-    "XFL_002", "XFL_012", "RTS_016", "OPR_004",
+    "XFL_002", "XFL_012", "RTS_016", "OPR_004", "STM_002",
 ];
 
 /// Mark join-derived notices before feed-level aggregation can erase their entity id.
@@ -311,6 +323,9 @@ struct JoinWhitespace<'a> {
     shape_trips: FxHashMap<&'a str, Vec<&'a str>>,
     st_trip_raw: FxHashSet<&'a str>,
     st_trip_trimmed: FxHashSet<&'a str>,
+    /// stop_id as defined in stops.txt (raw / trimmed) — STM_002
+    stop_defined_raw: FxHashSet<&'a str>,
+    stop_defined_trimmed: FxHashSet<&'a str>,
     /// raw route_id (as written in trips) → trips of that route; route-level rules (2c)
     route_trips: FxHashMap<&'a str, Vec<&'a crate::k2::trips::TripRecord>>,
     service_weekend_raw: FxHashSet<&'a str>,
@@ -418,8 +433,13 @@ impl<'a> JoinWhitespace<'a> {
             .collect();
         st_trip_raw.extend(records.stop_times.iter().map(|r| r.trip_id.as_str()));
 
+        let stop_defined_raw: FxHashSet<&'a str> =
+            records.stops.iter().map(|s| s.stop_id.as_str()).collect();
+
         Self {
             interns: ti,
+            stop_defined_trimmed: trimmed(&stop_defined_raw),
+            stop_defined_raw,
             service_weekend_trimmed: trimmed(&service_weekend_raw),
             service_weekend_raw,
             route_trips,
@@ -551,6 +571,15 @@ impl<'a> JoinWhitespace<'a> {
             } else {
                 "stop_times.txt"
             }),
+            // stop_times names a stop that stops.txt defines only with leading/trailing
+            // whitespace (or the reverse): the raw join breaks, the trimmed one holds.
+            "STM_002" => (!self.stop_defined_raw.contains(id)
+                && self.stop_defined_trimmed.contains(id.trim()))
+            .then_some(if padded {
+                "stop_times.txt"
+            } else {
+                "stops.txt"
+            }),
             _ => None,
         }
     }
@@ -585,7 +614,10 @@ impl<'a> JoinWhitespace<'a> {
     }
 }
 
-fn is_whitespace_derivative(notice: &Notice, references: &WhitespaceReferences<'_>) -> bool {
+pub(crate) fn is_whitespace_derivative(
+    notice: &Notice,
+    references: &WhitespaceReferences<'_>,
+) -> bool {
     if notice.whitespace_derived {
         return true;
     }
@@ -746,12 +778,8 @@ impl<'a> IdSets<'a> {
             stop_id: id_set(records.stops.len()),
             route_id: id_set(records.routes.len()),
             trip_id: id_set(records.trips.len()),
-            service_id: id_set(
-                records.calendars.len() + records.trip_interns.service_ids.len(),
-            ),
-            fare_id: id_set(
-                records.fare_attributes.len() + records.fare_rules.len(),
-            ),
+            service_id: id_set(records.calendars.len() + records.trip_interns.service_ids.len()),
+            fare_id: id_set(records.fare_attributes.len() + records.fare_rules.len()),
             area_id: id_set(records.areas.len()),
             fare_product_id: id_set(records.fare_products.len()),
             fare_media_id: id_set(records.fare_media.len()),
@@ -759,9 +787,7 @@ impl<'a> IdSets<'a> {
             network_id: id_set(records.networks.len()),
             shape_id: id_set(records.trips.len() + records.shapes.len()),
             zone_id: id_set(records.stops.len()),
-            stop_times_trip_id: id_set(
-                records.stop_times_index.trip_id_set.len(),
-            ),
+            stop_times_trip_id: id_set(records.stop_times_index.trip_id_set.len()),
             fare_attributes_fare_id: id_set(records.fare_attributes.len()),
         };
         refs.agency_id.extend(
@@ -825,7 +851,7 @@ impl<'a> IdSets<'a> {
             records
                 .stops
                 .iter()
-                .filter_map(|r| r.row.get("zone_id").map(String::as_str)),
+                .filter_map(|r| r.row.get("zone_id")),
         );
         refs
     }
@@ -887,13 +913,13 @@ impl<'a> IdSets<'a> {
 /// Because `is_whitespace_derivative` runs on EVERY notice, this became quadratic:
 /// `mdb-2904` (85 MB, 3,763,204 `STM_056` findings alone) did not finish in 30 minutes,
 /// although it completed before the patch. The corpus run caught it.
-struct WhitespaceReferences<'a> {
+pub(crate) struct WhitespaceReferences<'a> {
     raw: IdSets<'a>,
     trimmed: IdSets<'a>,
 }
 
 impl<'a> WhitespaceReferences<'a> {
-    fn from_records(records: &'a EntityRecords) -> Self {
+    pub(crate) fn from_records(records: &'a EntityRecords) -> Self {
         let raw = IdSets::from_records(records);
         let trimmed = raw.trimmed();
         Self { raw, trimmed }
@@ -935,6 +961,21 @@ fn fill_service_ids(mut notices: Vec<Notice>, records: &EntityRecords) -> Vec<No
             if let Some(eid) = n.entity_id.as_deref() {
                 if let Some(&svc) = trip_service.get(eid) {
                     n.service_id = Some(svc.to_string());
+                }
+            }
+        }
+        if let Some(details) = n.details.as_mut() {
+            for i in 0.. {
+                let trip_key = format!("example_{i}_trip");
+                let Some(trip_id) = details.get(&trip_key).cloned() else {
+                    break;
+                };
+                let service_key = format!("example_{i}_service_id");
+                if details.contains_key(&service_key) {
+                    continue;
+                }
+                if let Some(&service_id) = trip_service.get(trip_id.as_str()) {
+                    details.insert(service_key, service_id.to_string());
                 }
             }
         }
@@ -1185,7 +1226,7 @@ fn build_pub_penalty_map(notices: &[Notice]) -> (f64, HashMap<String, f64>) {
         let e = rule_data
             .entry(n.rule_id.as_str())
             .or_insert((n.severity.weight(), 0));
-        e.1 += 1;
+        e.1 += score_instances(n);
     }
     let mut per_rule: HashMap<String, f64> = HashMap::new();
     let mut total = 0.0_f64;
@@ -1316,7 +1357,7 @@ fn build_closure_pub_penalty(closure_indices: &FxHashSet<usize>, notices: &[Noti
         let e = rule_data
             .entry(n.rule_id.as_str())
             .or_insert((n.severity.weight(), 0));
-        e.1 += 1;
+        e.1 += score_instances(n);
     }
     let mut total = 0.0_f64;
     for &(w, cnt) in rule_data.values() {
@@ -1326,6 +1367,18 @@ fn build_closure_pub_penalty(closure_indices: &FxHashSet<usize>, notices: &[Noti
 }
 
 // ── WP-10c: R9 Priority Score + Bucket Ordering ──────────────────────────────
+
+/// How many instances a notice stands for in the score. A summary that replaces many findings
+/// carries their real count in `details.instance_count`, so summarising a rule changes the
+/// presentation but not the score (2026-11-18); every other notice counts once.
+fn score_instances(n: &Notice) -> u32 {
+    n.details
+        .as_ref()
+        .and_then(|d| d.get("instance_count"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(1)
+}
 
 fn instance_multiplier(count: u32) -> f64 {
     if count <= 5 {
@@ -1452,7 +1505,7 @@ fn build_r9(notices: &[Notice], resolution: &SymptomResolution) -> R9Report {
             let base_effort = get_rule(rule_id)
                 .map(|m| m.base_effort)
                 .unwrap_or(first.base_effort);
-            let affected = indices.len() as u32;
+            let affected: u32 = indices.iter().map(|&i| score_instances(&notices[i])).sum();
             let multiplier = instance_multiplier(affected);
             let fix_effort = base_effort as f64 * multiplier;
             let realized_dep =
@@ -1471,7 +1524,8 @@ fn build_r9(notices: &[Notice], resolution: &SymptomResolution) -> R9Report {
             let score_delta = {
                 let mut removed: HashMap<&str, u32> = HashMap::new();
                 for &ci in &closure {
-                    *removed.entry(notices[ci].rule_id.as_str()).or_default() += 1;
+                    *removed.entry(notices[ci].rule_id.as_str()).or_default() +=
+                        score_instances(&notices[ci]);
                 }
                 round1(r5_overall(&r5_rules, &removed) - cur_overall)
             };
@@ -1693,10 +1747,12 @@ fn r5_rule_penalties(notices: &[Notice]) -> HashMap<&str, R5RulePenalty> {
             .or_insert_with(|| R5RulePenalty {
                 class: n.rule_class,
                 weight: n.severity.weight()
-                    * get_rule(&n.rule_id).map(|meta| meta.score_weight).unwrap_or(1.0),
+                    * get_rule(&n.rule_id)
+                        .map(|meta| meta.score_weight)
+                        .unwrap_or(1.0),
                 count: 0,
             })
-            .count += 1;
+            .count += score_instances(n);
     }
     rules
 }
@@ -1708,7 +1764,10 @@ fn r5_overall(rules: &HashMap<&str, R5RulePenalty>, removed: &HashMap<&str, u32>
     let remaining = |id: &str| {
         rules
             .get(id)
-            .map(|r| r.count.saturating_sub(removed.get(id).copied().unwrap_or(0)))
+            .map(|r| {
+                r.count
+                    .saturating_sub(removed.get(id).copied().unwrap_or(0))
+            })
             .unwrap_or(0)
     };
     let has_opr011 = remaining("OPR_011") > 0;
@@ -1738,12 +1797,13 @@ fn class_score(notices: &[Notice], class: RuleClass) -> f64 {
     let has_opr011 = notices.iter().any(|n| n.rule_id == "OPR_011");
     let has_stm033 = notices.iter().any(|n| n.rule_id == "STM_033");
     for n in notices.iter().filter(|n| n.rule_class == class) {
-        let e = per_rule.entry(n.rule_id.as_str()).or_insert_with(|| (
-                n.severity.weight()
-                    * notice_score_weight(n, has_opr011, has_stm033),
+        let e = per_rule.entry(n.rule_id.as_str()).or_insert_with(|| {
+            (
+                n.severity.weight() * notice_score_weight(n, has_opr011, has_stm033),
                 0,
-            ));
-        e.1 += 1;
+            )
+        });
+        e.1 += score_instances(n);
     }
     let penalty: f64 = per_rule
         .values()
@@ -1809,12 +1869,23 @@ fn build_metrics(
     file_stats: Vec<FileInfo>,
     coverage_complete: bool,
 ) -> FeedMetrics {
-    let shape_count = records
-        .shapes
-        .iter()
-        .map(|s| records.shape_interns.id(s))
-        .collect::<FxHashSet<_>>()
-        .len() as u32;
+    // Distinct shape ids among the points. Ids are interned (one index per distinct string),
+    // so mark indices instead of collecting `&str`s into a set: `collect` reserved the set for
+    // the POINT count (89.7M on mdb-2014, ~2.2 GB transient) for a few hundred thousand ids.
+    let shape_count = {
+        let mut seen = vec![false; records.shape_interns.len().max(1)];
+        let mut n = 0u32;
+        for s in &records.shapes {
+            // An index outside the table reads as "" like index 0, so it counts as index 0.
+            let i = s.shape_idx() as usize;
+            let slot = &mut seen[if i < records.shape_interns.len() { i } else { 0 }];
+            if !*slot {
+                *slot = true;
+                n += 1;
+            }
+        }
+        n
+    };
 
     let all_dates: FxHashSet<u32> = derived
         .calendar_bitmap
@@ -1845,7 +1916,10 @@ fn build_metrics(
         }
     }
 
-    // Calculate daily runs for frequency-based trips (floor((end-start)/headway))
+    // Daily runs for frequency-based trips. exact_times=1 starts a trip at every
+    // start + n*headway < end, i.e. ceil((end-start)/headway); a window that the headway
+    // does not divide evenly gets one more run than the floor. exact_times=0 stays an
+    // estimate of floor((end-start)/headway).
     let mut freq_runs: HashMap<&str, u32> = HashMap::new();
     for freq in &records.frequencies {
         if freq.trip_id.is_empty() {
@@ -1864,7 +1938,13 @@ fn build_metrics(
         if end_s <= start_s {
             continue;
         }
-        *freq_runs.entry(freq.trip_id.as_str()).or_insert(0) += (end_s - start_s) / hw;
+        let span = end_s - start_s;
+        let runs = if freq.exact_times == Some(1) {
+            span.div_ceil(hw)
+        } else {
+            span / hw
+        };
+        *freq_runs.entry(freq.trip_id.as_str()).or_insert(0) += runs;
     }
 
     // trip_count: frequency trips are expanded by their daily run count
@@ -1887,8 +1967,18 @@ fn build_metrics(
             active * multiplier
         })
         .sum();
-    let avg_daily_trips = if active_service_days > 0 {
-        total_trip_days as f64 / active_service_days as f64
+    // Average over the dates on which at least one trip runs: a calendar row that no trip
+    // uses (or a service whose trips were all removed) must not dilute the average.
+    let trip_days: FxHashSet<u32> = unique_trips
+        .values()
+        .copied()
+        .collect::<FxHashSet<&str>>()
+        .into_iter()
+        .filter_map(|svc| derived.calendar_bitmap.active_dates.get(svc))
+        .flat_map(|dates| dates.iter().copied())
+        .collect();
+    let avg_daily_trips = if !trip_days.is_empty() {
+        total_trip_days as f64 / trip_days.len() as f64
     } else {
         0.0
     };
@@ -1920,6 +2010,7 @@ fn build_metrics(
         shape_count,
         active_service_days,
         avg_daily_trips,
+        headway_coverage: Default::default(),
         feed_start_date,
         feed_end_date,
         service_start_date,
@@ -1953,6 +2044,31 @@ fn build_metrics(
 mod tests {
     use super::*;
     use gtfs_core::EntityType;
+
+    #[test]
+    fn shape_count_counts_distinct_shape_ids() {
+        use crate::k2::shapes::{ShapeInternTable, ShapePointRecord};
+        let mut ti = ShapeInternTable::new();
+        let a = ti.intern("A");
+        let b = ti.intern("B");
+        let p = |idx: u32| ShapePointRecord::new(idx, Some(1.0), Some(1.0), Some(1), None, 2);
+        // A, B repeated; one point with an empty id (0) and one outside the table: both read
+        // as "", so together they are ONE more id.
+        let mut records = crate::k2::EntityRecords {
+            shapes: vec![p(a), p(a), p(b), p(a), p(0), p(99)].into(),
+            shape_interns: ti,
+            ..Default::default()
+        };
+        let m = build_metrics(&[], &records, &crate::k5_derived::DerivedData::default(), vec![], true);
+        assert_eq!(m.shape_count, 3);
+        records.shapes.truncate(4);
+        let m = build_metrics(&[], &records, &crate::k5_derived::DerivedData::default(), vec![], true);
+        assert_eq!(m.shape_count, 2);
+        // Only an out-of-table index: it still reads as "" and counts once.
+        records.shapes = vec![p(a), p(99)].into();
+        let m = build_metrics(&[], &records, &crate::k5_derived::DerivedData::default(), vec![], true);
+        assert_eq!(m.shape_count, 2);
+    }
 
     fn notice(id: &str, rule_id: &str, severity: Severity, class: RuleClass) -> Notice {
         Notice {
@@ -2434,6 +2550,34 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_counts_as_the_findings_it_replaces() {
+        let one = |id: &str, details: Option<(&str, &str)>| {
+            let mut n = notice(id, "DQ_018", Severity::Orta, RuleClass::Quality);
+            n.details = details.map(|(k, v)| {
+                std::collections::BTreeMap::from([(k.to_string(), v.to_string())]).into()
+            });
+            n
+        };
+        let separate: Vec<Notice> = (0..51).map(|i| one(&format!("n{i}"), None)).collect();
+        let summary = vec![one("s", Some(("instance_count", "51")))];
+        assert_eq!(
+            class_score(&separate, RuleClass::Quality),
+            class_score(&summary, RuleClass::Quality)
+        );
+        let rules_sep = r5_rule_penalties(&separate);
+        let rules_sum = r5_rule_penalties(&summary);
+        assert_eq!(
+            r5_overall(&rules_sep, &HashMap::new()),
+            r5_overall(&rules_sum, &HashMap::new())
+        );
+        // Without the count a summary counts once, as before.
+        let bare = vec![one("b", None)];
+        assert!(
+            class_score(&bare, RuleClass::Quality) > class_score(&separate, RuleClass::Quality)
+        );
+    }
+
+    #[test]
     fn instance_multiplier_boundaries() {
         assert_eq!(instance_multiplier(1), 1.0);
         assert_eq!(instance_multiplier(5), 1.0);
@@ -2493,18 +2637,30 @@ mod tests {
     #[test]
     fn score_delta_matches_r5_without_the_rule() {
         let mut all: Vec<Notice> = (0..60)
-            .map(|i| notice(&format!("a{i}"), "RULE_A", Severity::Yuksek, RuleClass::Spec))
+            .map(|i| {
+                notice(
+                    &format!("a{i}"),
+                    "RULE_A",
+                    Severity::Yuksek,
+                    RuleClass::Spec,
+                )
+            })
             .collect();
         all.push(notice("b0", "RULE_B", Severity::Orta, RuleClass::Quality));
         let r9 = build_r9(&all, &resolve_symptoms(&all));
         let item = r9.items.iter().find(|i| i.rule_id == "RULE_A").unwrap();
 
-        let without: Vec<Notice> = all.iter().filter(|n| n.rule_id != "RULE_A").cloned().collect();
+        let without: Vec<Notice> = all
+            .iter()
+            .filter(|n| n.rule_id != "RULE_A")
+            .cloned()
+            .collect();
         let expected = r5_overall(&r5_rule_penalties(&without), &HashMap::new())
             - r5_overall(&r5_rule_penalties(&all), &HashMap::new());
         assert_eq!(item.score_delta, round1(expected));
         assert!(
-            (r5_overall(&r5_rule_penalties(&all), &HashMap::new()) - build_r5_unrounded(&all)).abs()
+            (r5_overall(&r5_rule_penalties(&all), &HashMap::new()) - build_r5_unrounded(&all))
+                .abs()
                 < 1e-9
         );
     }
@@ -2515,7 +2671,14 @@ mod tests {
     fn score_delta_does_not_depend_on_sample_count_past_saturation() {
         let delta = |n: usize| {
             let all: Vec<Notice> = (0..n)
-                .map(|i| notice(&format!("a{i}"), "RULE_A", Severity::Yuksek, RuleClass::Spec))
+                .map(|i| {
+                    notice(
+                        &format!("a{i}"),
+                        "RULE_A",
+                        Severity::Yuksek,
+                        RuleClass::Spec,
+                    )
+                })
                 .collect();
             build_r9(&all, &resolve_symptoms(&all)).items[0].score_delta
         };

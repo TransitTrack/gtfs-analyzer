@@ -16,6 +16,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "../examples/support/locale_titles.rs"]
+mod locale_titles;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -100,6 +103,8 @@ fn code_refs(text: &str) -> Vec<String> {
 #[test]
 fn every_rule_has_card_with_matching_metadata() {
     let mut problems: Vec<String> = Vec::new();
+    // Cards are Turkish: the R9 line carries the Turkish title (the registry title is English).
+    let tr_titles = locale_titles::turkish_titles(&repo_root());
 
     for rule in RULES {
         let path = card_path(rule.id);
@@ -115,12 +120,13 @@ fn every_rule_has_card_with_matching_metadata() {
             }
         };
 
-        // R9 message == title.
+        // R9 message == Turkish title.
+        let tr_title = tr_titles.get(rule.id).map_or(rule.title, String::as_str);
         match r9_message(&text) {
-            Some(msg) if msg == rule.title => {}
+            Some(msg) if msg == tr_title => {}
             Some(msg) => problems.push(format!(
-                "{}: R9 mesajı ≠ title\n    kart:     '{}'\n    registry: '{}'",
-                rule.id, msg, rule.title
+                "{}: R9 mesajı ≠ Türkçe başlık\n    kart:  '{}'\n    tr.ts: '{}'",
+                rule.id, msg, tr_title
             )),
             None => problems.push(format!("{}: R9 'Kural mesajı:' satırı bulunamadı", rule.id)),
         }
@@ -399,6 +405,44 @@ fn no_orphan_cards() {
         orphans.is_empty(),
         "\nYetim kart(lar):\n{}\n",
         orphans.join("\n")
+    );
+}
+
+/// The "Karışan komşular" table names neighbouring rules in its first column. A removed rule
+/// left there (STM_027 survived in four cards after 2026-07-28) sends the reader to a rule
+/// that no longer exists, so every rule named in that column must be in the registry.
+#[test]
+fn neighbour_tables_name_registered_rules() {
+    let valid: HashSet<&str> = RULES.iter().map(|r| r.id).collect();
+    let mut stale: Vec<String> = Vec::new();
+    for rule in RULES {
+        let path = card_path(rule.id);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(start) = text.find("## Karışan komşular") else {
+            continue;
+        };
+        let section = &text[start..];
+        let end = section[2..].find("\n## ").map_or(section.len(), |i| i + 2);
+        for line in section[..end].lines() {
+            let Some(rest) = line.strip_prefix("| **") else {
+                continue;
+            };
+            let Some(cell) = rest.split("**").next() else {
+                continue;
+            };
+            for id in rule_id_tokens(cell) {
+                if !valid.contains(id.as_str()) {
+                    stale.push(format!("{}: {id}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "\nKarışan komşular tablosunda registry'de olmayan kural:\n{}\n",
+        stale.join("\n")
     );
 }
 

@@ -9,8 +9,12 @@ except Exception:
 
 # Keep both validators under the same per-feed wall-clock budget so a slower
 # analyzer run is not turned into a false corpus discrepancy.
-ANALYZER_TIMEOUT=420
-MD_TIMEOUT=420
+# Was 420 s. In run 41518940787 the two 543 MB feeds (mdb-3215, mdb-784) hit it on
+# the MobilityData side at ~425 s while the analyzer took 282-298 s, so the run had
+# no complete timing for its heaviest feeds. 1800 s leaves room for both; the longest
+# shard in that run took 807 s against a 300-minute job limit.
+ANALYZER_TIMEOUT=1800
+MD_TIMEOUT=1800
 DOWNLOAD_TIMEOUT=300
 # `mdb-2014` could not be downloaded in run-31934698855 because it was 1.2 GB
 # (`download_status=failed`, both validators `not_run`), and a separate "residual" workflow
@@ -125,12 +129,57 @@ def small_notice(n):
           "file","line","field","observed_value","expected_value","details","message","remediation")
     return {k:n.get(k) for k in keep if n.get(k) not in (None,{},[])}
 
+def partial_from_events(events):
+    """The top-level `partial` object from an ijson event stream, or None. Stops at the first
+    top-level key after it, or at `notices`, so a complete run is not read to the end."""
+    builder=None
+    for prefix,event,value in events:
+        if prefix=="" and event=="map_key":
+            if builder is not None or value=="notices":
+                break
+            if value=="partial":
+                builder=_object_builder()
+            continue
+        if builder is not None:
+            builder.event(event,value)
+    return builder.value if builder is not None else None
+
+def _object_builder():
+    if ijson is not None:
+        return ijson.ObjectBuilder()
+    return _MiniBuilder()
+
+class _MiniBuilder:
+    """Minimal stand-in for ijson.ObjectBuilder (tests run without ijson)."""
+    def __init__(self):
+        self.value=None; self.stack=[]; self.key=None
+    def _put(self,v):
+        if not self.stack: self.value=v; return
+        top=self.stack[-1]
+        if isinstance(top,list): top.append(v)
+        else: top[self.key]=v
+    def event(self,event,value):
+        if event=="map_key": self.key=value
+        elif event in ("start_map","start_array"):
+            v={} if event=="start_map" else []
+            self._put(v); self.stack.append(v)
+        elif event in ("end_map","end_array"): self.stack.pop()
+        else: self._put(value)
+
+def small_partial(partial):
+    """The run's PartialReport, trimmed for the shard file (None when the run was complete)."""
+    if not isinstance(partial,dict):
+        return None
+    keys=("root_structural_errors","unavailable_files","skipped_stages","skipped_checks")
+    out={k:[str(x)[:300] for x in (partial.get(k) or [])[:50]] for k in keys}
+    return out if any(out.values()) else None
+
 def parse_analyzer(report):
     report=Path(report)
     out={"report_bytes":report.stat().st_size}
     by_rule=collections.Counter(); by_class=collections.Counter(); by_sev=collections.Counter()
     samples={}
-    status=None; scores=None
+    status=None; scores=None; partial=None
     if ijson is not None:
         try:
             with report.open("rb") as f:
@@ -144,6 +193,11 @@ def parse_analyzer(report):
             # ijson returns numbers as `Decimal`, and `Decimal` cannot be written to JSONL—
             # without conversion, writing the shard output raises TypeError.
             if r5: scores={k:float(v) for k,v in r5.items()}
+            # `partial` (PartialReport): which limit or structural error stopped part of the run.
+            # The engine omits the key on a complete run, so `ijson.items(f, "partial")` would scan
+            # the whole report for nothing; read top-level events only, up to "notices".
+            with report.open("rb") as f:
+                partial=partial_from_events(ijson.parse(f))
             with report.open("rb") as f:
                 for n in ijson.items(f,"notices.item"):
                     rid=n.get("rule_id") or "(none)"
@@ -159,6 +213,7 @@ def parse_analyzer(report):
             d=json.loads(report.read_text())
             status=d.get("status")
             scores=(d.get("reports") or {}).get("r5")
+            partial=d.get("partial")
             for n in d.get("notices",[]):
                 rid=n.get("rule_id") or "(none)"
                 by_rule[rid]+=1
@@ -176,6 +231,7 @@ def parse_analyzer(report):
       "by_severity":dict(by_sev),
       "samples":samples,
       "scores":scores,
+      "partial":small_partial(partial),
     })
     return out
 
@@ -251,13 +307,31 @@ def run_analyzer_profile(analyzer,z,work,profile):
     result["state"]=classify_analyzer(exit_code,report,stderr)
     return result
 
-def run_one(feed,root,analyzer,mdjar,profiles=("auto",)):
+def host_info():
+    """CPU and memory of the runner, so per-feed timings can be compared across shards."""
+    info={"nproc":os.cpu_count()}
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+            if line.startswith("model name"):
+                info["cpu_model"]=line.split(":",1)[1].strip(); break
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                info["mem_total_kb"]=int(line.split()[1]); break
+    except (OSError,ValueError,IndexError):
+        pass
+    return info
+
+def run_one(feed,root,analyzer,mdjar,profiles=("auto",),host=None):
     fid=feed["feed_id"]
     work=root/fid.replace("/","_")
     shutil.rmtree(work,ignore_errors=True)
     (work/"analyzer").mkdir(parents=True)
     (work/"md").mkdir(parents=True)
     result={"feed":feed,"started_at_epoch":time.time()}
+    if host: result["host"]=host
     z=work/"feed.zip"
 
     rc,err,download_meta=download(feed["url"],z)
@@ -283,7 +357,7 @@ def run_one(feed,root,analyzer,mdjar,profiles=("auto",)):
         return result
 
     stored=work/"stored-md.json"
-    stored_url=((download_meta.get("effective_url") or "").rsplit("/",1)[0]+"/report_8.0.1.json") if download_meta.get("effective_url") else feed["stored_md_report_url"]
+    stored_url=((download_meta.get("effective_url") or "").rsplit("/",1)[0]+f"/report_{os.environ.get('MD_VERSION', '9.0.1')}.json") if download_meta.get("effective_url") else feed["stored_md_report_url"]
     src,se,stored_meta=download(stored_url,stored,max_time=45,max_size=20_000_000)
     if src==0:
         try:
@@ -343,13 +417,14 @@ def main():
     root.mkdir(parents=True,exist_ok=True)
     analyzer=Path(args.analyzer).resolve(); mdjar=Path(args.md_jar).resolve()
     outp=Path(args.out); outp.parent.mkdir(parents=True,exist_ok=True)
+    host=host_info()
     with outp.open("w",encoding="utf-8") as fh:
         for i,feed in enumerate(feeds,1):
             print(f"[shard {args.shard}/{args.shards}] {i}/{len(feeds)} {feed['feed_id']} {feed.get('provider','')}",flush=True)
             try:
-                r=run_one(feed,root,analyzer,mdjar,profiles)
+                r=run_one(feed,root,analyzer,mdjar,profiles,host)
             except Exception as e:
-                r={"feed":feed,"runner_exception":repr(e),"finished_at_epoch":time.time()}
+                r={"feed":feed,"host":host,"runner_exception":repr(e),"finished_at_epoch":time.time()}
             fh.write(json.dumps(r,ensure_ascii=False,separators=(",",":"))+"\n")
             fh.flush()
     shutil.rmtree(root,ignore_errors=True)

@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_f64, parse_i32,
-    parse_u32, validate_enum, RowMap,
+    parse_u32, validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -20,6 +20,52 @@ pub struct PathwayRecord {
     pub min_width: Option<f64>,
     pub row: RowMap,
     pub line: u64,
+}
+
+/// The pathway row's own values on its row checks (PTH_004…PTH_028), so the planner card can
+/// name the pathway by its kind and ends. The shared step in lib.rs adds the station later and
+/// does not overwrite these. Only `details` keys are added.
+fn add_pathway_row_context(findings: &mut [gtfs_core::Notice], row: &RowMap) {
+    for finding in findings {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for key in [
+            "from_stop_id",
+            "to_stop_id",
+            "pathway_mode",
+            "is_bidirectional",
+            "length",
+            "traversal_time",
+            "stair_count",
+            "max_slope",
+            "min_width",
+        ] {
+            if let Some(value) = get_trimmed_field(row, key).filter(|v| !v.is_empty()) {
+                details.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+}
+
+/// Feed summaries (PTH_008/009/025/029): each example pathway's ends and kind, so the card can
+/// name the examples instead of listing pathway codes. Only `details` keys are added.
+fn add_pathway_examples(
+    details: &mut std::collections::BTreeMap<String, String>,
+    examples: &[String],
+    records: &[PathwayRecord],
+) {
+    for (i, id) in examples.iter().enumerate() {
+        let Some(rec) = records.iter().find(|r| &r.pathway_id == id) else {
+            continue;
+        };
+        details.insert(
+            format!("example_{i}_from_stop_id"),
+            rec.from_stop_id.clone(),
+        );
+        details.insert(format!("example_{i}_to_stop_id"), rec.to_stop_id.clone());
+        if let Some(mode) = rec.pathway_mode {
+            details.insert(format!("example_{i}_pathway_mode"), mode.to_string());
+        }
+    }
 }
 
 pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::Notice>) {
@@ -40,9 +86,11 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
     let mut pth029_count: u32 = 0;
     let mut pth029_examples: Vec<String> = Vec::new();
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let first_notice = notices.len();
+        let row_map = build_row_map(&columns, row);
         let pathway_id = get_raw_field(&row_map, "pathway_id")
             .unwrap_or("")
             .to_string();
@@ -60,8 +108,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("pathway_id"),
                 Some(String::new()),
                 None,
-                "pathway_id zorunludur.".to_string(),
-                "Her geçide benzersiz bir pathway_id verin.",
+                "pathway_id is required.".to_string(),
+                "Give every pathway a unique pathway_id.",
             ));
         }
 
@@ -107,8 +155,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("pathway_mode"),
                 Some(String::new()),
                 None,
-                "pathway_mode zorunludur.".to_string(),
-                "pathway_mode değerini 1-7 arasında girin.",
+                "pathway_mode is required.".to_string(),
+                "Set pathway_mode to a value between 1 and 7.",
             ));
         }
         if get_trimmed_field(&row_map, "is_bidirectional") == Some("") {
@@ -123,8 +171,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("is_bidirectional"),
                 Some(String::new()),
                 None,
-                "is_bidirectional zorunludur.".to_string(),
-                "is_bidirectional değerini 0 veya 1 girin.",
+                "is_bidirectional is required.".to_string(),
+                "Set is_bidirectional to 0 or 1.",
             ));
         }
 
@@ -198,8 +246,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("from_stop_id"),
                 Some(String::new()),
                 None,
-                "from_stop_id zorunludur.".to_string(),
-                "Geçidin başlangıç durağını girin.",
+                "from_stop_id is required.".to_string(),
+                "Enter the pathway start stop.",
             ));
         }
         if get_raw_field(&row_map, "to_stop_id").map(str::trim) == Some("") {
@@ -214,8 +262,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("to_stop_id"),
                 Some(String::new()),
                 None,
-                "to_stop_id zorunludur.".to_string(),
-                "Geçidin bitiş durağını girin.",
+                "to_stop_id is required.".to_string(),
+                "Enter the pathway end stop.",
             ));
         }
         if !from_stop_id.is_empty() && from_stop_id == to_stop_id {
@@ -231,8 +279,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("from_stop_id|to_stop_id"),
                 Some(from_stop_id.to_string()),
                 None,
-                "from_stop_id ve to_stop_id aynı.".to_string(),
-                "Her pathway satırında iki farklı durak belirtin.",
+                "from_stop_id and to_stop_id are the same.".to_string(),
+                "Specify two different stops in each pathway row.",
             ));
         }
 
@@ -251,8 +299,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("pathway_mode|is_bidirectional"),
                 Some("pathway_mode=7, is_bidirectional=1".to_string()),
                 Some("is_bidirectional=0".to_string()),
-                "Çıkış kapısı geçitleri çift yönlü olamaz.".to_string(),
-                "pathway_mode=7 için is_bidirectional değerini 0 olarak ayarlayın.",
+                "Exit gate pathways cannot be bidirectional.".to_string(),
+                "Set is_bidirectional to 0 for pathway_mode=7.",
             ));
         }
 
@@ -271,7 +319,7 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                     get_trimmed_field(&row_map, "max_slope").map(str::to_string),
                     None,
                     err,
-                    "max_slope için geçerli bir sayısal değer girin.",
+                    "Enter max_slope as a decimal number.",
                 ));
                 None
             }
@@ -291,8 +339,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 Some("max_slope"),
                 max_slope.map(|v| v.to_string()),
                 Some("pathway_mode 1 or 3".to_string()),
-                "max_slope yalnızca pathway_mode 1 veya 3 için geçerlidir.".to_string(),
-                "max_slope yalnızca yürüme yolu veya hareketli yürüme yolu geçitlerinde kullanın.",
+                "max_slope is only valid for pathway_mode 1 or 3.".to_string(),
+                "The specification recommends max_slope only for walkways (pathway_mode=1) and moving sidewalks (3).",
             ));
         }
 
@@ -304,9 +352,9 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                 notices.push(make_k2_notice(
                     &mut counter, "PTH_027", EntityType::Pathway, entity_id.clone(),
                     Some(&row_map), &file.name, Some(line), Some("stair_count"),
-                    Some("0".to_string()), Some("0 dışında tam sayı".to_string()),
-                    "stair_count sıfır olamaz — pozitif değer yukarı, negatif aşağı yönü gösterir.".to_string(),
-                    "stair_count değerini gerçek basamak sayısıyla (yukarı için pozitif, aşağı için negatif) değiştirin ya da alanı boş bırakın.",
+                    Some("0".to_string()), Some("non-zero integer".to_string()),
+                    "stair_count cannot be zero — a positive value means up, a negative value means down.".to_string(),
+                    "Change stair_count to the real number of steps (positive going up, negative going down) or leave the field empty.",
                 ));
                 None
             }
@@ -316,8 +364,8 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                     &mut counter, "PTH_027", EntityType::Pathway, entity_id.clone(),
                     Some(&row_map), &file.name, Some(line), Some("stair_count"),
                     get_trimmed_field(&row_map, "stair_count").map(str::to_string),
-                    Some("0 dışında tam sayı".to_string()), err,
-                    "stair_count değerini tam sayı olarak girin (yukarı için pozitif, aşağı için negatif).",
+                    Some("non-zero integer".to_string()), err,
+                    "Enter stair_count as an integer (positive going up, negative going down).",
                 ));
                 None
             }
@@ -361,14 +409,15 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
                     Some(sign.len().to_string()),
                     Some("≤ 255 karakter".to_string()),
                     format!(
-                        "signposted_as alanı {} karakter uzunluğunda; önerilen maksimum 255.",
+                        "signposted_as is {} characters long; the recommended maximum is 255.",
                         sign.len()
                     ),
-                    "signposted_as değerini 255 karakterin altına kısaltın.",
+                    "Keep the signposted_as value under 255 characters.",
                 ));
             }
         }
 
+        add_pathway_row_context(&mut notices[first_notice..], &row_map);
         records.push(PathwayRecord {
             pathway_id,
             from_stop_id: from_stop_id.to_string(),
@@ -400,13 +449,14 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
             Some("max_slope"),
             Some(pth009_count.to_string()),
             None,
-            format!("{pth009_count} yürüme yolu geçidinde (pathway_mode=1) max_slope eksik."),
-            "İlgili pathways.txt kayıtlarına max_slope ekleyin veya veri kaynağını düzeltin.",
+            format!("max_slope is missing on {pth009_count} walkway pathways (pathway_mode=1)."),
+            "Add max_slope to the affected pathways.txt records, or fix the data source.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_pathways".to_string(), pth009_count.to_string());
         if !pth009_examples.is_empty() {
             d.insert("example_pathways".to_string(), pth009_examples.join(", "));
+            add_pathway_examples(&mut d, &pth009_examples, &records);
         }
         n.details = Some(d.into());
         notices.push(n);
@@ -425,13 +475,14 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
             Some("stair_count"),
             Some(pth008_count.to_string()),
             None,
-            format!("{pth008_count} merdiven geçidinde (pathway_mode=2) stair_count eksik."),
-            "İlgili pathways.txt kayıtlarına stair_count ekleyin veya veri kaynağını düzeltin.",
+            format!("stair_count is missing on {pth008_count} stairs pathways (pathway_mode=2)."),
+            "Add stair_count to the affected pathways.txt records, or fix the data source.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_pathways".to_string(), pth008_count.to_string());
         if !pth008_examples.is_empty() {
             d.insert("example_pathways".to_string(), pth008_examples.join(", "));
+            add_pathway_examples(&mut d, &pth008_examples, &records);
         }
         n.details = Some(d.into());
         notices.push(n);
@@ -439,12 +490,13 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
     if pth029_count > 0 {
         let mut n = make_k2_notice(&mut counter, "PTH_029", EntityType::Feed, None, None,
             &file.name, None, Some("traversal_time"), Some(pth029_count.to_string()), None,
-            format!("{pth029_count} yürüyen bant/yürüyen merdiven/asansör kaydında önerilen traversal_time eksik."),
-            "pathway_mode 3, 4 veya 5 olan kayıtlara saniye cinsinden traversal_time ekleyin.");
+            format!("The recommended traversal_time is missing on {pth029_count} moving sidewalk/escalator/elevator records."),
+            "Add traversal_time in seconds to records whose pathway_mode is 3, 4, or 5.");
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_pathways".to_string(), pth029_count.to_string());
         if !pth029_examples.is_empty() {
             d.insert("example_pathways".to_string(), pth029_examples.join(", "));
+            add_pathway_examples(&mut d, &pth029_examples, &records);
         }
         n.details = Some(d.into());
         notices.push(n);
@@ -461,13 +513,14 @@ pub fn validate_pathways(file: &RawFile) -> (Vec<PathwayRecord>, Vec<gtfs_core::
             Some("length"),
             Some(pth025_count.to_string()),
             None,
-            format!("{pth025_count} walkway/fare gate/exit gate kaydında önerilen length eksik."),
-            "pathway_mode 1, 6 veya 7 olan kayıtlara metre cinsinden length ekleyin.",
+            format!("The recommended length is missing on {pth025_count} walkway/fare gate/exit gate records."),
+            "Add length in metres to records whose pathway_mode is 1, 6, or 7.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_pathways".to_string(), pth025_count.to_string());
         if !pth025_examples.is_empty() {
             d.insert("example_pathways".to_string(), pth025_examples.join(", "));
+            add_pathway_examples(&mut d, &pth025_examples, &records);
         }
         n.details = Some(d.into());
         notices.push(n);
@@ -496,7 +549,7 @@ fn parse_enum_u32(
                 if !validate_enum(&v.to_string(), allowed) {
                     let allowed_str = allowed.join(", ");
                     let remediation =
-                        format!("{field} için şu değerlerden birini kullanın: {allowed_str}.");
+                        format!("Use one of these values for {field}: {allowed_str}.");
                     notices.push(make_k2_notice(
                         counter,
                         rule_id,
@@ -508,7 +561,7 @@ fn parse_enum_u32(
                         Some(field),
                         Some(v.to_string()),
                         Some(allowed_str.clone()),
-                        format!("{field} geçerli bir değer değil."),
+                        format!("{field} is not a valid value."),
                         &remediation,
                     ));
                 }
@@ -518,7 +571,7 @@ fn parse_enum_u32(
         Err(err) => {
             let allowed_str = allowed.join(", ");
             let remediation =
-                format!("{field} için şu değerlerden birini kullanın: {allowed_str}.");
+                format!("Use one of these values for {field}: {allowed_str}.");
             notices.push(make_k2_notice(
                 counter,
                 rule_id,
@@ -566,8 +619,8 @@ fn parse_nonnegative_f64(
                         Some(field),
                         Some(v.to_string()),
                         Some(">= 0".to_string()),
-                        format!("{field} alanı negatif olamaz."),
-                        "Alanı sıfır veya pozitif bir değere ayarlayın.",
+                        format!("{field} cannot be negative."),
+                        "Set the field to zero or a positive value.",
                     ));
                 }
             }
@@ -586,7 +639,7 @@ fn parse_nonnegative_f64(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 None,
                 err,
-                "Alanı geçerli bir sayısal değere ayarlayın.",
+                "Set the field to a valid numeric value.",
             ));
             None
         }
@@ -621,8 +674,8 @@ fn parse_positive_f64(
                         Some(field),
                         Some(v.to_string()),
                         Some("> 0".to_string()),
-                        format!("{field} alanı pozitif olmalıdır."),
-                        "Alanı pozitif bir değere ayarlayın.",
+                        format!("{field} must be positive."),
+                        "Set the field to a positive value.",
                     ));
                 }
             }
@@ -641,7 +694,7 @@ fn parse_positive_f64(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 None,
                 err,
-                "Alanı geçerli bir sayısal değere ayarlayın.",
+                "Set the field to a valid numeric value.",
             ));
             None
         }
@@ -676,8 +729,8 @@ fn parse_positive_u32(
                         Some(field),
                         Some(v.to_string()),
                         Some("> 0".to_string()),
-                        format!("{field} alanı pozitif olmalıdır."),
-                        "Alanı pozitif bir tam sayıya ayarlayın.",
+                        format!("{field} must be positive."),
+                        "Set the field to a positive integer.",
                     ));
                 }
             }
@@ -696,7 +749,7 @@ fn parse_positive_u32(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 None,
                 err,
-                "Alanı geçerli bir tam sayıya ayarlayın.",
+                "Set the field to a valid integer.",
             ));
             None
         }
@@ -745,6 +798,20 @@ mod tests {
         assert_eq!(pth009.len(), 1, "PTH_009 feed-seviyesi tek notice olmalı");
         let n = pth009[0];
         assert_eq!(n.entity_type, EntityType::Feed);
+        // Planner context: each example's ends and kind (details only).
+        let d = n.details.as_ref().expect("PTH_009 details");
+        assert_eq!(
+            d.get("example_0_from_stop_id").map(String::as_str),
+            Some("S1")
+        );
+        assert_eq!(
+            d.get("example_0_to_stop_id").map(String::as_str),
+            Some("S2")
+        );
+        assert_eq!(
+            d.get("example_0_pathway_mode").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(n.field.as_deref(), Some("max_slope"));
         assert_eq!(
             n.details

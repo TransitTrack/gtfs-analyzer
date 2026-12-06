@@ -2,7 +2,8 @@ use gtfs_core::EntityType;
 use std::collections::HashMap;
 
 use super::common::{
-    build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_gtfs_time, RowMap,
+    add_row_fields, build_row_map, get_raw_field, get_trimmed_field, make_k2_notice,
+    parse_gtfs_time, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -16,14 +17,20 @@ pub struct TimeframeRecord {
     pub line: u64,
 }
 
+/// Planner context for timeframe findings (K2 and K4): the timeframe as written.
+pub const TIMEFRAME_FIELDS: &[&str] =
+    &["timeframe_group_id", "start_time", "end_time", "service_id"];
+
 pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let group_id = get_raw_field(&row_map, "timeframe_group_id")
             .unwrap_or("")
             .to_string();
@@ -40,9 +47,9 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                 Some(line),
                 Some("timeframe_group_id"),
                 None,
-                Some("dolu".to_string()),
-                "timeframe_group_id zorunludur.".to_string(),
-                "Her zaman dilimi kaydı için bir timeframe_group_id girin.",
+                Some("non-empty".to_string()),
+                "timeframe_group_id is required.".to_string(),
+                "Enter a timeframe_group_id for each timeframe record.",
             ));
         }
 
@@ -65,7 +72,7 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                     get_trimmed_field(&row_map, "start_time").map(str::to_string),
                     Some("HH:MM:SS".to_string()),
                     err,
-                    "start_time için HH:MM:SS formatında geçerli bir değer girin.",
+                    "Enter a valid start_time in HH:MM:SS format.",
                 ));
                 None
             }
@@ -86,7 +93,7 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                     get_trimmed_field(&row_map, "end_time").map(str::to_string),
                     Some("HH:MM:SS".to_string()),
                     err,
-                    "end_time için HH:MM:SS formatında geçerli bir değer girin.",
+                    "Enter a valid end_time in HH:MM:SS format.",
                 ));
                 None
             }
@@ -113,9 +120,9 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
             notices.push(make_k2_notice(
                 &mut counter, "TFR_007", EntityType::Row, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some(missing), Some(String::new()),
-                Some("dolu".to_string()),
-                format!("{present} tanımlıyken {missing} da tanımlanmalıdır."),
-                "timeframes.txt'te start_time ve end_time alanlarını birlikte doldurun veya ikisini de boş bırakın.",
+                Some("non-empty".to_string()),
+                format!("{missing} must also be set when {present} is set."),
+                "Fill in start_time and end_time together in timeframes.txt, or leave both empty.",
             ));
         }
 
@@ -140,8 +147,8 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                     Some(field),
                     get_trimmed_field(&row_map, field).map(str::to_string),
                     Some("<= 24:00:00".to_string()),
-                    format!("{field} değeri 24:00:00'dan büyük olamaz."),
-                    "timeframes.txt'te start_time/end_time değerlerini 24:00:00 ve altına indirin.",
+                    format!("{field} cannot be greater than 24:00:00."),
+                    "Lower the start_time/end_time values in timeframes.txt to 24:00:00 or below.",
                 ));
             }
         }
@@ -162,12 +169,13 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                     Some("end_time"),
                     get_trimmed_field(&row_map, "end_time").map(str::to_string),
                     Some("> start_time".to_string()),
-                    "end_time, start_time'dan büyük olmalıdır.".to_string(),
-                    "end_time değerini start_time'dan sonraya ayarlayın.",
+                    "end_time must be greater than start_time.".to_string(),
+                    "Set end_time to be after start_time.",
                 ));
             }
         }
 
+        add_row_fields(&row_map, TIMEFRAME_FIELDS, &mut notices[first_notice..]);
         records.push(TimeframeRecord {
             timeframe_group_id: group_id,
             start_time,
@@ -204,11 +212,20 @@ pub fn validate_timeframes(file: &RawFile) -> (Vec<TimeframeRecord>, Vec<gtfs_co
                     &file.name, Some(cur_line), Some("start_time"),
                     Some(format!("{cur_line} / {prev_line}")), None,
                     format!(
-                        "timeframe_group_id '{}' service_id '{}': {prev_st}–{prev_et}s ile {cur_st}s aralıkları örtüşüyor.",
+                        "timeframe_group_id '{}' service_id '{}': the ranges {prev_st}–{prev_et}s and {cur_st}s overlap.",
                         group_id, service_id
                     ),
-                    "Aynı grup ve service_id içindeki zaman aralıklarının örtüşmediğinden emin olun.",
+                    "Ensure time intervals within the same group and service_id do not overlap.",
                 ));
+                // Planner context: the calendar and the two ranges that overlap.
+                let hms = |s: u64| format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60);
+                if let Some(last) = notices.last_mut() {
+                    let d = last.details.get_or_insert_with(Default::default);
+                    d.insert("service_id".to_string(), service_id.to_string());
+                    d.insert("previous_start".to_string(), hms(prev_st));
+                    d.insert("previous_end".to_string(), hms(prev_et));
+                    d.insert("start_time".to_string(), hms(cur_st));
+                }
             }
         }
     }

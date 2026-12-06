@@ -13,12 +13,18 @@ use gtfs_pipeline::{
     build_derived_with_files, build_entity_map, build_feed_summary, build_name_index,
     check_cross_ref_with_whitespace_roots, check_rule_scope, collect_file_stats, parse_with_limits,
     prepare_k7_notices, reconcile_flex_stop_requirement, report_k7_prepared,
-    validate_k2_with_whitespace_roots, DerivedData, EntityRecords, FileAvailability, FileInfo,
-    WhitespaceSuppressions, GTFS_JP_FILES,
+    resolve_validation_date, validate_k2_with_whitespace_roots, DerivedData, EntityRecords,
+    FileAvailability, FileInfo, ValidationClock, WhitespaceSuppressions, GTFS_JP_FILES,
 };
 
 #[cfg(feature = "sdk-en")]
 mod i18n;
+
+// `web-sys` writes the console timings and logs below, which `quiet` compiles out. With `quiet`
+// on (the public SDK build, and clippy's `--all-features`) Cargo would report the dependency as
+// unused; this reference keeps it named there. No code is added: the crate is linked either way.
+#[cfg(feature = "quiet")]
+use web_sys as _;
 
 macro_rules! t_start {
     ($label:expr) => {{
@@ -55,7 +61,8 @@ macro_rules! wasm_warn {
 
 #[wasm_bindgen(start)]
 pub fn wasm_init() {
-    wasm_warn!("[GTFS WASM] binary v6 yüklendi");
+    gtfs_pipeline::zone_offset::set_zone_offset_provider(intl_zone_offset);
+    wasm_warn!("[GTFS WASM] binary v6 loaded");
 }
 
 // With the `threads` feature enabled, exposes `init_thread_pool(n)` to JS; the UI calls
@@ -200,7 +207,7 @@ fn log_zip_ratio_report(entries: &[(String, u64, u64)]) {
             max_u_name = name.clone();
         }
         lines.push(format!(
-            "  {name}: açılmış {:.1} MiB / sıkıştırılmış {:.1} MiB = {:.1}:1",
+            "  {name}: decompressed {:.1} MiB / compressed {:.1} MiB = {:.1}:1",
             mib(*u),
             mib(*c),
             ratio
@@ -212,11 +219,11 @@ fn log_zip_ratio_report(entries: &[(String, u64, u64)]) {
         total_u as f64 / total_c as f64
     };
     let report = format!(
-        "[zip-calib] #46 decompression-guard kalibrasyon (merkezi-dizin, decompress YOK)\n{}\n\
-         — en yuksek oran: {max_ratio_name} = {:.1}:1  -> onerilen max_ratio ~ {} (x3)\n\
-         — en buyuk girdi: {max_u_name} = {:.1} MiB  -> onerilen max_entry ~ {:.0} MiB (x2)\n\
-         — toplam acilmis: {:.1} MiB (feed orani {:.1}:1)  -> onerilen max_total ~ {:.0} MiB (x2, wasm64 zarfi altinda)\n\
-         — MAX_PREALLOC feed'den bagimsiz (64 MiB placeholder makul)",
+        "[zip-calib] #46 decompression-guard calibration (central directory, NO decompression)\n{}\n\
+         — highest ratio: {max_ratio_name} = {:.1}:1  -> suggested max_ratio ~ {} (x3)\n\
+         — largest entry: {max_u_name} = {:.1} MiB  -> suggested max_entry ~ {:.0} MiB (x2)\n\
+         — total decompressed: {:.1} MiB (feed ratio {:.1}:1)  -> suggested max_total ~ {:.0} MiB (x2, within the wasm64 envelope)\n\
+         — MAX_PREALLOC does not depend on the feed (a 64 MiB placeholder is reasonable)",
         lines.join("\n"),
         max_ratio,
         (max_ratio * 3.0).ceil() as u64,
@@ -280,10 +287,11 @@ pub fn shape_coords_of(cache: &CachedState, shape_id: String) -> JsValue {
 }
 
 /// Full pipeline: K1–K7 in one call (for flows without a config panel).
-/// `today` = the browser's local date; use [`validate_with_today`] for deterministic output.
+/// `today` = now in the feed's `agency_timezone` (the browser's local date when the feed has no
+/// valid zone); use [`validate_with_today`] for deterministic output.
 #[wasm_bindgen]
 pub fn validate(zip_bytes: Vec<u8>, config_delta_json: String) -> JsValue {
-    validate_with_today(zip_bytes, config_delta_json, today_yyyymmdd())
+    validate_with_clock(zip_bytes, &config_delta_json, now_clock())
 }
 
 /// The SAME pipeline as [`validate`]; the only difference is that `today` is supplied externally.
@@ -309,20 +317,104 @@ pub fn validate_with_today(zip_bytes: Vec<u8>, config_delta_json: String, today:
         return fatal_js(
             FatalError::new(
                 FatalCode::InvalidInput,
-                format!("Geçersiz 'today' değeri: {today} (beklenen YYYYMMDD, ör. 20260716)"),
+                format!("Invalid 'today' value: {today} (expected YYYYMMDD, e.g. 20260716)"),
             )
             .variant("today")
             .param("today", today),
         );
     }
-    let config = match parse_config(&config_delta_json) {
+    validate_with_clock(zip_bytes, &config_delta_json, ValidationClock::Fixed(today))
+}
+
+fn validate_with_clock(zip_bytes: Vec<u8>, config_delta_json: &str, clock: ValidationClock) -> JsValue {
+    if zip_bytes.len() > MAX_INPUT_BYTES {
+        return fatal_js(
+            FatalError::new(
+                FatalCode::ResourceLimit,
+                "Input ZIP exceeds the SDK safety limit.",
+            )
+            .variant("input_size"),
+        );
+    }
+    let config = match parse_config(config_delta_json) {
         Ok(c) => c,
         Err(e) => return fatal_js(e),
     };
-    match run_full_pipeline(&zip_bytes, &config, today) {
+    match run_full_pipeline(&zip_bytes, &config, clock) {
         ValidateResult::Fatal(err) => fatal_js(err),
         result => to_js(&result),
     }
+}
+
+/// "Now" for the default (date-less) entry points: the current instant, resolved against the
+/// feed's agency_timezone in the pipeline; the browser's local date is the fallback.
+fn now_clock() -> ValidationClock {
+    ValidationClock::Now {
+        utc_epoch_secs: (js_sys::Date::now() / 1000.0) as i64,
+        local_fallback: today_yyyymmdd(),
+        zone_date: intl_zone_date,
+    }
+}
+
+/// YYYYMMDD of a Unix instant in `zone`, from the host's `Intl` tz data. Using chrono-tz here
+/// would link its transition tables (~0.9 MB) into the SDK binary. `None` (machine-date
+/// fallback) when the host does not know the zone.
+fn intl_zone_date(zone: &str, utc_epoch_secs: i64) -> Option<u32> {
+    let [y, m, d, ..] = intl_local_parts(zone, utc_epoch_secs)?;
+    Some(y * 10_000 + m * 100 + d)
+}
+
+/// Offset in seconds east of UTC of `zone` at the instant, from the host's `Intl` (see
+/// `gtfs_pipeline::zone_offset`; installed at start-up so chrono-tz tables stay out of WASM).
+fn intl_zone_offset(zone: &str, utc_epoch_secs: i64) -> Option<i32> {
+    let [y, mo, d, h, mi, s] = intl_local_parts(zone, utc_epoch_secs)?;
+    // Intl may print midnight as hour 24 in some engines; Date.UTC normalises it.
+    let local_ms = js_sys::Date::utc(y as f64, mo as f64 - 1.0)
+        + ((d as f64 - 1.0) * 86_400.0 + h as f64 * 3600.0 + mi as f64 * 60.0 + s as f64) * 1000.0;
+    Some(((local_ms / 1000.0) as i64 - utc_epoch_secs) as i32)
+}
+
+/// [year, month, day, hour, minute, second] of the instant in `zone`, via Intl.DateTimeFormat.
+/// `None` when the host does not know the zone.
+fn intl_local_parts(zone: &str, utc_epoch_secs: i64) -> Option<[u32; 6]> {
+    use js_sys::{Array, Object, Reflect};
+    let opts = Object::new();
+    for (k, v) in [
+        ("timeZone", zone),
+        ("year", "numeric"),
+        ("month", "numeric"),
+        ("day", "numeric"),
+        ("hour", "numeric"),
+        ("minute", "numeric"),
+        ("second", "numeric"),
+        ("hourCycle", "h23"),
+    ] {
+        Reflect::set(&opts, &k.into(), &v.into()).ok()?;
+    }
+    let ctor = Reflect::get(&js_sys::global(), &"Intl".into())
+        .and_then(|intl| Reflect::get(&intl, &"DateTimeFormat".into()))
+        .ok()?;
+    let args = Array::of2(&"en-US".into(), &opts);
+    // Reflect::construct catches the RangeError an unknown zone throws.
+    let fmt: js_sys::Intl::DateTimeFormat =
+        Reflect::construct(ctor.unchecked_ref::<js_sys::Function>(), &args).ok()?.unchecked_into();
+    let date = js_sys::Date::new(&JsValue::from_f64(utc_epoch_secs as f64 * 1000.0));
+    let mut out = [None; 6];
+    for part in fmt.format_to_parts(&date).iter() {
+        let get = |key: &str| Reflect::get(&part, &key.into()).ok().and_then(|v| v.as_string());
+        let value = get("value").and_then(|v| v.parse::<u32>().ok());
+        let slot = match get("type").as_deref() {
+            Some("year") => 0,
+            Some("month") => 1,
+            Some("day") => 2,
+            Some("hour") => 3,
+            Some("minute") => 4,
+            Some("second") => 5,
+            _ => continue,
+        };
+        out[slot] = value;
+    }
+    Some([out[0]?, out[1]?, out[2]?, out[3]?, out[4]?, out[5]?])
 }
 
 /// Coarse YYYYMMDD validation: return Fatal early instead of passing a meaningless date to the
@@ -340,7 +432,7 @@ pub fn prepare(
     config_delta_json: String,
     on_stage: &js_sys::Function,
 ) -> Result<CachedState, JsValue> {
-    prepare_with_today(zip_bytes, config_delta_json, on_stage, today_yyyymmdd())
+    prepare_with_clock(zip_bytes, &config_delta_json, on_stage, now_clock())
 }
 
 /// Deterministic K1–K5 preparation; `today` is used by K4 cross-reference date checks.
@@ -364,22 +456,40 @@ pub fn prepare_with_today(
         return Err(fatal_js(
             FatalError::new(
                 FatalCode::InvalidInput,
-                format!("Geçersiz 'today' değeri: {today} (beklenen YYYYMMDD, ör. 20260716)"),
+                format!("Invalid 'today' value: {today} (expected YYYYMMDD, e.g. 20260716)"),
             )
             .variant("today")
             .param("today", today),
         ));
     }
+    prepare_with_clock(zip_bytes, &config_delta_json, on_stage, ValidationClock::Fixed(today))
+}
+
+fn prepare_with_clock(
+    zip_bytes: Vec<u8>,
+    config_delta_json: &str,
+    on_stage: &js_sys::Function,
+    clock: ValidationClock,
+) -> Result<CachedState, JsValue> {
+    if zip_bytes.len() > MAX_INPUT_BYTES {
+        return Err(fatal_js(
+            FatalError::new(
+                FatalCode::ResourceLimit,
+                "Input ZIP exceeds the SDK safety limit.",
+            )
+            .variant("input_size"),
+        ));
+    }
     // Service-day normalization happens in K2 (run_k1_k5), so config is required here.
     // A service_day_start_hour change does not affect cached records → reload the files.
-    let config = parse_config(&config_delta_json).map_err(fatal_js)?;
+    let config = parse_config(config_delta_json).map_err(fatal_js)?;
     wasm_log!(format!(
         "[mem] K0 input Vec: len={} cap={} bytes ({:.1} MB)",
         zip_bytes.len(),
         zip_bytes.capacity(),
         zip_bytes.capacity() as f64 / 1_048_576.0
     ));
-    run_k1_k5(&zip_bytes, &config, on_stage, today).map_err(fatal_js)
+    run_k1_k5(&zip_bytes, &config, on_stage, clock).map_err(fatal_js)
 }
 
 /// Runs K6+K7 from the cache.
@@ -390,7 +500,7 @@ pub fn rerun_k6_k7(
     config_delta_json: String,
     on_stage: &js_sys::Function,
 ) -> JsValue {
-    rerun_k6_k7_with_today(cache, config_delta_json, on_stage, today_yyyymmdd())
+    rerun_k6_k7_inner(cache, &config_delta_json, on_stage, now_clock())
 }
 
 /// Deterministic K6+K7 rerun; `today` is used by calendar and service checks.
@@ -405,25 +515,27 @@ pub fn rerun_k6_k7_with_today(
         return fatal_js(
             FatalError::new(
                 FatalCode::InvalidInput,
-                format!("Geçersiz 'today' değeri: {today} (beklenen YYYYMMDD, ör. 20260716)"),
+                format!("Invalid 'today' value: {today} (expected YYYYMMDD, e.g. 20260716)"),
             )
             .variant("today")
             .param("today", today),
         );
     }
-    rerun_k6_k7_inner(cache, &config_delta_json, on_stage, today)
+    rerun_k6_k7_inner(cache, &config_delta_json, on_stage, ValidationClock::Fixed(today))
 }
 
 fn rerun_k6_k7_inner(
     cache: &CachedState,
     config_delta_json: &str,
     on_stage: &js_sys::Function,
-    today: u32,
+    clock: ValidationClock,
 ) -> JsValue {
     let config = match parse_config(config_delta_json) {
         Ok(c) => c,
         Err(e) => return fatal_js(e),
     };
+    let resolved_date = resolve_validation_date(&cache.records, clock);
+    let today = resolved_date.date;
 
     let t = js_sys::Date::now();
     t_start!("K6-analytics");
@@ -474,13 +586,14 @@ fn rerun_k6_k7_inner(
 
     let t = js_sys::Date::now();
     let coverage_complete = coverage_complete_of(&partial);
-    let k7 = report_k7_prepared(
+    let mut k7 = report_k7_prepared(
         all_notices,
         &cache.records,
         &cache.derived,
         cache.file_stats.clone(),
         coverage_complete,
     );
+    k7.metrics.headway_coverage = k6.headway_coverage;
     call_stage(on_stage, "K7", (js_sys::Date::now() - t) as u32);
     index_notices(&mut agency_breakdown, &k7.notices, &cache.records);
 
@@ -501,6 +614,8 @@ fn rerun_k6_k7_inner(
         capped_totals,
         agency_breakdown,
         feed_summary: build_feed_summary(&cache.records),
+        validation_date: today,
+        validation_timezone: resolved_date.timezone,
     });
     // #15: serializing the result to JS (to_js) is the final memory spike on a large feed;
     // if this line is printed but nothing after it, serialization ran out of memory.
@@ -515,7 +630,7 @@ fn rerun_k6_k7_inner(
 
 // ── Internal pipeline helpers ────────────────────────────────────────────────
 
-fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> ValidateResult {
+fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, clock: ValidationClock) -> ValidateResult {
     t_start!("K1-parse");
     let mut k1 = match parse_with_limits(
         zip_bytes,
@@ -559,6 +674,10 @@ fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> 
         Some(has_gtfs_jp_file),
         Some(&whitespace_root_files),
     ); // #15 W2 + #38: stop_times ZIP stream
+    // Same resolution point as native validate_bytes: right after K2 has the agency records.
+    let resolved_date = resolve_validation_date(&k2.records, clock);
+    let today = resolved_date.date;
+    gtfs_pipeline::apply_k2_stream_outcome(&mut partial, &k1.notices, &mut k2);
     reconcile_flex_stop_requirement(
         &mut k1.notices,
         &mut k2.notices,
@@ -616,6 +735,9 @@ fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> 
     t_start!("K5-derived");
     let k5 = build_derived_with_files(&k2.records, &k3.entity_map, &availability);
     t_end!("K5-derived");
+    // Only K4 and K5 read the entity map (it lists every shape point); release it before K6.
+    let k3_notices = k3.notices;
+    drop(k3.entity_map);
 
     t_start!("K6-analytics");
     let k6 = analyze_k6_with_files(&k2.records, &k5.derived, config, today, &availability);
@@ -623,7 +745,7 @@ fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> 
 
     let mut all_notices = k1.notices;
     all_notices.extend(k2.notices);
-    all_notices.extend(k3.notices);
+    all_notices.extend(k3_notices);
     if !partial.is_empty() {
         partial.extend_skipped_checks(k4.skipped_checks);
         partial.extend_skipped_checks(k5.skipped_checks);
@@ -654,13 +776,14 @@ fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> 
     all_notices.shrink_to_fit();
 
     let coverage_complete = coverage_complete_of(&partial);
-    let k7 = report_k7_prepared(
+    let mut k7 = report_k7_prepared(
         all_notices,
         &k2.records,
         &k5.derived,
         file_stats,
         coverage_complete,
     );
+    k7.metrics.headway_coverage = k6.headway_coverage;
     index_notices(&mut agency_breakdown, &k7.notices, &k2.records);
     // 4) Scale score delta by the real-total ratio for rules that hit the cap.
     let capped_totals = build_capped_totals(&real_totals);
@@ -679,6 +802,8 @@ fn run_full_pipeline(zip_bytes: &[u8], config: &ValidatorConfig, today: u32) -> 
         capped_totals,
         agency_breakdown,
         feed_summary: build_feed_summary(&k2.records),
+        validation_date: today,
+        validation_timezone: resolved_date.timezone,
     })
 }
 
@@ -686,7 +811,7 @@ fn run_k1_k5(
     zip_bytes: &[u8],
     config: &ValidatorConfig,
     on_stage: &js_sys::Function,
-    today: u32,
+    clock: ValidationClock,
 ) -> Result<CachedState, FatalError> {
     wasm_log!(format!(
         "[mem] K0-start (zip {:.1} MB): {:.1} MB",
@@ -738,6 +863,7 @@ fn run_k1_k5(
         Some(has_gtfs_jp_file),
         Some(&whitespace_root_files),
     ); // #15 W2 + #38: stop_times ZIP stream
+    let today = resolve_validation_date(&k2.records, clock).date;
     reconcile_flex_stop_requirement(
         &mut k1.notices,
         &mut k2.notices,
@@ -849,7 +975,7 @@ fn parse_config(delta_json: &str) -> Result<ValidatorConfig, FatalError> {
         .variant("config_size"));
     }
     let config = merge_delta(&ValidatorConfig::default(), delta_json).map_err(|e| {
-        FatalError::new(FatalCode::InvalidInput, format!("Config parse hatası: {e}"))
+        FatalError::new(FatalCode::InvalidInput, format!("Config parse error: {e}"))
             .variant("config_parse")
             .param("detail", &e)
     })?;

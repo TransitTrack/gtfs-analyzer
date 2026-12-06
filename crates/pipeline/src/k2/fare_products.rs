@@ -1,8 +1,8 @@
 use gtfs_core::EntityType;
 
 use super::common::{
-    amount_has_iso4217_decimals, build_row_map, get_raw_field, get_trimmed_field,
-    iso4217_minor_unit, make_k2_notice, parse_f64, RowMap,
+    add_row_fields, amount_has_iso4217_decimals, build_row_map, get_raw_field, get_trimmed_field,
+    iso4217_minor_unit, make_k2_notice, parse_f64, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -18,6 +18,16 @@ pub struct FareProductRecord {
     pub line: u64,
 }
 
+/// Planner context for fare product findings: the row as written.
+pub const FARE_PRODUCT_FIELDS: &[&str] = &[
+    "fare_product_id",
+    "fare_product_name",
+    "rider_category_id",
+    "fare_media_id",
+    "amount",
+    "currency",
+];
+
 pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
@@ -26,9 +36,11 @@ pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gt
     let mut iso_bad: u64 = 0;
     let mut iso_first: Option<(u64, String, String)> = None;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let id = get_raw_field(&row_map, "fare_product_id")
             .unwrap_or("")
             .to_string();
@@ -65,9 +77,9 @@ pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gt
                         Some(line),
                         Some("amount"),
                         None,
-                        Some("sayısal değer".to_string()),
-                        "amount zorunludur.".to_string(),
-                        "Fare ürünü için bir amount (tutar) girin.",
+                        Some("numeric value".to_string()),
+                        "amount is required.".to_string(),
+                        "Enter an amount for the fare product.",
                     ));
                 }
                 value
@@ -85,7 +97,7 @@ pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gt
                     get_trimmed_field(&row_map, "amount").map(str::to_string),
                     None,
                     err,
-                    "amount için geçerli bir sayısal değer girin.",
+                    "Enter a valid numeric value for amount.",
                 ));
                 None
             }
@@ -108,11 +120,12 @@ pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gt
                 Some("currency"),
                 Some(currency.clone()),
                 Some("ISO 4217".to_string()),
-                "currency geçerli bir ISO 4217 kodu değil.".to_string(),
-                "3 harfli büyük harf ISO 4217 para birimi kodu kullanın (örn. TRY, EUR, USD).",
+                "currency is not a valid ISO 4217 code.".to_string(),
+                "Use a 3-letter uppercase ISO 4217 currency code (e.g., TRY, EUR, USD).",
             ));
         }
 
+        add_row_fields(&row_map, FARE_PRODUCT_FIELDS, &mut notices[first_notice..]);
         records.push(FareProductRecord {
             fare_product_id: id,
             fare_product_name: get_trimmed_field(&row_map, "fare_product_name")
@@ -136,19 +149,29 @@ pub fn validate_fare_products(file: &RawFile) -> (Vec<FareProductRecord>, Vec<gt
     if let Some((line, amount, currency)) = iso_first {
         // ⚠️ `None` = the code is not in the table or its decimal places are undefined;
         // the message must say this instead of inventing a "2 places" expectation.
-        let want = iso4217_minor_unit(&currency)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "tanımsız".to_string());
+        let minor_unit = iso4217_minor_unit(&currency);
+        let want_value = minor_unit.map_or_else(|| "undefined".to_string(), |u| u.to_string());
+        // An undefined minor unit is its own sentence, so the Turkish dictionary can say "tanımsız".
+        let want = minor_unit.map_or_else(
+            || "decimal places undefined".to_string(),
+            |u| format!("{u} decimal places expected"),
+        );
         notices.push(make_k2_notice(
             &mut counter, "FPD_007", EntityType::File, None, None,
             &file.name, Some(line), Some("amount"),
-            Some(format!("{iso_bad} rows")), Some(format!("{want} decimal places")),
+            Some(format!("{iso_bad} rows")), Some(format!("{want_value} decimal places")),
             format!(
-                "fare_products.txt dosyasında {iso_bad} tutar, para biriminin ISO 4217 ondalık basamak \
-                 sayısını taşımıyor (ör. satır {line}: {currency} {amount} — {want} basamak beklenir)."
+                "fare_products.txt has {iso_bad} amounts without the ISO 4217 decimal places of their currency \
+                 (e.g. line {line}: amount {amount} in {currency} — {want})."
             ),
-            "Tutarları para biriminin ondalık basamak sayısıyla yazın (ör. EUR için 0.90, JPY için 150).",
+            "Write amounts with the decimal places of their currency (for example 0.90 for EUR, 150 for JPY).",
         ));
+        // Planner context: the first amount and currency as written.
+        if let Some(last) = notices.last_mut() {
+            let d = last.details.get_or_insert_with(Default::default);
+            d.insert("example_amount".to_string(), amount.to_string());
+            d.insert("example_currency".to_string(), currency.to_string());
+        }
     }
 
     (records, notices)

@@ -6,10 +6,11 @@ use std::borrow::Cow;
 use std::io;
 use std::io::{Cursor, Read};
 
-use super::common::{get_col, get_col_raw, make_k2_notice};
+use super::stop_headsigns::StopHeadsigns;
+use super::common::{get_col, get_col_raw, make_k2_notice, ParseError};
 #[cfg(feature = "parallel")]
 use crate::decompress_guard::{DecompressionLimits, GuardedReader, DEFAULT_DECOMPRESSION_LIMITS};
-use crate::k1_parse::{RawFile, RFC4180_AFTER_CLOSE, RFC4180_BARE_QUOTE};
+use crate::k1_parse::{RawFile, ARC033_VALUE_CHARS, RFC4180_AFTER_CLOSE, RFC4180_BARE_QUOTE};
 
 /// Hard per-entry budget for paths where K2 reopens the ZIP after K1.
 pub(crate) const K2_MAX_STREAM_BYTES: usize = 512 * 1024 * 1024;
@@ -19,14 +20,89 @@ pub(crate) const K2_MAX_STREAM_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(feature = "parallel")]
 const PARALLEL_BODY_STREAM_THRESHOLD: u64 = 512 * 1024 * 1024;
 
-/// SDK builds pass `max_data_rows`; native callers keep the historical large-feed
-/// path and therefore do not receive the SDK's per-entry byte cap.
+/// Native per-entry and archive-total budgets for K2's second ZIP pass. They mirror
+/// K1's `DEFAULT_DECOMPRESSION_LIMITS` so a stream entry cannot escape the
+/// decompression contract just because K1 only probed its first bytes.
+pub(crate) const K2_NATIVE_MAX_ENTRY_BYTES: usize = saturating_usize(
+    crate::decompress_guard::DEFAULT_DECOMPRESSION_LIMITS.max_entry_decompressed,
+);
+pub(crate) const K2_NATIVE_MAX_TOTAL_BYTES: usize = saturating_usize(
+    crate::decompress_guard::DEFAULT_DECOMPRESSION_LIMITS.max_total_decompressed,
+);
+
+/// `as usize` would wrap 12/16 GiB to 0 on wasm32; saturate instead.
+const fn saturating_usize(v: u64) -> usize {
+    if v > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        v as usize
+    }
+}
+
+/// Wraps a reopened ZIP entry in the same ratio/size guard K1 uses. K1 only probes
+/// the first ~16 MiB of a streamed entry, so without this a payload that turns
+/// highly compressible after the probe escaped the ratio check.
+pub(crate) fn guard_entry<'a, R: Read>(
+    entry: R,
+    compressed_size: u64,
+    total: &'a mut u64,
+) -> crate::decompress_guard::GuardedReader<'a, R> {
+    crate::decompress_guard::GuardedReader::new(
+        entry,
+        crate::decompress_guard::DEFAULT_DECOMPRESSION_LIMITS,
+        total,
+        compressed_size,
+    )
+}
+
+/// SDK builds pass `max_data_rows` and get the small SDK cap; native callers get
+/// the large-feed cap (never unbounded).
 pub(crate) fn stream_byte_limit(max_data_rows: Option<usize>) -> usize {
     if max_data_rows.is_some() {
         K2_MAX_STREAM_BYTES
     } else {
-        usize::MAX
+        K2_NATIVE_MAX_ENTRY_BYTES
     }
+}
+
+/// Whether ZIP-streamed row buffers are sized from a counting pass first.
+///
+/// ZIP-declared sizes are not trusted for capacity, so without a count the stop_times and
+/// shapes row buffers grow by doubling. WebAssembly memory never shrinks: each doubling's
+/// old + new buffers stay in the high-water mark, and mdb-2014 reached ~15 GB in the browser.
+/// Native builds skip the extra pass: large reallocations there move pages instead of
+/// copying, and capacity that is never written is not resident.
+pub(crate) const PRECOUNT_ZIP_ROWS: bool = cfg!(target_family = "wasm");
+
+/// Line count of a ZIP entry, read once through the same decompression guard the stream
+/// uses, stopping at `byte_limit` like the stream does. It is an upper bound on the data
+/// rows (header, blank lines and quoted line breaks count too), used only as capacity.
+/// `None` when the entry cannot be read; the caller then grows as before.
+pub(crate) fn count_zip_entry_lines(zb: &[u8], name: &str, byte_limit: usize) -> Option<usize> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zb)).ok()?;
+    let entry = archive.by_name(name).ok()?;
+    let compressed_size = entry.compressed_size();
+    let mut total = 0u64;
+    let mut reader = guard_entry(entry, compressed_size, &mut total);
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut lines, mut read, mut last) = (0usize, 0usize, b'\n');
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        lines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last = buf[n - 1];
+        read += n;
+        if read >= byte_limit {
+            break;
+        }
+    }
+    if read > 0 && last != b'\n' {
+        lines += 1;
+    }
+    Some(lines)
 }
 
 /// Shared SDK budget for the files that K2 reopens from the ZIP. A separate
@@ -34,14 +110,42 @@ pub(crate) fn stream_byte_limit(max_data_rows: Option<usize>) -> usize {
 /// entries from each consuming the full allowance in one validation run.
 pub struct StreamBudget {
     remaining: usize,
+    per_entry: usize,
+    /// Streamed files whose body was NOT read to the end (byte budget, decompression
+    /// guard or read error). lib.rs turns these into a PARTIAL root error so a cut
+    /// stream is never reported as a complete validation.
+    incomplete: Vec<String>,
+    /// Streamed files with invalid UTF-8 after K1's sample: (file, record number).
+    invalid_utf8: Vec<(String, u64)>,
 }
 
 impl StreamBudget {
     pub(crate) fn new(bytes: usize) -> Self {
-        Self { remaining: bytes }
+        Self::with_entry_limit(bytes, bytes)
+    }
+    pub(crate) fn with_entry_limit(total: usize, per_entry: usize) -> Self {
+        Self {
+            remaining: total,
+            per_entry,
+            incomplete: Vec::new(),
+            invalid_utf8: Vec::new(),
+        }
+    }
+    pub(crate) fn mark_invalid_utf8(&mut self, file: &str, record: u64) {
+        if !self.invalid_utf8.iter().any(|(f, _)| f == file) {
+            self.invalid_utf8.push((file.to_string(), record));
+        }
+    }
+    pub(crate) fn into_parts(self) -> (Vec<String>, Vec<(String, u64)>) {
+        (self.incomplete, self.invalid_utf8)
+    }
+    pub(crate) fn mark_incomplete(&mut self, file: &str) {
+        if !self.incomplete.iter().any(|f| f == file) {
+            self.incomplete.push(file.to_string());
+        }
     }
     pub(crate) fn limit(&self) -> usize {
-        self.remaining
+        self.remaining.min(self.per_entry)
     }
     pub(crate) fn consume(&mut self, bytes: usize) {
         self.remaining = self.remaining.saturating_sub(bytes);
@@ -248,9 +352,9 @@ pub struct StopTimesIndex {
     pub stop_intern: Vec<SmolStr>,
     /// #38: stop_id → stop_idx (reverse lookup; for K4 XFL_021).
     pub stop_id_to_idx: FxHashMap<SmolStr, u32>,
-    /// #38: CSV line → stop_headsign (rare; moved outside CompactStopTime).
+    /// #38: CSV line → stop_headsign (moved outside CompactStopTime).
     /// Key = st.line (u32). Independent of sorting/permutation—line is fixed in the CSV.
-    pub stop_headsigns: FxHashMap<u32, SmolStr>,
+    pub stop_headsigns: StopHeadsigns,
     /// Header presence is kept separately because an entirely empty optional column
     /// is different from a missing column when translations.field_value is checked.
     pub has_stop_headsign_field: bool,
@@ -363,15 +467,187 @@ impl StopTimesIndex {
             let d = n.details.get_or_insert_with(Default::default);
             let row = &rows[i];
             d.insert("stop_id".to_string(), self.stop_id_of(row).to_string());
+            if let Some(seq) = row.stop_sequence() {
+                d.insert("stop_sequence".to_string(), seq.to_string());
+            }
             d.insert("arrival".to_string(), label(row, true));
             d.insert("departure".to_string(), label(row, false));
             for (side, other) in [("prev", i.checked_sub(1)), ("next", Some(i + 1))] {
                 let Some(other) = other.and_then(|j| rows.get(j)) else {
                     continue;
                 };
-                d.insert(format!("{side}_stop_id"), self.stop_id_of(other).to_string());
+                d.insert(
+                    format!("{side}_stop_id"),
+                    self.stop_id_of(other).to_string(),
+                );
+                if let Some(seq) = other.stop_sequence() {
+                    d.insert(format!("{side}_stop_sequence"), seq.to_string());
+                }
                 d.insert(format!("{side}_arrival"), label(other, true));
                 d.insert(format!("{side}_departure"), label(other, false));
+            }
+        }
+    }
+
+    /// The row's sequence and times plus the previous and next row (stop, sequence, times), as
+    /// written in the feed, so a planner card can show previous / faulty / next. Used by
+    /// STM_045 (K6) and STM_048/049 (`add_midnight_context`).
+    pub fn add_row_neighbours(
+        &self,
+        rows: &[CompactStopTime],
+        i: usize,
+        d: &mut gtfs_core::NoticeDetails,
+    ) {
+        let Some(row) = rows.get(i) else {
+            return;
+        };
+        let mut put = |prefix: &str, row: &CompactStopTime, with_stop: bool| {
+            if with_stop {
+                d.insert(format!("{prefix}stop_id"), self.stop_id_of(row).to_string());
+            }
+            if let Some(seq) = row.stop_sequence() {
+                d.insert(format!("{prefix}stop_sequence"), seq.to_string());
+            }
+            for (key, secs) in [
+                ("arrival", row.arrival_secs),
+                ("departure", row.departure_secs),
+            ] {
+                let label = row_time_label(secs, None);
+                if !label.is_empty() {
+                    d.insert(format!("{prefix}{key}"), label);
+                }
+            }
+        };
+        put("", row, false);
+        if let Some(prev) = i.checked_sub(1).and_then(|j| rows.get(j)) {
+            put("prev_", prev, true);
+        }
+        if let Some(next) = rows.get(i + 1) {
+            put("next_", next, true);
+        }
+    }
+
+    /// STM_048/049: the faulty row and its neighbours (see `add_row_neighbours`).
+    fn add_midnight_context(&self, notices: &mut [Notice]) {
+        for n in notices
+            .iter_mut()
+            .filter(|n| n.rule_id == "STM_048" || n.rule_id == "STM_049")
+        {
+            let (Some(trip_id), Some(line)) = (n.entity_id.clone(), n.line) else {
+                continue;
+            };
+            let Some(rows) = self.sorted_stops(&trip_id) else {
+                continue;
+            };
+            let Some(i) = rows.iter().position(|r| r.line_u64() == line) else {
+                continue;
+            };
+            self.add_row_neighbours(rows, i, n.details.get_or_insert_with(Default::default));
+        }
+    }
+
+    /// STM_018/019: identify the stop-time row carrying the invalid continuous-service value
+    /// and the next stop, because the setting applies from this row to the next row in stop_sequence.
+    /// STM_030: the previous and next stop of the row with the invalid distance and their
+    /// cumulative distances, so the card can show the value between its neighbours.
+    fn add_invalid_distance_context(&self, notices: &mut [Notice]) {
+        for n in notices.iter_mut().filter(|n| n.rule_id == "STM_030") {
+            let (Some(trip_id), Some(line)) = (n.entity_id.clone(), n.line) else {
+                continue;
+            };
+            let Some(rows) = self.sorted_stops(&trip_id) else {
+                continue;
+            };
+            let Some(i) = rows.iter().position(|r| r.line_u64() == line) else {
+                continue;
+            };
+            let d = n.details.get_or_insert_with(Default::default);
+            for (side, other) in [("prev", i.checked_sub(1)), ("next", Some(i + 1))] {
+                let Some(other) = other.and_then(|j| rows.get(j)) else {
+                    continue;
+                };
+                d.insert(
+                    format!("{side}_stop_id"),
+                    self.stop_id_of(other).to_string(),
+                );
+                if other.sequence != u32::MAX {
+                    d.insert(format!("{side}_stop_sequence"), other.sequence.to_string());
+                }
+                if other.dist_f32.is_finite() {
+                    d.insert(
+                        format!("{side}_shape_dist_traveled"),
+                        other.dist_f32.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn add_continuous_service_context(&self, notices: &mut [Notice]) {
+        for n in notices
+            .iter_mut()
+            .filter(|n| matches!(n.rule_id.as_str(), "STM_018" | "STM_019"))
+        {
+            let examples: Vec<(String, String, u64)> =
+                if let (Some(trip_id), Some(line)) = (n.entity_id.as_deref(), n.line) {
+                    vec![(String::new(), trip_id.to_string(), line)]
+                } else {
+                    let Some(details) = n.details.as_ref() else {
+                        continue;
+                    };
+                    (0..)
+                        .map_while(|i| {
+                            let trip = details.get(&format!("example_{i}_trip"))?.clone();
+                            let line = details
+                                .get(&format!("example_{i}_line"))?
+                                .parse::<u64>()
+                                .ok()?;
+                            Some((format!("example_{i}_"), trip, line))
+                        })
+                        .collect()
+                };
+            let d = n.details.get_or_insert_with(Default::default);
+            for (prefix, trip_id, line) in examples {
+                let Some(rows) = self.sorted_stops(&trip_id) else {
+                    continue;
+                };
+                let Some(i) = rows.iter().position(|r| r.line_u64() == line) else {
+                    continue;
+                };
+                let row = &rows[i];
+                d.insert(format!("{prefix}stop_id"), self.stop_id_of(row).to_string());
+                if row.sequence != u32::MAX {
+                    d.insert(format!("{prefix}stop_sequence"), row.sequence.to_string());
+                }
+                d.insert(
+                    format!("{prefix}arrival"),
+                    row_time_label(row.arrival_secs, None),
+                );
+                d.insert(
+                    format!("{prefix}departure"),
+                    row_time_label(row.departure_secs, None),
+                );
+                let Some(next) = rows.get(i + 1) else {
+                    continue;
+                };
+                d.insert(
+                    format!("{prefix}next_stop_id"),
+                    self.stop_id_of(next).to_string(),
+                );
+                if next.sequence != u32::MAX {
+                    d.insert(
+                        format!("{prefix}next_stop_sequence"),
+                        next.sequence.to_string(),
+                    );
+                }
+                d.insert(
+                    format!("{prefix}next_arrival"),
+                    row_time_label(next.arrival_secs, None),
+                );
+                d.insert(
+                    format!("{prefix}next_departure"),
+                    row_time_label(next.departure_secs, None),
+                );
             }
         }
     }
@@ -445,7 +721,7 @@ impl StopTimesIndex {
     }
     /// Returns CompactStopTime's stop_headsign (from the CSV-line-keyed side map).
     pub fn stop_headsign_of(&self, st: &CompactStopTime) -> Option<&SmolStr> {
-        self.stop_headsigns.get(&st.line)
+        self.stop_headsigns.get(st.line)
     }
     /// Returns CompactStopTime's flex fields (from the CSV-line-keyed side map).
     pub fn flex_of(&self, st: &CompactStopTime) -> Option<&StopTimeFlex> {
@@ -642,11 +918,11 @@ impl StopTimesIndex {
         let heap_intern_mb = mb(heap_bytes(self.stop_intern.iter()));
 
         crate::timing::mem_note(&format!(
-            "stop_times index canli boyut (len x size_of, high-water DEGIL): \
-             rows len {n} kullanilan {rows_used_mb:.1} MB / kapasite {rows_cap} ayrilan {rows_cap_mb:.1} MB | trip_ranges {nt} ~{tr_mb:.1} | \
+            "stop_times index live size (len x size_of, NOT high-water): \
+             rows len {n} used {rows_used_mb:.1} MB / capacity {rows_cap} allocated {rows_cap_mb:.1} MB | trip_ranges {nt} ~{tr_mb:.1} | \
              trip_id_set {nt} cap({}) ~{tid_mb:.1} | stop_id_set {ns} cap({}) ~{sid_mb:.1} | \
              stop_intern {ni} cap({}) ~{intern_vec_mb:.1} + stop_id_to_idx cap({}) ~{intern_map_mb:.1} | \
-             trip_stop_set dis ~{tss_outer_mb:.1} ic({tss_inner_entries}) ~{tss_inner_mb:.1} | \
+             trip_stop_set outer ~{tss_outer_mb:.1} inner({tss_inner_entries}) ~{tss_inner_mb:.1} | \
              trip_first_line ~{tfl_mb:.1} | stop_first_line ~{sfl_mb:.1} | \
              continuous {nc} | unsorted_seq {nu} ~{useq_mb:.1} | \
              SmolStr heap: trip ~{heap_tid_mb:.1} stop ~{heap_sid_mb:.1} intern ~{heap_intern_mb:.1} MB"
@@ -703,7 +979,7 @@ impl StopTimesIndex {
             }
             // stop_headsign side map (line-keyed, independent of sorting).
             if let Some(ref hs) = st.stop_headsign {
-                idx.stop_headsigns.insert(st.line as u32, hs.clone());
+                idx.stop_headsigns.insert(st.line as u32, hs);
             }
             let restriction = boarding_restriction_bits(st.pickup_type, st.drop_off_type);
             if restriction != 0 {
@@ -862,32 +1138,34 @@ fn parse_u32_ascii(s: &str) -> Option<u32> {
     Some(acc)
 }
 
-fn parse_u32_raw(raw: &str, field: &str) -> Result<Option<u32>, String> {
+fn parse_u32_raw(raw: &str, field: &str) -> Result<Option<u32>, ParseError> {
     if raw.is_empty() {
         return Ok(None);
     }
     match parse_u32_ascii(raw) {
         Some(n) => Ok(Some(n)),
-        None => Err(format!("'{field}' için u32 bekleniyor, alınan: {raw}")),
+        None => Err(ParseError::gated(format!("expected u32 for '{field}', got: {raw}"))),
     }
 }
 
-fn parse_f64_raw(raw: &str, field: &str) -> Result<Option<f64>, String> {
+fn parse_f64_raw(raw: &str, field: &str) -> Result<Option<f64>, ParseError> {
     if raw.is_empty() {
         return Ok(None);
     }
     raw.parse::<f64>()
         .map(Some)
-        .map_err(|_| format!("'{field}' için f64 bekleniyor, alınan: {raw}"))
+        .map_err(|_| ParseError::gated(format!("expected f64 for '{field}', got: {raw}")))
 }
 
-fn parse_gtfs_time_raw(raw: &str, field: &str) -> Result<Option<(u32, u32, u32)>, String> {
+fn parse_gtfs_time_raw(raw: &str, field: &str) -> Result<Option<(u32, u32, u32)>, ParseError> {
     if raw.is_empty() {
         return Ok(None);
     }
-    let bad = || format!("'{field}' için HH:MM:SS bekleniyor, alınan: {raw}");
+    let bad = || ParseError::gated(format!("expected HH:MM:SS for '{field}', got: {raw}"));
     let width_bad = || {
-        format!("'{field}' için [H]H:MM:SS bekleniyor (dakika/saniye iki basamaklı), alınan: {raw}")
+        ParseError::plain(format!(
+            "expected [H]H:MM:SS for '{field}' (two-digit minutes/seconds), got: {raw}"
+        ))
     };
     // ⚠️ LEXICAL WIDTH—same decision as `common::gtfs_time_widths_ok` (issue #82).
     // If the paths diverge, the same feed produces different results in streaming and full modes.
@@ -949,7 +1227,7 @@ fn parse_gtfs_time_raw(raw: &str, field: &str) -> Result<Option<(u32, u32, u32)>
         return Err(bad());
     }
     if minute > 59 || second > 59 {
-        return Err(format!("'{field}' dakika/saniye aralığı geçersiz: {raw}"));
+        return Err(ParseError::plain(format!("'{field}' minute/second out of range: {raw}")));
     }
     Ok(Some((hour, minute, second)))
 }
@@ -1113,7 +1391,7 @@ fn intern_smolstr(raw: &str, cache: &mut FxHashMap<String, SmolStr>) -> SmolStr 
 /// while `unclosed` is a tokenization error (`ARC_013`, the rest of the file may be swallowed).
 #[derive(Default)]
 pub(super) struct CsvScanState {
-    pub rfc: Option<(&'static str, String)>,
+    pub rfc: Option<(&'static str, String, usize)>,
     /// EOF was reached INSIDE quotes—the record never closed.
     pub unclosed: bool,
 }
@@ -1140,6 +1418,7 @@ pub(super) fn next_csv_record<'a>(
         if bytes[*pos] == b'"' {
             // OOM fix Plan E: quoted fields are RARE (almost absent in stop_times)—owned String.
             // Unquoted fields (the main path) are BORROWED from raw text as &str (NO alloc).
+            let field_start = *pos;
             *pos += 1;
             let mut buf = String::new();
             let mut closed_quote = false;
@@ -1164,8 +1443,19 @@ pub(super) fn next_csv_record<'a>(
                 }
             }
             // RFC 4180: a delimiter must follow a closing quote.
+            // Example = the cell AS WRITTEN (quotes included) up to the next delimiter; `buf`
+            // stops at the stray quote and hides it. Only the example is read further; `*pos`
+            // and the parsed value keep their old behavior.
             if *pos < n && !matches!(bytes[*pos], b',' | b'\n' | b'\r') && st.rfc.is_none() {
-                st.rfc = Some((RFC4180_AFTER_CLOSE, buf.chars().take(40).collect()));
+                let end = bytes[*pos..]
+                    .iter()
+                    .position(|b| matches!(b, b',' | b'\n' | b'\r'))
+                    .map_or(n, |i| *pos + i);
+                st.rfc = Some((
+                    RFC4180_AFTER_CLOSE,
+                    text[field_start..end].chars().take(ARC033_VALUE_CHARS + 1).collect(),
+                    out.len(),
+                ));
             }
             // issue #84: if EOF is reached before a quote closes, the record is INCOMPLETE. The old code
             // silently pushed what it had here ("best-effort"), and the rest of the file disappeared unseen.
@@ -1189,7 +1479,8 @@ pub(super) fn next_csv_record<'a>(
             if bare_quote && st.rfc.is_none() {
                 st.rfc = Some((
                     RFC4180_BARE_QUOTE,
-                    text[start..*pos].chars().take(40).collect(),
+                    text[start..*pos].chars().take(ARC033_VALUE_CHARS + 1).collect(),
+                    out.len(),
                 ));
             }
             out.push(Cow::Borrowed(&text[start..*pos]));
@@ -1256,11 +1547,6 @@ impl TripAgg {
 // Pass-1: count '\n' (including header) → data rows = n - 1.
 // Goal: reserve_exact for all_rows + row_trip → zero reallocations, zero spare capacity.
 // CPU bedeli: Swiss 2170 MB → ~10-20 s ekstra decompression. Memory deterministik.
-/// Short, safe example from raw field bytes—appears in the notice message.
-fn lossy40(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).chars().take(40).collect()
-}
-
 // ── ZipCsvReader: ZIP entry'den incremental RFC 4180 CSV parse ───────────────
 // #38: Large files (stop_times, trips, calendar_dates) are read row by row from the K2 ZIP.
 // trips and calendar_dates use the same struct too (pub(crate)).
@@ -1276,7 +1562,10 @@ pub(crate) struct ZipCsvReader<R: Read> {
     /// FIRST RFC 4180 violation seen in this record (`ARC_033`). The caller takes it with `take()` and
     /// adds the line number itself. THIS IS THE PRODUCTION PATH: all four streamed files pass their
     /// bodies through this reader.
-    pub(crate) rfc: Option<(&'static str, String)>,
+    pub(crate) rfc: Option<(&'static str, String, usize)>,
+    /// Length of the current field when its ARC_033 violation was seen; the rest of the cell is
+    /// appended to the example when the field ends, so the example shows the WHOLE cell.
+    rfc_tail_from: Option<usize>,
     /// issue #84: EOF was reached INSIDE quotes → the record never closed (`ARC_013`).
     pub(crate) unclosed: bool,
     max_bytes: Option<usize>,
@@ -1284,6 +1573,11 @@ pub(crate) struct ZipCsvReader<R: Read> {
     max_data_rows: Option<usize>,
     records_seen: usize,
     truncated: bool,
+    /// Body ended early because of the BYTE budget or a read/decompression error
+    /// (not the SDK row budget, which ARC_022 already reports).
+    incomplete: bool,
+    /// Record number (header = 1) of the first record with invalid UTF-8.
+    first_invalid_utf8: Option<u64>,
 }
 
 impl<R: Read> ZipCsvReader<R> {
@@ -1295,12 +1589,15 @@ impl<R: Read> ZipCsvReader<R> {
             filled: 0,
             pending: None,
             rfc: None,
+            rfc_tail_from: None,
             unclosed: false,
             max_bytes: None,
             bytes_read: 0,
             max_data_rows: None,
             records_seen: 0,
             truncated: false,
+            incomplete: false,
+            first_invalid_utf8: None,
         }
     }
 
@@ -1316,6 +1613,9 @@ impl<R: Read> ZipCsvReader<R> {
     pub(crate) fn truncated(&self) -> bool {
         self.truncated
     }
+    pub(crate) fn incomplete(&self) -> bool {
+        self.incomplete
+    }
     pub(crate) fn bytes_read(&self) -> usize {
         self.bytes_read
     }
@@ -1330,6 +1630,7 @@ impl<R: Read> ZipCsvReader<R> {
             let read_buf: &mut [u8] = if let Some(max) = self.max_bytes {
                 if self.bytes_read >= max {
                     self.truncated = true;
+                    self.incomplete = true;
                     return None;
                 }
                 let remaining = max - self.bytes_read;
@@ -1339,7 +1640,14 @@ impl<R: Read> ZipCsvReader<R> {
                 &mut self.buf
             };
             match self.inner.read(read_buf) {
-                Ok(0) | Err(_) => return None,
+                Ok(0) => return None,
+                Err(_) => {
+                    // Decompression guard trip or corrupt deflate: previously this looked
+                    // exactly like EOF and the rest of the file was silently skipped.
+                    self.truncated = true;
+                    self.incomplete = true;
+                    return None;
+                }
                 Ok(n) => {
                     self.bytes_read = self.bytes_read.saturating_add(n);
                     self.filled = n;
@@ -1354,6 +1662,18 @@ impl<R: Read> ZipCsvReader<R> {
 
     /// Prepares `out[fi]` for writing: clears existing content (CAPACITY PRESERVED),
     /// or adds a new buffer when absent.
+    /// Completes a pending ARC_033 example with the rest of the cell (one char past the cap, so
+    /// `Rfc4180Acc` can mark a cut).
+    fn settle_rfc_example(&mut self, field: &[u8]) {
+        let Some(from) = self.rfc_tail_from.take() else {
+            return;
+        };
+        if let Some((_, example, _)) = self.rfc.as_mut() {
+            example.push_str(&String::from_utf8_lossy(field.get(from..).unwrap_or(&[])));
+            *example = example.chars().take(ARC033_VALUE_CHARS + 1).collect();
+        }
+    }
+
     #[inline(always)]
     fn begin_field(out: &mut Vec<Vec<u8>>, fi: usize) {
         match out.get_mut(fi) {
@@ -1409,6 +1729,24 @@ impl<R: Read> ZipCsvReader<R> {
     /// capacity with `mem::take`; on VBB (5.68M rows × ~10 fields) that meant ~57M allocations.
     /// Field contents, field count, and order are exactly the same.
     pub(crate) fn next_record(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
+        let more = self.next_record_raw(out);
+        // K1 only checks the first bytes of a streamed file; every later record is checked
+        // here so invalid bytes are reported instead of silently becoming U+FFFD
+        // (security review 11-12, #9). The record number counts the header as 1.
+        if more
+            && self.first_invalid_utf8.is_none()
+            && out.iter().any(|field| std::str::from_utf8(field).is_err())
+        {
+            self.first_invalid_utf8 = Some(self.records_seen as u64);
+        }
+        more
+    }
+
+    pub(crate) fn first_invalid_utf8(&self) -> Option<u64> {
+        self.first_invalid_utf8
+    }
+
+    fn next_record_raw(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
         if let Some(max) = self.max_data_rows {
             // Record count including the header: 1 + allowed data rows.
             if self.records_seen >= max.saturating_add(1) {
@@ -1424,6 +1762,7 @@ impl<R: Read> ZipCsvReader<R> {
         // Close the field and prepare the next one.
         macro_rules! commit {
             () => {{
+                self.settle_rfc_example(&out[fi]);
                 fi += 1;
                 Self::begin_field(out, fi);
             }};
@@ -1431,6 +1770,7 @@ impl<R: Read> ZipCsvReader<R> {
         // Finish the record: used field count is fi + 1 (the final field is not closed yet).
         macro_rules! finish {
             () => {{
+                self.settle_rfc_example(&out[fi]);
                 fi += 1;
                 out.truncate(fi);
                 self.records_seen = self.records_seen.saturating_add(1);
@@ -1484,7 +1824,11 @@ impl<R: Read> ZipCsvReader<R> {
                             // RFC 4180: a delimiter must follow a closing quote. If it does not, the quote inside
                             // the field was not escaped → ARC_033.
                             if self.rfc.is_none() {
-                                self.rfc = Some((RFC4180_AFTER_CLOSE, lossy40(&out[fi])));
+                                // Cell as written: the quoted part with its quotes; the rest is
+                                // added by `settle_rfc_example` when the field ends.
+                                let head = format!("\"{}\"", String::from_utf8_lossy(&out[fi]));
+                                self.rfc = Some((RFC4180_AFTER_CLOSE, head, fi));
+                                self.rfc_tail_from = Some(out[fi].len());
                             }
                             in_quotes = false;
                             self.pending = Some(other);
@@ -1512,7 +1856,10 @@ impl<R: Read> ZipCsvReader<R> {
                         // `tokenize_csv` has always treated it as a plain character; both readers now make the SAME
                         // decision (acceptance criterion: equivalent streaming/non-streaming helpers must agree).
                         if self.rfc.is_none() {
-                            self.rfc = Some((RFC4180_BARE_QUOTE, lossy40(&out[fi])));
+                            // The quote and the rest of the cell are appended by
+                            // `settle_rfc_example`; `out[fi]` alone stops before the quote.
+                            self.rfc = Some((RFC4180_BARE_QUOTE, String::from_utf8_lossy(&out[fi]).into_owned(), fi));
+                            self.rfc_tail_from = Some(out[fi].len());
                         }
                         out[fi].push(b);
                     }
@@ -1537,12 +1884,16 @@ impl<R: Read> ZipCsvReader<R> {
     }
 }
 
+/// STM_050: number of example rows carried by the feed summary.
+const STM050_EXAMPLES: usize = 50;
+
 /// ALL mutable state accumulated in `validate_stop_times`'s row loop.
 ///
 /// Chunk-parallel preparation (Step 1): today it runs with ONE instance and behavior is exactly
 /// the same. Keeping state in one place allows each chunk to fill and merge its own instance later.
 /// Merge strategies for the fields:
-/// - `total_rows`, `stm050_empty`      → sum
+/// - `total_rows`, `stm050_empty`, `stm050_with_time` → sum
+/// - `stm050_examples`                 → concatenate, keep the 50 smallest lines
 /// - `stop_first_line`                 → min-merge
 /// - `arc021_fired`                    → "once per file": the smallest row wins
 /// - `notices`/`counter`               → merge in row order + renumber (K6 pattern)
@@ -1561,6 +1912,9 @@ struct StChunk {
     /// instead of emitting one notice per row at high volume.
     stm018_pending: Vec<Notice>,
     stm019_pending: Vec<Notice>,
+    /// Rows dropped from the pending lists by [`compact_row_pending`] (counted, not kept).
+    stm018_dropped: usize,
+    stm019_dropped: usize,
     counter: u32,
     /// `STM_059` gate—does the feed contain booking_rules.txt?
     has_booking_rules: bool,
@@ -1570,7 +1924,7 @@ struct StChunk {
     stop_intern: Vec<SmolStr>,
     stop_id_to_idx: FxHashMap<SmolStr, u32>,
     /// #38: side maps—keyed by CSV line (independent of sorting/permutation).
-    stop_headsigns: FxHashMap<u32, SmolStr>,
+    stop_headsigns: StopHeadsigns,
     flex_map: FxHashMap<u32, Box<StopTimeFlex>>,
     boarding_restrictions: FxHashMap<u32, u8>,
     /// OOM/perf: ALL trip_id-keyed per-trip state in one map → 1–2 hashmap ops per row instead of ~8.
@@ -1585,6 +1939,11 @@ struct StChunk {
     /// STM_050: count of rows with an empty timepoint. NOT one notice per row (millions of notices
     /// → browser OOM on large feeds); emit ONE feed-level summary at the end of the loop.
     stm050_empty: u32,
+    /// STM_050: how many of those empty rows carry an arrival or departure time.
+    stm050_with_time: u32,
+    /// STM_050 planner examples: (line, details) of the first empty rows, at most
+    /// `STM050_EXAMPLES`, smallest lines after a chunk merge.
+    stm050_examples: Vec<(u64, std::collections::BTreeMap<String, String>)>,
     dq016: crate::k1_parse::Dq016Acc,
     /// ARC_037 accumulation—chunks combine with `merge`, one summary at loop end.
     arc037: crate::k1_parse::Arc037Acc,
@@ -1627,6 +1986,15 @@ impl StChunk {
             self.stop_intern.len(), self.stop_intern.capacity(),
             self.stop_id_to_idx.len(), self.stop_id_to_idx.capacity(),
             self.notices.capacity(),
+        ));
+        crate::timing::mem_note(&format!(
+            "K2 st {label} side: headsigns {} flex {}/{} boarding {}/{} trip_id_cache {}/{} stop_first_line {}/{} unsorted {} notices {}",
+            self.stop_headsigns.texts().len(),
+            self.flex_map.len(), self.flex_map.capacity(),
+            self.boarding_restrictions.len(), self.boarding_restrictions.capacity(),
+            self.trip_id_cache.len(), self.trip_id_cache.capacity(),
+            self.stop_first_line.len(), self.stop_first_line.capacity(),
+            self.unsorted_seq_trips.len(), self.notices.len(),
         ));
     }
 }
@@ -1738,16 +2106,12 @@ fn read_bounded_trip_chunk<R: Read>(
     first_chunk: bool,
     eof: &mut bool,
 ) -> io::Result<Option<Vec<u8>>> {
-    let data_start = if first_chunk {
-        match pending.iter().position(|&b| b == b'\n') {
-            Some(i) => i + 1,
-            None => usize::MAX,
-        }
-    } else {
-        0
-    };
-
-    while !*eof && (pending.len() < target_bytes || data_start == usize::MAX) {
+    // The header must be complete before the first chunk can be cut. Checked on every read: the
+    // buffer is usually empty on entry, so a check made once before the loop would read the
+    // whole file. The header ends within the first few hundred bytes, so the scan stays short.
+    while !*eof
+        && (pending.len() < target_bytes || (first_chunk && !pending.contains(&b'\n')))
+    {
         let mut buf = [0u8; 64 * 1024];
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -1924,11 +2288,15 @@ impl StChunk {
         self.notices.extend(incoming);
         self.stm018_pending.extend(other.stm018_pending);
         self.stm019_pending.extend(other.stm019_pending);
+        self.stm018_dropped += other.stm018_dropped;
+        self.stm019_dropped += other.stm019_dropped;
+        compact_row_pending(&mut self.stm018_pending, &mut self.stm018_dropped);
+        compact_row_pending(&mut self.stm019_pending, &mut self.stm019_dropped);
         self.arc021_fired |= other.arc021_fired;
         self.arc030_fired |= other.arc030_fired;
         self.counter += other.counter;
         self.trip_id_cache.extend(other.trip_id_cache);
-        self.stop_headsigns.extend(other.stop_headsigns); // key = CSV line, no collision
+        self.stop_headsigns.merge(other.stop_headsigns);
         self.flex_map.extend(other.flex_map);
         self.boarding_restrictions
             .extend(other.boarding_restrictions);
@@ -1941,6 +2309,10 @@ impl StChunk {
         self.total_rows += other.total_rows;
         self.unsorted_seq_trips.extend(other.unsorted_seq_trips);
         self.stm050_empty += other.stm050_empty;
+        self.stm050_with_time += other.stm050_with_time;
+        self.stm050_examples.extend(other.stm050_examples);
+        self.stm050_examples.sort_by_key(|(line, _)| *line);
+        self.stm050_examples.truncate(STM050_EXAMPLES);
         self.dq016.merge(other.dq016);
         self.arc037.merge(other.arc037);
         self.arc032.merge(other.arc032);
@@ -2023,9 +2395,22 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
         let est = text.bytes().filter(|&b| b == b'\n').count();
         st.all_rows.reserve(est);
         st.row_trip.reserve(est);
-    } else if zip_bytes.is_some() {
+    } else if let Some(zb) = zip_bytes {
         // ZIP central-directory sizes are attacker-controlled metadata. Do not use
-        // them as a Vec capacity hint; grow from observed rows instead.
+        // them as a Vec capacity hint; on wasm count the real lines instead (see
+        // PRECOUNT_ZIP_ROWS), elsewhere grow from observed rows.
+        if PRECOUNT_ZIP_ROWS {
+            let limit = stream_budget
+                .as_ref()
+                .map(|budget| budget.limit())
+                .unwrap_or(stream_byte_limit(max_data_rows));
+            let name = file.zip_entry_name.as_deref().unwrap_or(&file.name);
+            if let Some(lines) = count_zip_entry_lines(zb, name, limit) {
+                let est = max_data_rows.map_or(lines, |m| lines.min(m.saturating_add(1)));
+                st.all_rows.reserve_exact(est);
+                st.row_trip.reserve_exact(est);
+            }
+        }
     }
 
     #[cfg(feature = "parallel")]
@@ -2038,8 +2423,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
         let process = |st: &mut StChunk, row: &[Cow<'_, str>], line: u64| {
             // ── Carried file/row-level notices (from K1)—NO missing data ──
             // ARC_012: inconsistent column count.
-            if let Some((msg, tip, observed, is_info)) =
-                crate::k1_parse::arc012_check(&file.name, line, row.len(), header_count)
+            if let Some((msg, tip, observed, is_info, cause)) =
+                crate::k1_parse::arc012_check(&file.name, line, row, &file.headers)
             {
                 let mut n = make_k2_notice(
                     &mut st.counter,
@@ -2055,6 +2440,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     msg,
                     tip,
                 );
+                n.details = cause;
                 if is_info {
                     n.severity = Severity::Bilgi;
                 }
@@ -2067,8 +2453,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 st.notices.push(make_k2_notice(
                     &mut st.counter, "ARC_034", EntityType::File, Some(file.name.clone()),
                     None, &file.name, Some(line), None, None, None,
-                    format!("'{}' {line}. satırı başlık satırının tekrarı — veri olarak okunuyor.", file.name),
-                    "Dosyanın ortasındaki tekrar eden başlık satırını kaldırın; genellikle iki dosyanın uç uca eklenmesinden doğar.",
+                    format!("'{}' line {line} repeats the header row — it is read as data.", file.name),
+                    "Remove the repeated header row in the middle of the file; it usually comes from two files being concatenated.",
                 ));
                 return;
             }
@@ -2086,8 +2472,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     None,
                     None,
                     None,
-                    format!("'{}' {line}. satırı tamamen boş.", file.name),
-                    "Boş satırları kaldırın.",
+                    format!("'{}' line {line} is completely empty.", file.name),
+                    "Remove empty rows from the file.",
                 ));
                 return;
             }
@@ -2096,7 +2482,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             if !st.arc021_fired {
                 if let Some(cp) = crate::k1_parse::arc021_bad_char(row.iter().map(|v| v.as_ref())) {
                     st.arc021_fired = true;
-                    st.notices.push(make_k2_notice(
+                    let mut arc021 = make_k2_notice(
                         &mut st.counter,
                         "ARC_021",
                         EntityType::File,
@@ -2109,7 +2495,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         None,
                         crate::k1_parse::arc021_message(&file.name, cp),
                         crate::k1_parse::ARC021_REMEDIATION,
-                    ));
+                    );
+                    crate::k1_parse::add_arc021_context(&mut arc021, &file.headers, row.iter().map(|v| v.as_ref()));
+                    st.notices.push(arc021);
                 }
             }
 
@@ -2119,7 +2507,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     crate::k1_parse::arc030_bad_whitespace(row.iter().map(|v| v.as_ref()))
                 {
                     st.arc030_fired = true;
-                    st.notices.push(make_k2_notice(
+                    let mut arc030 = make_k2_notice(
                         &mut st.counter,
                         "ARC_030",
                         EntityType::File,
@@ -2132,7 +2520,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         None,
                         crate::k1_parse::arc030_message(&file.name, cp),
                         crate::k1_parse::ARC030_REMEDIATION,
-                    ));
+                    );
+                    crate::k1_parse::add_arc030_context(&mut arc030, &file.headers, row.iter().map(|v| v.as_ref()));
+                    st.notices.push(arc030);
                 }
             }
 
@@ -2152,6 +2542,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             let eid = || (!trip_id.is_empty()).then(|| trip_id.to_string());
 
             // STM_046: trip_id required (if the column is absent, ARC_025 takes over → skip).
+            // Its planner context (stop, sequence, times) is added once stop_time_details exists.
+            let stm046_at = (trip_id.is_empty() && has_trip_id_col).then_some(st.notices.len());
             if trip_id.is_empty() && has_trip_id_col {
                 st.notices.push(make_k2_notice(
                     &mut st.counter,
@@ -2164,8 +2556,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     Some("trip_id"),
                     Some(String::new()),
                     None,
-                    "trip_id zorunludur.".to_string(),
-                    "Her stop_times satırına geçerli bir trip_id girin.",
+                    "trip_id is required.".to_string(),
+                    "Enter a valid trip_id on every stop_times row.",
                 ));
             }
 
@@ -2185,8 +2577,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             Some("stop_sequence"),
                             Some(String::new()),
                             None,
-                            "stop_sequence zorunludur.".to_string(),
-                            "stop_sequence negatif olmayan bir tam sayı olarak girin.",
+                            "stop_sequence is required.".to_string(),
+                            "Enter stop_sequence as a non-negative integer.",
                         ));
                     }
                     v
@@ -2204,7 +2596,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(seq_raw.to_string()),
                         None,
                         err,
-                        "stop_sequence negatif olmayan bir tam sayı olarak girin.",
+                        "Enter stop_sequence as a non-negative integer.",
                     ));
                     None
                 }
@@ -2256,16 +2648,16 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             Some(format!("> {last} @ '{prev_stop}'")),
                             if seq == last {
                                 format!(
-                                    "'{}' seferinde stop_times satır sırası artmıyor: '{}' durağı da bir önceki '{}' durağıyla AYNI stop_sequence ({seq}) değerini taşıyor. Değerler sefer boyunca artmalıdır.",
+                                    "The stop_times rows of trip '{}' do not increase: stop '{}' carries the SAME stop_sequence ({seq}) as the previous stop '{}'. Values must increase along the trip.",
                                     trip_id, cur_stop, prev_stop
                                 )
                             } else {
                                 format!(
-                                    "'{}' seferinde stop_times satır sırası bozuk: stop_sequence {seq} olan '{}' durağı, daha büyük stop_sequence {last} olan '{}' durağından sonra yazılmış. Satırlar artan stop_sequence sırasında olmalı.",
+                                    "The stop_times rows of trip '{}' are out of order: stop '{}' with stop_sequence {seq} is written after stop '{}' with the larger stop_sequence {last}. Rows must be in ascending stop_sequence order.",
                                     trip_id, cur_stop, prev_stop
                                 )
                             },
-                            "stop_times.txt satırlarını trip_id ve stop_sequence değerine göre artan sırada düzenleyin.",
+                            "Order the stop_times.txt rows by ascending trip_id and stop_sequence.",
                         );
                             let mut d = std::collections::BTreeMap::new();
                             d.insert("curr_stop".to_string(), cur_stop.to_string());
@@ -2312,8 +2704,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     Some("stop_id"),
                     Some(String::new()),
                     None,
-                    "stop_id zorunludur.".to_string(),
-                    "stop_id alanını doldurun.",
+                    "stop_id is required.".to_string(),
+                    "Fill in the stop_id field.",
                 ));
             }
             // stop intern: raw_stop → u32 indeks (CompactStopTime.stop_idx)
@@ -2358,7 +2750,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(arr_raw.to_string()),
                         Some("HH:MM:SS".to_string()),
                         err,
-                        "HH:MM:SS formatında arrival_time girin.",
+                        "Enter arrival_time in HH:MM:SS format.",
                     ));
                     arr_malformed = true;
                     None
@@ -2383,7 +2775,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(dep_raw.to_string()),
                         Some("HH:MM:SS".to_string()),
                         err,
-                        "HH:MM:SS formatında departure_time girin.",
+                        "Enter departure_time in HH:MM:SS format.",
                     ));
                     dep_malformed = true;
                     None
@@ -2415,6 +2807,16 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 }
                 details
             };
+            // STM_046 has no trip to name: the stop, sequence and times let the planner find the row.
+            if let Some(at) = stm046_at {
+                let details = stop_time_details();
+                if !details.is_empty() {
+                    if let Some(notice) = st.notices.get_mut(at).filter(|n| n.rule_id == "STM_046")
+                    {
+                        notice.details = Some(details.into());
+                    }
+                }
+            }
             let pickup_notice_start = st.notices.len();
             let pickup_type = parse_pickup_dropoff_col(
                 pickup_type_raw,
@@ -2467,6 +2869,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 line,
                 &file.name,
             );
+            compact_row_pending(&mut st.stm018_pending, &mut st.stm018_dropped);
 
             // STM_019: continuous_drop_off 0-3
             let continuous_drop_off = parse_pickup_dropoff_col(
@@ -2479,15 +2882,30 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 line,
                 &file.name,
             );
+            compact_row_pending(&mut st.stm019_pending, &mut st.stm019_dropped);
 
             // STM_022: timepoint 0 or 1
             let tp_raw = get_col(row, cols.timepoint);
+            let timepoint_notice_start = st.notices.len();
             // STM_050: timepoint column exists in the feed but is empty on this row (MD missing_timepoint_value).
             // Empty timepoint implicitly counts as 1 (exact) → approximate times appear falsely exact;
             // an explicit value is recommended. Count it NOT per row; emit one feed-level summary at
             // loop end (large-feed OOM prevention).
             if cols.timepoint.is_some() && tp_raw.trim().is_empty() {
                 st.stm050_empty += 1;
+                let has_time = !get_col(row, cols.arrival_time).is_empty()
+                    || !get_col(row, cols.departure_time).is_empty();
+                if has_time {
+                    st.stm050_with_time += 1;
+                }
+                // Rows arrive in line order within a chunk: the first ones are the smallest.
+                if st.stm050_examples.len() < STM050_EXAMPLES {
+                    let mut details = stop_time_details();
+                    if !trip_id.is_empty() {
+                        details.insert("trip_id".to_string(), trip_id.to_string());
+                    }
+                    st.stm050_examples.push((line, details));
+                }
             }
             let timepoint =
                 match parse_u32_raw(tp_raw, "timepoint") {
@@ -2498,8 +2916,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             &mut st.counter, "STM_022", EntityType::Trip, eid(),
                             None, &file.name, Some(line), Some("timepoint"),
                             Some(val.to_string()), Some("0 or 1".to_string()),
-                            "timepoint 0 veya 1 olmalıdır.".to_string(),
-                            "timepoint değerini 0 (yaklaşık) veya 1 (kesin) olarak ayarlayın.",
+                            "timepoint must be 0 or 1.".to_string(),
+                            "Set timepoint to 0 (approximate) or 1 (exact).",
                         ));
                             }
                         }
@@ -2520,12 +2938,22 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             Some(tp_raw.to_string()),
                             Some("0 or 1".to_string()),
                             err,
-                            "timepoint değerini 0 (yaklaşık) veya 1 (kesin) olarak ayarlayın.",
+                            "Set timepoint to 0 (approximate) or 1 (exact).",
                         ));
                         None
                     }
                 };
+            // Planner context for STM_022, as for STM_009: the stop and its times on this row.
+            for notice in &mut st.notices[timepoint_notice_start..] {
+                if notice.rule_id == "STM_022" {
+                    let details = stop_time_details();
+                    if !details.is_empty() {
+                        notice.details = Some(details.into());
+                    }
+                }
+            }
 
+            let stm034_start = st.notices.len();
             // STM_034: exactly one of arrival or departure time is defined.
             //
             // `None` can mean two things: the field is genuinely empty, or it is present but malformed.
@@ -2548,12 +2976,12 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             Some(line),
                             Some("departure_time"),
                             None,
-                            Some("dolu".to_string()),
+                            Some("non-empty".to_string()),
                             format!(
-                                "trip_id '{}' satırında arrival_time tanımlı ama departure_time eksik.",
+                                "The row of trip_id '{}' has arrival_time but no departure_time.",
                                 trip_id
                             ),
-                            "Her iki zaman alanını birlikte doldurun veya ikisini de boş bırakın.",
+                            "Fill in both arrival_time and departure_time together or leave both empty.",
                         ));
                     }
                     (None, Some(_)) => {
@@ -2567,15 +2995,24 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             Some(line),
                             Some("arrival_time"),
                             None,
-                            Some("dolu".to_string()),
+                            Some("non-empty".to_string()),
                             format!(
-                                "trip_id '{}' satırında departure_time tanımlı ama arrival_time eksik.",
+                                "The row of trip_id '{}' has departure_time but no arrival_time.",
                                 trip_id
                             ),
-                            "Her iki zaman alanını birlikte doldurun veya ikisini de boş bırakın.",
+                            "Fill in both arrival_time and departure_time together or leave both empty.",
                         ));
                     }
                     _ => {}
+                }
+            }
+            // Planner context for STM_034, as for STM_009: the stop and its times on this row.
+            for notice in &mut st.notices[stm034_start..] {
+                if notice.rule_id == "STM_034" {
+                    let details = stop_time_details();
+                    if !details.is_empty() {
+                        notice.details = Some(details.into());
+                    }
                 }
             }
 
@@ -2587,21 +3024,21 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 let departure_missing = departure_time.is_none() && !dep_malformed;
                 let missing = match (arrival_missing, departure_missing) {
                     (true, true) => Some((
-                        "arrival_time ve departure_time",
+                        "arrival_time and departure_time are",
                         "arrival_time|departure_time",
-                        "Kesin zaman noktalarında arrival_time ve departure_time alanlarını geçerli HH:MM:SS değerleriyle doldurun.",
+                        "Provide the missing arrival_time and departure_time on exact time points (timepoint=1).",
                         "missing_both",
                     )),
                     (true, false) => Some((
+                        "arrival_time is",
                         "arrival_time",
-                        "arrival_time",
-                        "Kesin zaman noktalarında arrival_time alanını geçerli HH:MM:SS değeriyle doldurun.",
+                        "Provide the missing arrival_time on exact time points (timepoint=1).",
                         "missing_arrival",
                     )),
                     (false, true) => Some((
+                        "departure_time is",
                         "departure_time",
-                        "departure_time",
-                        "Kesin zaman noktalarında departure_time alanını geçerli HH:MM:SS değeriyle doldurun.",
+                        "Provide the missing departure_time on exact time points (timepoint=1).",
                         "missing_departure",
                     )),
                     (false, false) => None,
@@ -2617,23 +3054,24 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(line),
                         Some(field),
                         Some(String::new()),
-                        Some("dolu".to_string()),
+                        Some("non-empty".to_string()),
                         format!(
-                            "trip_id '{}' satırında timepoint=1 (kesin zaman noktası) ama {} eksik.",
+                            "The row of trip_id '{}' has timepoint=1 (exact time point) but {} missing.",
                             trip_id, missing_fields
                         ),
                         remediation,
                     );
-                    notice.details = Some(std::collections::BTreeMap::from([(
-                        "message_variant".to_string(),
-                        message_variant.to_string(),
-                    )]).into());
+                    // The row's stop and times; aggregate_stm047 turns them into the trip's examples.
+                    let mut details = stop_time_details();
+                    details.insert("message_variant".to_string(), message_variant.to_string());
+                    notice.details = Some(details.into());
                     st.notices.push(notice);
                 }
             }
 
             // shape_dist_traveled: non-negative
             let sdt_raw = get_col(row, cols.shape_dist_traveled);
+            let distance_notice_start = st.notices.len();
             let shape_dist_traveled = match parse_f64_raw(sdt_raw, "shape_dist_traveled") {
                 Ok(v) => {
                     if let Some(d) = v {
@@ -2642,8 +3080,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                             &mut st.counter, "STM_030", EntityType::Trip, eid(),
                             None, &file.name, Some(line), Some("shape_dist_traveled"),
                             Some(d.to_string()), Some(">= 0".to_string()),
-                            "shape_dist_traveled negatif olamaz.".to_string(),
-                            "shape_dist_traveled değerini sıfır veya pozitif bir sayıya ayarlayın.",
+                            "shape_dist_traveled cannot be negative.".to_string(),
+                            "Set shape_dist_traveled to zero or a positive number.",
                         ));
                         }
                     }
@@ -2664,11 +3102,20 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(sdt_raw.to_string()),
                         Some(">= 0".to_string()),
                         err,
-                        "shape_dist_traveled değerini sıfır veya pozitif bir sayıya ayarlayın.",
+                        "Set shape_dist_traveled to zero or a positive number.",
                     ));
                     None
                 }
             };
+            // Planner context for STM_030, as for STM_009: the stop and its times on this row.
+            for notice in &mut st.notices[distance_notice_start..] {
+                if notice.rule_id == "STM_030" {
+                    let details = stop_time_details();
+                    if !details.is_empty() {
+                        notice.details = Some(details.into());
+                    }
+                }
+            }
 
             let stop_headsign_raw = get_col(row, cols.stop_headsign);
             let stop_headsign = if stop_headsign_raw.is_empty() {
@@ -2681,13 +3128,18 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             if let Some(ref hs) = stop_headsign {
                 const FORBIDDEN: &[char] = &['!', '$', '%', '\\', '*', '=', '_'];
                 if let Some(bad) = hs.chars().find(|c| FORBIDDEN.contains(c)) {
-                    st.notices.push(make_k2_notice(
+                    let mut notice = make_k2_notice(
                     &mut st.counter, "STM_042", EntityType::Trip, eid(),
                     None, &file.name, Some(line), Some("stop_headsign"),
                     Some(bad.to_string()), None,
-                    format!("stop_headsign '{}' Google Transit tarafından desteklenmeyen karakter içeriyor: '{bad}'.", hs),
-                    "stop_headsign değerinden ! $ % \\ * = _ karakterlerini kaldırın.",
-                ));
+                    format!("stop_headsign '{}' contains a character Google Transit does not support: '{bad}'.", hs),
+                    "Remove the characters ! $ % \\ * = _ from the stop_headsign value.",
+                );
+                    // Planner context: the stop row and the headsign text as written in the feed.
+                    let mut details = stop_time_details();
+                    details.insert("stop_headsign".to_string(), hs.to_string());
+                    notice.details = Some(details.into());
+                    st.notices.push(notice);
                 }
             }
 
@@ -2717,9 +3169,31 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     &mut st.counter, "STM_059", EntityType::Trip, eid(),
                     None, &file.name, Some(line), Some(field),
                     None, None,
-                    format!("trip_id '{}' {which} (telefonla rezervasyon) ama {field} eksik.", trip_id),
-                    "Talep-üzerine biniş/iniş için booking_rules.txt'teki ilgili kuralı bu alana bağlayın.",
+                    format!("trip_id '{}' has {which} (phone booking) but {field} is missing.", trip_id),
+                    "Point this field at the matching rule in booking_rules.txt for on-demand pickup or drop-off.",
                 ));
+                    // Planner context: the row's stop (or zone and window) and both sides' settings.
+                    let mut details = stop_time_details();
+                    for (key, value) in [
+                        ("location_id", location_id_raw),
+                        ("location_group_id", location_group_id_raw),
+                        (
+                            "window_start",
+                            get_col(row, cols.start_pickup_drop_off_window),
+                        ),
+                        ("window_end", get_col(row, cols.end_pickup_drop_off_window)),
+                        ("pickup_type", pickup_type_raw),
+                        ("drop_off_type", drop_off_type_raw),
+                        ("pickup_booking_rule_id", pbr),
+                        ("drop_off_booking_rule_id", dobr),
+                    ] {
+                        if !value.is_empty() {
+                            details.insert(key.to_string(), value.to_string());
+                        }
+                    }
+                    if let Some(notice) = st.notices.last_mut() {
+                        notice.details = Some(details.into());
+                    }
                 }
             }
 
@@ -2740,6 +3214,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 pickup_booking_rule_id,
                 drop_off_booking_rule_id,
             ): ParsedFlexColumns = if has_flex_cols {
+                let flex_notice_start = st.notices.len();
                 let start_window_raw = get_col(row, cols.start_pickup_drop_off_window);
                 let end_window_raw = get_col(row, cols.end_pickup_drop_off_window);
                 let loc_id_raw = location_id_raw;
@@ -2768,7 +3243,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                     Some(raw.to_string()),
                                     Some("HH:MM:SS".to_string()),
                                     err,
-                                    "Flex pencere alanlarını HH:MM:SS formatında girin.",
+                                    "Write the Flex window fields as HH:MM:SS.",
                                 ));
                                 None
                             }
@@ -2787,9 +3262,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     st.notices.push(make_k2_notice(
                 &mut st.counter, "STM_037", EntityType::Trip, eid(),
                 None, &file.name, Some(line), Some("arrival_time"),
-                Some(arr_raw.to_string()), Some("(boş)".to_string()),
-                format!("trip_id '{}' Flex penceresi tanımlı iken arrival_time/departure_time yasaktır.", trip_id),
-                "Flex stop_times satırlarında arrival_time ve departure_time alanlarını kaldırın.",
+                Some(arr_raw.to_string()), Some("(empty)".to_string()),
+                format!("arrival_time/departure_time are forbidden for trip_id '{}' while a Flex window is set.", trip_id),
+                "Remove arrival_time and departure_time fields from flex stop_times rows.",
             ));
                 }
 
@@ -2840,10 +3315,10 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 }),
                         Some("1 or 2".to_string()),
                         format!(
-                            "trip_id '{trip_id}' Flex penceresi tanımlı iken pickup_type={pt} yasaktır.{}",
-                            if implicit_pickup { " Alan boş bırakılmış; spec boş değeri 0 sayar." } else { "" }
+                            "pickup_type={pt} is forbidden for trip_id '{trip_id}' while a Flex window is set.{}",
+                            if implicit_pickup { " The field is empty; the spec counts an empty value as 0." } else { "" }
                         ),
-                        "Flex penceresi olan stop_times satırlarında pickup_type'ı 1 (alış yok) veya 2 (telefonla) yapın.",
+                        "Use pickup_type 1 (none) or 2 (phone agency) on stop_times that have a Flex window.",
                     ));
                         }
                     }
@@ -2860,10 +3335,10 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 }),
                     Some("1 or 2".to_string()),
                     format!(
-                        "trip_id '{trip_id}' Flex penceresi tanımlı iken drop_off_type=0 yasaktır.{}",
-                        if implicit_drop_off { " Alan boş bırakılmış; spec boş değeri 0 sayar." } else { "" }
+                        "drop_off_type=0 is forbidden for trip_id '{trip_id}' while a Flex window is set.{}",
+                        if implicit_drop_off { " The field is empty; the spec counts an empty value as 0." } else { "" }
                     ),
-                    "Flex penceresi olan stop_times satırlarında drop_off_type'ı 1 (iniş yok) veya 2 (telefonla) yapın.",
+                    "Use drop_off_type 1 (none) or 2 (phone agency) on stop_times that have a Flex window.",
                 ));
                     }
                     // STM_054/055: when a Flex window is defined, continuous_pickup/continuous_drop_off values
@@ -2877,8 +3352,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     &mut st.counter, "STM_054", EntityType::Trip, eid(),
                     None, &file.name, Some(line), Some("continuous_pickup"),
                     Some(cp.to_string()), Some("1 or empty".to_string()),
-                    format!("trip_id '{trip_id}' Flex penceresi tanımlı iken continuous_pickup={cp} yasaktır."),
-                    "Flex penceresi olan stop_times satırlarında continuous_pickup'ı 1 yapın veya alanı boş bırakın.",
+                    format!("continuous_pickup={cp} is forbidden for trip_id '{trip_id}' while a Flex window is set."),
+                    "Set continuous_pickup to 1 or leave it empty on stop_times that have a Flex window.",
                 ));
                     }
                     if matches!(continuous_drop_off, Some(0) | Some(2) | Some(3)) {
@@ -2887,8 +3362,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     &mut st.counter, "STM_055", EntityType::Trip, eid(),
                     None, &file.name, Some(line), Some("continuous_drop_off"),
                     Some(cd.to_string()), Some("1 or empty".to_string()),
-                    format!("trip_id '{trip_id}' Flex penceresi tanımlı iken continuous_drop_off={cd} yasaktır."),
-                    "Flex penceresi olan stop_times satırlarında continuous_drop_off'u 1 yapın veya alanı boş bırakın.",
+                    format!("continuous_drop_off={cd} is forbidden for trip_id '{trip_id}' while a Flex window is set."),
+                    "Set continuous_drop_off to 1 or leave it empty on stop_times that have a Flex window.",
                 ));
                     }
                 }
@@ -2907,14 +3382,15 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     &mut st.counter, "STM_038", EntityType::Trip, eid(),
                     None, &file.name, Some(line), Some("start_pickup_drop_off_window"),
                     Some(format!("{start_window_raw} >= {end_window_raw}")), None,
-                    format!("trip_id '{}' start_pickup_drop_off_window, end_pickup_drop_off_window'dan önce değil.", trip_id),
-                    "start_pickup_drop_off_window değerini end_pickup_drop_off_window'dan kesin olarak küçük yapın.",
+                    format!("For trip_id '{}', start_pickup_drop_off_window is not before end_pickup_drop_off_window.", trip_id),
+                    "Set start_pickup_drop_off_window to be strictly earlier than end_pickup_drop_off_window.",
                 ));
                     }
                 }
 
-                // STM_039: location_id/group_id present but window missing.
-                if has_location && (!has_start_window || !has_end_window) {
+                // STM_039: location_id/group_id present but window missing, or only one end of a window
+                // (each end is "Required if" the other "is defined").
+                if (has_location && !has_any_window) || has_start_window != has_end_window {
                     let missing = if !has_start_window {
                         "start_pickup_drop_off_window"
                     } else {
@@ -2924,8 +3400,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 &mut st.counter, "STM_039", EntityType::Trip, eid(),
                 None, &file.name, Some(line), Some(missing),
                 None, Some("HH:MM:SS".to_string()),
-                format!("trip_id '{}' location_id/group_id tanımlı ama {missing} eksik.", trip_id),
-                "Flex stop_times için hem start_pickup_drop_off_window hem end_pickup_drop_off_window girin.",
+                format!("{missing} is missing on a Flex stop time of trip_id '{}'.", trip_id),
+                "Enter both start_pickup_drop_off_window and end_pickup_drop_off_window for flex stop_times.",
             ));
                 }
 
@@ -2935,13 +3411,14 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 &mut st.counter, "STM_040", EntityType::Trip, eid(),
                 None, &file.name, Some(line), Some("pickup_booking_rule_id"),
                 None, None,
-                format!("trip_id '{}' Flex penceresi tanımlı ama pickup/drop_off_booking_rule_id eksik.", trip_id),
-                "Flex rezervasyon için pickup_booking_rule_id veya drop_off_booking_rule_id girin.",
+                format!("Trip_id '{}' has a Flex window but no pickup/drop_off_booking_rule_id.", trip_id),
+                "Enter pickup_booking_rule_id or drop_off_booking_rule_id for flex booking.",
             ));
                 }
 
-                // STM_041: stop_id and location_id/group_id both present (conflict).
-                if !raw_stop.is_empty() && has_location {
+                // STM_041: more than one of stop_id, location_id and location_group_id.
+                let places = [raw_stop.is_empty(), loc_id_raw.is_empty(), loc_grp_raw.is_empty()];
+                if places.iter().filter(|empty| !**empty).count() > 1 {
                     st.notices.push(make_k2_notice(
                 &mut st.counter, "STM_041", EntityType::Trip, eid(),
                 None, &file.name, Some(line),
@@ -2949,10 +3426,46 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 // the conflict was with location_group_id the user looked at the wrong field.
                 Some("stop_id|location_id|location_group_id"),
                 Some(if loc_id_raw.is_empty() { loc_grp_raw.to_string() } else { loc_id_raw.to_string() }),
-                Some("(boş)".to_string()),
-                format!("trip_id '{}' stop_id ve location_id/group_id aynı anda tanımlı olamaz.", trip_id),
-                "Standart stop için yalnızca stop_id, Flex stop için yalnızca location_id veya location_group_id kullanın.",
+                Some("(empty)".to_string()),
+                format!("Only one of stop_id, location_id and location_group_id can be set for trip_id '{}'.", trip_id),
+                "For a standard stop use only stop_id; for a flex stop use only location_id or location_group_id.",
             ));
+                }
+                // Planner context for the Flex row findings (STM_037–041, STM_051/052/054/055, STM_058): the
+                // stop row, the zone and its window, the booking rules and the fixed times written
+                // next to the window.
+                for notice in &mut st.notices[flex_notice_start..] {
+                    if !matches!(
+                        notice.rule_id.as_str(),
+                        "STM_037"
+                            | "STM_038"
+                            | "STM_039"
+                            | "STM_040"
+                            | "STM_041"
+                            | "STM_051"
+                            | "STM_052"
+                            | "STM_054"
+                            | "STM_055"
+                            | "STM_058"
+                    ) {
+                        continue;
+                    }
+                    let mut details = stop_time_details();
+                    for (key, value) in [
+                        ("location_id", loc_id_raw),
+                        ("location_group_id", loc_grp_raw),
+                        ("window_start", start_window_raw),
+                        ("window_end", end_window_raw),
+                        ("pickup_booking_rule_id", pbr_raw),
+                        ("drop_off_booking_rule_id", dobr_raw),
+                    ] {
+                        if !value.is_empty() {
+                            details.insert(key.to_string(), value.to_string());
+                        }
+                    }
+                    if !details.is_empty() {
+                        notice.details = Some(details.into());
+                    }
                 }
 
                 let smol_opt = |s: &str| {
@@ -3004,7 +3517,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 st.row_trip.push(trip_idx);
                 // side maps: keyed by CSV line number (independent of permutation).
                 if let Some(ref hs) = stop_headsign {
-                    st.stop_headsigns.insert(line as u32, hs.clone());
+                    st.stop_headsigns.insert(line as u32, hs);
                 }
                 let restriction = boarding_restriction_bits(pickup_type, drop_off_type);
                 if restriction != 0 {
@@ -3082,8 +3595,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                     continue;
                 }
                 st.unclosed |= scan.unclosed;
-                if let Some((k, ex)) = scan.rfc.take() {
-                    st.rfc.observe((data_idx + 2) as u64, k, &ex);
+                if let Some((k, ex, col)) = scan.rfc.take() {
+                    st.rfc.observe((data_idx + 2) as u64, k, &ex, col);
+                    st.rfc.attach_row((data_idx + 2) as u64, &buf, &file.headers, &file.name);
                 }
                 process(&mut st, &buf, (data_idx + 2) as u64);
                 data_idx += 1;
@@ -3106,8 +3620,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         None,
                         None,
                         None,
-                        format!("'{}' ZIP yeniden açılamadı: {e}.", file.name),
-                        "ZIP arşivini kontrol edin.",
+                        format!("'{}' ZIP could not be reopened: {e}.", file.name),
+                        "Check the ZIP archive.",
                     ));
                 }
                 Ok(mut archive) => {
@@ -3124,8 +3638,8 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                 None,
                                 None,
                                 None,
-                                format!("'{}' ZIP girdisi bulunamadı: {e}.", file.name),
-                                "ZIP arşivini kontrol edin.",
+                                format!("'{}' ZIP entry not found: {e}.", file.name),
+                                "Check the ZIP archive.",
                             ));
                         }
                         #[cfg(feature = "parallel")]
@@ -3155,6 +3669,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                     .map(|v| v.get().clamp(1, 3))
                                     .unwrap_or(2);
                                 let mut next_line = 2u64;
+                                let mut chunk_no = 0usize;
                                 while let Ok(Some(chunk)) = read_bounded_trip_chunk(
                                     &mut guarded,
                                     &mut pending,
@@ -3172,6 +3687,21 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                     } else {
                                         0
                                     };
+                                    // Chunks end on line boundaries, so a multibyte
+                                    // character is never split here (security review #9).
+                                    if let Err(e) = std::str::from_utf8(&chunk[data_start..]) {
+                                        if let Some(budget) = stream_budget.as_mut() {
+                                            let valid = &chunk[data_start..data_start + e.valid_up_to()];
+                                            let lines =
+                                                valid.iter().filter(|&&b| b == b'\n').count() as u64;
+                                            budget.mark_invalid_utf8(&file.name, next_line + lines);
+                                        }
+                                    }
+                                    chunk_no += 1;
+                                    crate::timing::mem_log(&format!(
+                                        "K2 st chunk {chunk_no} read ({} MB)",
+                                        chunk.len() >> 20
+                                    ));
                                     let ranges = split_chunk_at_trip_boundaries(
                                         &chunk,
                                         cols.trip_id,
@@ -3208,8 +3738,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                                     })
                                                     .collect();
                                                 c.unclosed |= rdr.unclosed;
-                                                if let Some((k, ex)) = rdr.rfc.take() {
-                                                    c.rfc.observe(line, k, &ex);
+                                                if let Some((k, ex, col)) = rdr.rfc.take() {
+                                                    c.rfc.observe(line, k, &ex, col);
+                                                    c.rfc.attach_row(line, &row, &file.headers, &file.name);
                                                 }
                                                 process(&mut c, &row, line);
                                                 line += 1;
@@ -3217,12 +3748,22 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                             c
                                         })
                                         .collect();
-                                    for c in parts {
-                                        st.merge(c);
-                                    }
+                                    crate::timing::mem_log(&format!(
+                                        "K2 st chunk {chunk_no} parsed"
+                                    ));
+                                    // The parts own their data; free the raw chunk before the
+                                    // merge grows `all_rows`, so both are not alive at once.
                                     let data_lines =
                                         chunk[data_start..].iter().filter(|&&b| b == b'\n').count()
                                             as u64;
+                                    drop(chunk);
+                                    for c in parts {
+                                        st.merge(c);
+                                    }
+                                    crate::timing::mem_log(&format!(
+                                        "K2 st chunk {chunk_no} merged"
+                                    ));
+                                    st.log_mem_report(&format!("chunk {chunk_no}"));
                                     next_line += data_lines;
                                     first_chunk = false;
                                     if eof {
@@ -3230,6 +3771,11 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                     }
                                 }
                                 if let Some(budget) = stream_budget.as_mut() {
+                                    // `eof` stays false when the guard tripped or the deflate
+                                    // stream failed: the loop ended without reaching the end.
+                                    if !eof {
+                                        budget.mark_incomplete(&file.name);
+                                    }
                                     budget.consume(total_decompressed as usize);
                                 }
                             } else {
@@ -3256,6 +3802,16 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                 );
                                 let mut body: Vec<u8> = Vec::new();
                                 if guarded.read_to_end(&mut body).is_ok() {
+                                    crate::timing::mem_log("K2 st body read");
+                                    if let Err(e) = std::str::from_utf8(&body) {
+                                        if let Some(budget) = stream_budget.as_mut() {
+                                            let lines = body[..e.valid_up_to()]
+                                                .iter()
+                                                .filter(|&&b| b == b'\n')
+                                                .count() as u64;
+                                            budget.mark_invalid_utf8(&file.name, 1 + lines);
+                                        }
+                                    }
                                     let n = std::thread::available_parallelism()
                                         .map(|v| v.get())
                                         .unwrap_or(4);
@@ -3293,8 +3849,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                                     })
                                                     .collect();
                                                 c.unclosed |= rdr.unclosed;
-                                                if let Some((k, ex)) = rdr.rfc.take() {
-                                                    c.rfc.observe(line, k, &ex);
+                                                if let Some((k, ex, col)) = rdr.rfc.take() {
+                                                    c.rfc.observe(line, k, &ex, col);
+                                                    c.rfc.attach_row(line, &row, &file.headers, &file.name);
                                                 }
                                                 process(&mut c, &row, line);
                                                 line += 1;
@@ -3302,13 +3859,26 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                             c
                                         })
                                         .collect();
+                                    crate::timing::mem_log("K2 st body parsed");
+                                    // The parts own their data; free the text before the merge.
+                                    drop(body);
+                                    let rows: usize = parts.iter().map(|p| p.all_rows.len()).sum();
                                     let mut it = parts.into_iter();
                                     if let Some(first) = it.next() {
                                         st = first;
+                                        // Room for all parts at once: growing by doubling kept up to
+                                        // half of the list empty.
+                                        st.all_rows.reserve_exact(rows - st.all_rows.len());
+                                        st.row_trip.reserve_exact(rows - st.row_trip.len());
                                     }
                                     for c in it {
                                         st.merge(c);
                                     }
+                                    crate::timing::mem_log("K2 st body merged");
+                                } else if let Some(budget) = stream_budget.as_mut() {
+                                    // Guard trip / corrupt body: previously the whole file was
+                                    // silently treated as empty.
+                                    budget.mark_incomplete(&file.name);
                                 }
                                 if let Some(budget) = stream_budget.as_mut() {
                                     budget.consume(total_decompressed as usize);
@@ -3321,8 +3891,13 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                 .as_ref()
                                 .map(|budget| budget.limit())
                                 .unwrap_or(stream_byte_limit(max_data_rows));
-                            let mut csv_reader =
-                                ZipCsvReader::with_limits(entry, stream_limit, max_data_rows);
+                            let compressed_size = entry.compressed_size();
+                            let mut guard_total = 0u64;
+                            let mut csv_reader = ZipCsvReader::with_limits(
+                                guard_entry(entry, compressed_size, &mut guard_total),
+                                stream_limit,
+                                max_data_rows,
+                            );
                             let mut raw_fields: Vec<Vec<u8>> = Vec::with_capacity(header_count + 1);
                             let mut zip_line: u64 = 2;
                             let mut header_skipped = false;
@@ -3348,14 +3923,21 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                                     })
                                     .collect();
                                 st.unclosed |= csv_reader.unclosed;
-                                if let Some((k, ex)) = csv_reader.rfc.take() {
-                                    st.rfc.observe(zip_line, k, &ex);
+                                if let Some((k, ex, col)) = csv_reader.rfc.take() {
+                                    st.rfc.observe(zip_line, k, &ex, col);
+                                    st.rfc.attach_row(zip_line, &cow_row, &file.headers, &file.name);
                                 }
                                 process(&mut st, &cow_row, zip_line);
                                 zip_line += 1;
                             }
                             drop(_t_stream);
                             if let Some(budget) = stream_budget.as_mut() {
+                                if csv_reader.incomplete() {
+                                    budget.mark_incomplete(&file.name);
+                                }
+                                if let Some(record) = csv_reader.first_invalid_utf8() {
+                                    budget.mark_invalid_utf8(&file.name, record);
+                                }
                                 budget.consume(csv_reader.bytes_read());
                             }
                             stream_truncated |= csv_reader.truncated();
@@ -3391,7 +3973,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
     }
 
     // ARC_033: ONE summary per FILE (chunks were combined with `StChunk::merge`).
-    if let Some(n) = super::common::arc033_summary(&st.rfc, &file.name, &mut st.counter) {
+    if let Some(n) = super::common::arc033_summary(&st.rfc, &file.name, &file.headers, &mut st.counter) {
         st.notices.push(n);
     }
 
@@ -3414,10 +3996,10 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             Some(file.name.clone()),
             None,
             format!(
-                "Zorunlu GTFS dosyası '{}' hiç veri satırı içermiyor.",
+                "Required GTFS file '{}' contains no data rows.",
                 file.name
             ),
-            "Dosyaya gerçek verileri ekleyin; boş bırakmak dosyayı eklememekle aynıdır.",
+            "Add the real records to the file; leaving it empty is equivalent to omitting it.",
         ));
     }
 
@@ -3444,7 +4026,7 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
     // ARC_032: HTML marker—ONE summary per FILE (same as K1). It did not run in streamed files until
     // 2026-10-13 (trip_headsign/stop_headsign were not checked).
     if let Some((observed, msg, cols)) = st.arc032.summary(&file.name) {
-        st.notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut st.counter,
             "ARC_032",
             EntityType::File,
@@ -3457,12 +4039,14 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             None,
             msg,
             crate::k1_parse::ARC032_REMEDIATION,
-        ));
+        );
+        summary.details = Some(st.arc032.details());
+        st.notices.push(summary);
     }
 
     // ARC_037: non-ASCII character in an ID field—ONE summary per FILE (same as K1).
     if let Some((observed, msg, cols)) = st.arc037.summary(&file.name) {
-        st.notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut st.counter,
             "ARC_037",
             EntityType::File,
@@ -3475,44 +4059,131 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             None,
             msg,
             crate::k1_parse::ARC037_REMEDIATION,
-        ));
+        );
+        summary.details = Some(st.arc037.details());
+        st.notices.push(summary);
     }
 
     // STM_050: ONE feed-level summary (not per row—large-feed OOM prevention).
     if st.stm050_empty > 0 {
+        // Planner context: how many empty rows have a time, the file's row count and the first
+        // rows (trip, stop, sequence, times) so the card can name where to start.
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("empty_rows".to_string(), st.stm050_empty.to_string());
+        details.insert(
+            "empty_rows_with_time".to_string(),
+            st.stm050_with_time.to_string(),
+        );
+        details.insert("total_rows".to_string(), st.total_rows.to_string());
+        for (i, (_, example)) in st.stm050_examples.iter().enumerate() {
+            for (key, value) in example {
+                details.insert(format!("example_{i}_{key}"), value.clone());
+            }
+        }
         st.notices.push(make_k2_notice(
             &mut st.counter, "STM_050", EntityType::Feed, None,
             None, &file.name, None, Some("timepoint"),
             Some(format!("{}", st.stm050_empty)), None,
-            format!("{} stop_times satırında timepoint sütunu var ama değer boş; bu satırlar örtük olarak 1 (kesin zaman) sayılır.", st.stm050_empty),
-            "Yaklaşık zamanlı duraklarda timepoint=0, kesin zamanlı duraklarda timepoint=1 olarak açıkça girin.",
+            format!("{} stop_times rows have a timepoint column but an empty value; these rows implicitly count as 1 (exact time).", st.stm050_empty),
+            "Set timepoint explicitly to 0 (approximate) or 1 (exact) for this stop_time.",
         ));
+        if let Some(notice) = st.notices.last_mut() {
+            notice.details = Some(details.into());
+        }
+    }
+
+    // STM_042: one finding per distinct stop_headsign value (2026-11-18). The same headsign text
+    // repeats on every row that shows it: corpus run 43302993350 had 133,331 STM_042 notices in
+    // one feed. The row earliest in the file is kept with its message and context and carries the
+    // row count, trip count, example trips and `instance_count` (so the score does not change).
+    {
+        let mut group_of: FxHashMap<String, usize> = FxHashMap::default();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, n) in st.notices.iter().enumerate() {
+            if n.rule_id != "STM_042" {
+                continue;
+            }
+            let value = n
+                .details
+                .as_ref()
+                .and_then(|d| d.get("stop_headsign"))
+                .cloned()
+                .unwrap_or_default();
+            match group_of.get(&value) {
+                Some(&g) => groups[g].push(i),
+                None => {
+                    group_of.insert(value, groups.len());
+                    groups.push(vec![i]);
+                }
+            }
+        }
+        if !groups.is_empty() {
+            let mut drop = vec![false; st.notices.len()];
+            for members in &groups {
+                let rep = members
+                    .iter()
+                    .copied()
+                    .min_by_key(|&m| st.notices[m].line.unwrap_or(u64::MAX))
+                    .expect("a group has members");
+                let mut trips: Vec<String> = members
+                    .iter()
+                    .filter_map(|&m| st.notices[m].entity_id.clone())
+                    .collect();
+                trips.sort_unstable();
+                trips.dedup();
+                for &m in members.iter().filter(|&&m| m != rep) {
+                    drop[m] = true;
+                }
+                let d = st.notices[rep].details.get_or_insert_with(Default::default);
+                d.insert("row_count".to_string(), members.len().to_string());
+                d.insert("trip_count".to_string(), trips.len().to_string());
+                d.insert(
+                    "example_trips".to_string(),
+                    trips.iter().take(10).cloned().collect::<Vec<_>>().join(","),
+                );
+                d.insert("instance_count".to_string(), members.len().to_string());
+            }
+            let mut i = 0;
+            st.notices.retain(|_| {
+                let keep = !drop[i];
+                i += 1;
+                keep
+            });
+        }
     }
 
     // STM_018/019 aggregation (#151): because the same enum violation often spans all stop_times rows
     // in producer feeds, reporting per row fills R2/R5/R9 with noise. As with SHP_010/STP_022, keep
     // pinpoint findings at low volume and emit one feed summary above the threshold.
     const STM018_019_AGG_THRESHOLD: usize = 50;
-    finalize_stm_pending(
+    finalize_stm_pending_with_tail(
         &mut st.stm018_pending,
+        PendingTail {
+            rows: st.stm018_dropped,
+            ..PendingTail::default()
+        },
         &mut st.notices,
         &mut st.counter,
         &file.name,
         "STM_018",
         "continuous_pickup",
-        "continuous_pickup alanlarını 0, 1, 2 veya 3 değerlerinden biri olarak düzeltin.",
-        "continuous_pickup alanı 0-3 dışında — aynı enum ihlali yüksek hacimde tekrarlanıyor.",
+        "Correct the continuous_pickup fields to one of 0, 1, 2 or 3.",
+        "continuous_pickup is outside 0-3 — the same enum violation repeats at high volume.",
         STM018_019_AGG_THRESHOLD,
     );
-    finalize_stm_pending(
+    finalize_stm_pending_with_tail(
         &mut st.stm019_pending,
+        PendingTail {
+            rows: st.stm019_dropped,
+            ..PendingTail::default()
+        },
         &mut st.notices,
         &mut st.counter,
         &file.name,
         "STM_019",
         "continuous_drop_off",
-        "continuous_drop_off alanlarını 0, 1, 2 veya 3 değerlerinden biri olarak düzeltin.",
-        "continuous_drop_off alanı 0-3 dışında — aynı enum ihlali yüksek hacimde tekrarlanıyor.",
+        "Correct the continuous_drop_off fields to one of 0, 1, 2 or 3.",
+        "continuous_drop_off is outside 0-3 — the same enum violation repeats at high volume.",
         STM018_019_AGG_THRESHOLD,
     );
 
@@ -3636,6 +4307,12 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
         let _t_032 = crate::timing::Timer::start("K2::st::fin::stm032");
         let mut stm032_pending = Vec::new();
         let mut stm056_pending = Vec::new();
+        // A broken column can fail millions of rows, and above the threshold they become one feed
+        // summary. Everything the summary shows comes from the first violating trips in trip_id
+        // order, so full notices are built only for the first PENDING_KEPT_TRIPS of them; later
+        // rows are only counted (mdb-778: 2.25M STM_056 rows held 7.8 GB for one summary).
+        let mut stm032_tail = PendingTail::default();
+        let mut stm056_tail = PendingTail::default();
         // trips_agg is a HashMap; walk by trip_id for deterministic emission order.
         let mut tids: Vec<&SmolStr> = st.trips_agg.keys().collect();
         tids.sort_unstable();
@@ -3648,9 +4325,30 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                 offsets[agg.idx as usize] as usize,
                 offsets[agg.idx as usize + 1] as usize,
             );
-            for w in rows[s..e].windows(2) {
-                let (a, b) = (&w[0], &w[1]);
-                if a.sequence != u32::MAX && a.sequence == b.sequence {
+            let trip_rows = &rows[s..e];
+            // STM_056 planner context: every stop of the trip carries the same distance (an export
+            // that wrote one value into the whole column). Then the trip, not a stop pair, is the
+            // thing to fix.
+            let trip_constant_distance = match trip_rows.first() {
+                Some(first)
+                    if trip_rows.len() > 1
+                        && trip_rows
+                            .iter()
+                            .all(|r| r.dist_f32.is_finite() && r.dist_f32 == first.dist_f32) =>
+                {
+                    Some(first.dist_f32)
+                }
+                _ => None,
+            };
+            let mut stm032_keep = None;
+            let mut stm056_keep = None;
+            for i in 0..trip_rows.len().saturating_sub(1) {
+                let a = &trip_rows[i];
+                let b = &trip_rows[i + 1];
+                if a.sequence != u32::MAX
+                    && a.sequence == b.sequence
+                    && stm032_tail.keep(&mut stm032_keep, false)
+                {
                     let mut n032 = make_k2_notice(
                         &mut st.counter,
                         "STM_032",
@@ -3663,10 +4361,10 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         Some(b.sequence.to_string()),
                         None,
                         format!(
-                            "trip_id '{}' için stop_sequence {} tekrar ediyor.",
+                            "trip_id '{}': stop_sequence {} is repeated.",
                             tid, b.sequence
                         ),
-                        "Her (trip_id, stop_sequence) çifti stop_times.txt'te benzersiz olmalıdır.",
+                        "Each (trip_id, stop_sequence) pair must be unique in stop_times.txt.",
                     );
                     // Same pattern as STM_056: the feed-summary branch writes affected_rows/example_trips,
                     // and the pinpoint branch must carry them too because one template serves both branches.
@@ -3674,27 +4372,139 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
                         let d = n032.details.get_or_insert_with(Default::default);
                         d.insert("affected_rows".to_string(), "1".to_string());
                         d.insert("example_trips".to_string(), tid.to_string());
+                        // Planner context: the two rows sharing the sequence, with their stops
+                        // and times, so the card can show which stops collide.
+                        for (prefix, row) in [("first", a), ("second", b)] {
+                            if let Some(id) = st.stop_intern.get(row.stop_idx as usize) {
+                                d.insert(format!("{prefix}_stop_id"), id.to_string());
+                            }
+                            d.insert(format!("{prefix}_line"), row.line.to_string());
+                            d.insert(
+                                format!("{prefix}_arrival"),
+                                row_time_label(row.arrival_secs, None),
+                            );
+                            d.insert(
+                                format!("{prefix}_departure"),
+                                row_time_label(row.departure_secs, None),
+                            );
+                        }
                     }
                     stm032_pending.push(n032);
                 }
                 // STM_056 (MD `decreasing_or_equal_stop_time_distance`): stop_sequence boyunca
                 // shape_dist_traveled MUST INCREASE. Compare only when both rows have a value; a missing
                 // value is STM_017's concern. NaN comparison returns false, so the guard is required.
-                if a.dist_f32.is_finite() && b.dist_f32.is_finite() && b.dist_f32 <= a.dist_f32 {
+                if a.dist_f32.is_finite()
+                    && b.dist_f32.is_finite()
+                    && b.dist_f32 <= a.dist_f32
+                    && stm056_tail.keep(&mut stm056_keep, trip_constant_distance.is_some())
+                {
+                    let stop_id = |row: &CompactStopTime| {
+                        st.stop_intern
+                            .get(row.stop_idx as usize)
+                            .map(|id| id.to_string())
+                    };
+                    let previous_stop_id = stop_id(a);
+                    let current_stop_id = stop_id(b);
                     let mut n056 = make_k2_notice(
                         &mut st.counter, "STM_056", EntityType::Trip, Some(tid.to_string()),
                         None, &file.name, Some(b.line as u64), Some("shape_dist_traveled"),
                         Some(format!("{}", b.dist_f32)), Some(format!("> {}", a.dist_f32)),
                         format!(
-                            "'{}' seferinde shape_dist_traveled artmıyor: stop_sequence {} değeri {}, önceki durakta {}. Değerler stop_sequence boyunca artmalıdır.",
-                            tid, b.sequence, b.dist_f32, a.dist_f32
+                            "On trip '{}' the shape distance does not increase at stop #{}: previous stop #{} has {}, this stop has {}. The cumulative distance from the shape start must increase.",
+                            tid, b.sequence, a.sequence, a.dist_f32, b.dist_f32
                         ),
-                        "stop_times.txt'te shape_dist_traveled değerlerini stop_sequence sırasına göre artan biçimde düzeltin.",
+                        "Correct shape_dist_traveled in stop_times.txt so the values increase along stop_sequence.",
                     );
-                    // The feed-summary branch (`finalize_stm_pending`) writes affected_rows/example_trips;
+                    let d = n056.details.get_or_insert_with(Default::default);
+                    if let Some(id) = previous_stop_id {
+                        d.insert("prev_stop_id".to_string(), id);
+                    }
+                    if let Some(id) = current_stop_id {
+                        d.insert("stop_id".to_string(), id);
+                    }
+                    if let Some(previous2) = i.checked_sub(1).and_then(|j| trip_rows.get(j)) {
+                        if let Some(id) = stop_id(previous2) {
+                            d.insert("prev2_stop_id".to_string(), id);
+                        }
+                        d.insert("prev2_line".to_string(), previous2.line.to_string());
+                        d.insert(
+                            "prev2_stop_sequence".to_string(),
+                            previous2.sequence.to_string(),
+                        );
+                        if previous2.dist_f32.is_finite() {
+                            d.insert(
+                                "prev2_shape_dist_traveled".to_string(),
+                                previous2.dist_f32.to_string(),
+                            );
+                        }
+                    }
+                    d.insert("prev_line".to_string(), a.line.to_string());
+                    d.insert("line".to_string(), b.line.to_string());
+                    if let Some(next) = trip_rows.get(i + 2) {
+                        if let Some(id) = stop_id(next) {
+                            d.insert("next_stop_id".to_string(), id);
+                        }
+                        d.insert("next_line".to_string(), next.line.to_string());
+                        d.insert("next_stop_sequence".to_string(), next.sequence.to_string());
+                        if next.dist_f32.is_finite() {
+                            d.insert(
+                                "next_shape_dist_traveled".to_string(),
+                                next.dist_f32.to_string(),
+                            );
+                        }
+                    }
+                    if let Some(next2) = trip_rows.get(i + 3) {
+                        if let Some(id) = stop_id(next2) {
+                            d.insert("next2_stop_id".to_string(), id);
+                        }
+                        d.insert("next2_line".to_string(), next2.line.to_string());
+                        d.insert(
+                            "next2_stop_sequence".to_string(),
+                            next2.sequence.to_string(),
+                        );
+                        if next2.dist_f32.is_finite() {
+                            d.insert(
+                                "next2_shape_dist_traveled".to_string(),
+                                next2.dist_f32.to_string(),
+                            );
+                        }
+                    }
+                    for (prefix, row) in [
+                        ("prev2", i.checked_sub(1).and_then(|j| trip_rows.get(j))),
+                        ("prev", Some(a)),
+                        ("current", Some(b)),
+                        ("next", trip_rows.get(i + 2)),
+                        ("next2", trip_rows.get(i + 3)),
+                    ] {
+                        let Some(row) = row else { continue };
+                        let arrival_key = if prefix == "current" {
+                            "arrival".to_string()
+                        } else {
+                            format!("{prefix}_arrival")
+                        };
+                        let departure_key = if prefix == "current" {
+                            "departure".to_string()
+                        } else {
+                            format!("{prefix}_departure")
+                        };
+                        d.insert(arrival_key, row_time_label(row.arrival_secs, None));
+                        d.insert(departure_key, row_time_label(row.departure_secs, None));
+                    }
+                    d.insert("prev_stop_sequence".to_string(), a.sequence.to_string());
+                    d.insert("stop_sequence".to_string(), b.sequence.to_string());
+                    d.insert(
+                        "prev_shape_dist_traveled".to_string(),
+                        a.dist_f32.to_string(),
+                    );
+                    d.insert("shape_dist_traveled".to_string(), b.dist_f32.to_string());
+                    if let Some(value) = trip_constant_distance {
+                        d.insert("trip_constant_value".to_string(), value.to_string());
+                        d.insert("trip_stop_count".to_string(), trip_rows.len().to_string());
+                    }
+                    // The feed-summary branch (`finalize_stm_pending_with_tail`) writes affected_rows/example_trips;
                     // the pinpoint branch carries the same keys so the one template is populated in both branches.
                     {
-                        let d = n056.details.get_or_insert_with(Default::default);
                         d.insert("affected_rows".to_string(), "1".to_string());
                         d.insert("example_trips".to_string(), tid.to_string());
                     }
@@ -3703,27 +4513,32 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             }
         }
         const STM032_AGG_THRESHOLD: usize = 50;
-        finalize_stm_pending(
+        finalize_stm_pending_with_tail(
             &mut stm032_pending,
+            stm032_tail,
             &mut st.notices,
             &mut st.counter,
             &file.name,
             "STM_032",
             "stop_sequence",
-            "Her (trip_id, stop_sequence) çifti stop_times.txt'te benzersiz olmalıdır.",
-            "stop_sequence tekrar ediyor — aynı (trip_id, stop_sequence) ihlali yüksek hacimde tekrarlanıyor.",
+            "Each (trip_id, stop_sequence) pair must be unique in stop_times.txt.",
+            "stop_sequence repeats — the same (trip_id, stop_sequence) violation repeats at high volume.",
             STM032_AGG_THRESHOLD,
         );
+        // Above the threshold STM_056 becomes one feed summary again (a broken distance column can
+        // fail millions of rows). The summary carries STM056_EXAMPLE_CAP row examples with their full
+        // row context, so the planner page can still list and map real failing rows.
         const STM056_AGG_THRESHOLD: usize = 50;
-        finalize_stm_pending(
+        finalize_stm_pending_with_tail(
             &mut stm056_pending,
+            stm056_tail,
             &mut st.notices,
             &mut st.counter,
             &file.name,
             "STM_056",
             "shape_dist_traveled",
-            "stop_times.txt'te shape_dist_traveled değerlerini stop_sequence sırasına göre artan biçimde düzeltin.",
-            "shape_dist_traveled stop_sequence boyunca artmıyor — aynı mesafe sırası ihlali yüksek hacimde tekrarlanıyor.",
+            "Correct shape_dist_traveled in stop_times.txt so the values increase along stop_sequence.",
+            "shape_dist_traveled does not increase along stop_sequence — the same distance-order violation repeats at high volume.",
             STM056_AGG_THRESHOLD,
         );
     }
@@ -3737,6 +4552,14 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
         ..Default::default()
     };
     index.has_stop_headsign_field = cols.stop_headsign.is_some();
+    // Without a trustworthy row count (ZIP sizes are not trusted) the row list grows by
+    // doubling, so up to half of it can be empty for the rest of the run: the current mdb-2014
+    // (69.5M rows) held 134.5M slots, 1.49 GB unused through K6, where the peak is. The rows are
+    // in place and row_trip is gone, so the shrink happens well below that peak; for large
+    // blocks the allocator shrinks in place.
+    if index.rows.capacity() - index.rows.len() > index.rows.len() / 8 {
+        index.rows.shrink_to_fit();
+    }
     index.stop_id_set = index.stop_first_line.keys().cloned().collect();
     index.stop_intern = st.stop_intern;
     index.stop_id_to_idx = st.stop_id_to_idx;
@@ -3775,10 +4598,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             Some(violation.trip_id.to_string()), None, &file.name,
             Some(violation.line), Some(violation.field), Some(observed.clone()),
             Some(expected.clone()),
-            format!("'{}' trip'inde {} satırında {} değeri {} olarak yazılmış; önceki saat {}. \
-                GTFS servis günü için {} kullanılmalıdır.",
+            format!("In trip '{}', row {} writes {} as {}; the previous time is {}. Use {} for the GTFS service day.",
                 violation.trip_id, violation.line, violation.field, observed, previous, expected),
-            "Gece yarısından sonraki stop_times saatini 24:00:00, 25:00:00… biçiminde yazın; 00:xx kullanmayın.",
+            "Write after-midnight times as 24:00:00, 25:00:00, etc. instead of 00:xx.",
         );
         notice.details = Some(
             [
@@ -3803,10 +4625,9 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
             Some(violation.trip_id.to_string()), None, &file.name,
             Some(violation.line), Some(violation.field), Some(observed.clone()),
             Some(expected.clone()),
-            format!("'{}' trip'inde {} satırında departure_time {} olarak yazılmış; aynı satırın arrival_time değeri {}. \
-                GTFS servis günü için {} kullanılmalıdır.",
+            format!("In trip '{}', row {} writes departure_time as {}; the arrival_time of the same row is {}. Use {} for the GTFS service day.",
                 violation.trip_id, violation.line, observed, previous, expected),
-            "Aynı satırdaki gece yarısı sonrası departure_time değerini 24:00:00+ biçiminde yazın; 00:xx kullanmayın.",
+            "Write after-midnight departure times as 24:00:00+ instead of 00:xx.",
         );
         notice.details = Some(
             [
@@ -3823,7 +4644,10 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
     }
 
     index.add_malformed_time_context(&mut st.notices);
+    index.add_midnight_context(&mut st.notices);
     index.add_missing_stop_time_context(&mut st.notices);
+    index.add_continuous_service_context(&mut st.notices);
+    index.add_invalid_distance_context(&mut st.notices);
 
     // ── trip_stop_set post-finalize construction (#38 peak-2) ──────────────────
     // TripAggs were dropped (stop_idx_set heaps freed); rebuild per-trip unique stop_idx sets
@@ -3860,8 +4684,68 @@ pub fn validate_stop_times_with_limits_and_trip_stop_set(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_stm_pending(
+/// Full notices are kept for the first violating trips only; the rest of the rows are counted.
+const PENDING_KEPT_TRIPS: usize = 50;
+
+/// Trips an STM_018/019 feed summary lists (`example_<i>_*`, smallest trip_id, its first row).
+const ROW_SUMMARY_EXAMPLE_TRIPS: usize = 10;
+/// Pending length that triggers [`compact_row_pending`]; far above every summary threshold.
+const ROW_PENDING_COMPACT_AT: usize = 4096;
+
+/// Shrinks a per-row pending list (STM_018/019) that is certain to become a feed summary to
+/// the rows the summary reads: the first row (smallest line) of each of the
+/// `ROW_SUMMARY_EXAMPLE_TRIPS` smallest trip_ids. The other rows are only counted in
+/// `dropped`. A dropped row never matters again: it is beaten by rows that stay. The rows
+/// arrive unsorted (chunks), so the "first N trips" cut of [`PendingTail`] cannot be used.
+/// tfs-1014 held 1.5M such notices per rule.
+fn compact_row_pending(pending: &mut Vec<Notice>, dropped: &mut usize) {
+    if pending.len() < ROW_PENDING_COMPACT_AT {
+        return;
+    }
+    let before = pending.len();
+    pending.retain(|n| n.entity_id.is_some() && n.line.is_some());
+    pending.sort_by(|a, b| a.entity_id.cmp(&b.entity_id).then_with(|| a.line.cmp(&b.line)));
+    pending.dedup_by(|later, first| later.entity_id == first.entity_id);
+    pending.truncate(ROW_SUMMARY_EXAMPLE_TRIPS);
+    *dropped += before - pending.len();
+}
+
+/// Rows of a per-row check that were counted but not built as notices (see `PENDING_KEPT_TRIPS`).
+#[derive(Default)]
+struct PendingTail {
+    kept_trips: usize,
+    rows: usize,
+    /// Counted trips whose every stop carries one distance (STM_056 `constant_trips`).
+    constant_trips: usize,
+}
+
+impl PendingTail {
+    /// Whether this violation is built as a notice. `trip` holds the decision for the current
+    /// trip (taken at its first violation), so a trip is either kept whole or counted whole.
+    fn keep(&mut self, trip: &mut Option<bool>, constant: bool) -> bool {
+        let keep = *trip.get_or_insert_with(|| {
+            let keep = self.kept_trips < PENDING_KEPT_TRIPS;
+            if keep {
+                self.kept_trips += 1;
+            } else if constant {
+                self.constant_trips += 1;
+            }
+            keep
+        });
+        if !keep {
+            self.rows += 1;
+        }
+        keep
+    }
+}
+
+/// Emits a per-row pending list: one notice per row up to `threshold`, one feed summary above it.
+/// `tail` holds rows that were counted but not built ([`PendingTail`], [`compact_row_pending`]);
+/// both cut only lists already above the threshold, so a list at or below it is complete.
+#[allow(clippy::too_many_arguments)]
+fn finalize_stm_pending_with_tail(
     pending: &mut Vec<Notice>,
+    tail: PendingTail,
     notices: &mut Vec<Notice>,
     counter: &mut u32,
     file_name: &str,
@@ -3871,7 +4755,7 @@ fn finalize_stm_pending(
     summary: &str,
     threshold: usize,
 ) {
-    let n = pending.len();
+    let n = pending.len() + tail.rows;
     if n > threshold {
         // The pending list comes from HashMap/chunk iteration, so a raw take(5) is not deterministic.
         // Sort first, then take the first 5. One trip may have multiple violating rows; duplicates must
@@ -3881,6 +4765,37 @@ fn finalize_stm_pending(
         examples.sort_unstable();
         examples.dedup();
         examples.truncate(5);
+        let summary_message = if rule_id == "STM_056" {
+            let mut violation_examples: Vec<String> = pending
+                .iter()
+                .filter_map(|notice| {
+                    let trip_id = notice.entity_id.as_deref()?;
+                    let line = notice.line?;
+                    let observed = notice.observed_value.as_deref()?;
+                    let expected = notice.expected_value.as_deref()?;
+                    Some(format!(
+                        "{trip_id} (line {line}: {observed}, expected {expected})"
+                    ))
+                })
+                .collect();
+            violation_examples.sort_unstable();
+            violation_examples.dedup();
+            violation_examples.truncate(3);
+            // The count is written out so each length has its own template in the Turkish
+            // dictionary (a one-example template must not swallow a longer list).
+            let examples = match violation_examples.len() {
+                0 => String::new(),
+                1 => format!(" First example: {}.", violation_examples[0]),
+                k => format!(" First {k} examples: {}.", violation_examples.join("; ")),
+            };
+            format!(
+                "In {n} stop_times rows, shape_dist_traveled of the next stop_sequence in the same \
+                 trip is less than or equal to the previous stop. The value must increase along \
+                 stop_sequence.{examples}"
+            )
+        } else {
+            format!("{n} stop_times rows: {summary}")
+        };
         let mut notice = make_k2_notice(
             counter,
             rule_id,
@@ -3892,7 +4807,7 @@ fn finalize_stm_pending(
             Some(field),
             Some(n.to_string()),
             None,
-            format!("{n} stop_times satırında {summary}"),
+            summary_message,
             remediation,
         );
         let mut d = std::collections::BTreeMap::new();
@@ -3900,10 +4815,137 @@ fn finalize_stm_pending(
         if !examples.is_empty() {
             d.insert("example_trips".to_string(), examples.join(", "));
         }
+        if matches!(rule_id, "STM_018" | "STM_019") {
+            let mut rows: Vec<&Notice> = pending
+                .iter()
+                .filter(|notice| notice.entity_id.is_some() && notice.line.is_some())
+                .collect();
+            rows.sort_by(|a, b| {
+                a.entity_id
+                    .cmp(&b.entity_id)
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+            let mut last_trip: Option<&str> = None;
+            let mut index = 0;
+            for row in rows {
+                let trip = row.entity_id.as_deref().unwrap_or_default();
+                if last_trip == Some(trip) {
+                    continue;
+                }
+                last_trip = Some(trip);
+                d.insert(format!("example_{index}_trip"), trip.to_string());
+                d.insert(
+                    format!("example_{index}_line"),
+                    row.line.unwrap_or_default().to_string(),
+                );
+                if let Some(value) = row.observed_value.as_ref() {
+                    d.insert(format!("example_{index}_observed"), value.clone());
+                }
+                if let Some(value) = row.expected_value.as_ref() {
+                    d.insert(format!("example_{index}_expected"), value.clone());
+                }
+                index += 1;
+                if index == ROW_SUMMARY_EXAMPLE_TRIPS {
+                    break;
+                }
+            }
+        }
+        if rule_id == "STM_056" {
+            add_stm056_examples(pending, tail.constant_trips, &mut d);
+        }
         notice.details = Some(d.into());
         notices.push(notice);
     } else {
         notices.append(pending);
+    }
+}
+
+/// Maximum number of row examples in an STM_056 feed summary.
+const STM056_EXAMPLE_CAP: usize = 50;
+
+/// Writes up to [`STM056_EXAMPLE_CAP`] row examples into an STM_056 feed summary as
+/// `example_<i>_*` keys. Rows are taken round-robin over trips (trip_id order, then line), so
+/// every trip contributes its first failing row before any trip contributes a second one.
+/// Each example copies the pinpoint row's details except the per-summary counters.
+fn add_stm056_examples(
+    pending: &[Notice],
+    counted_constant_trips: usize,
+    d: &mut std::collections::BTreeMap<String, String>,
+) {
+    // Trips whose every stop carries one and the same distance, across the whole feed.
+    let constant_trips: std::collections::HashSet<&str> = pending
+        .iter()
+        .filter(|n| {
+            n.details
+                .as_ref()
+                .is_some_and(|d| d.get("trip_constant_value").is_some())
+        })
+        .filter_map(|n| n.entity_id.as_deref())
+        .collect();
+    let constant_trip_count = constant_trips.len() + counted_constant_trips;
+    if constant_trip_count > 0 {
+        d.insert(
+            "constant_trips".to_string(),
+            constant_trip_count.to_string(),
+        );
+    }
+    let mut rows: Vec<&Notice> = pending
+        .iter()
+        .filter(|notice| notice.entity_id.is_some() && notice.line.is_some())
+        .collect();
+    rows.sort_by(|a, b| {
+        a.entity_id
+            .cmp(&b.entity_id)
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let mut by_trip: Vec<Vec<&Notice>> = Vec::new();
+    for row in rows {
+        match by_trip.last_mut() {
+            Some(group) if group[0].entity_id == row.entity_id => group.push(row),
+            _ => by_trip.push(vec![row]),
+        }
+    }
+    let mut index = 0;
+    let mut round = 0;
+    while index < STM056_EXAMPLE_CAP {
+        let mut took_any = false;
+        for group in &by_trip {
+            let Some(row) = group.get(round) else {
+                continue;
+            };
+            took_any = true;
+            let prefix = format!("example_{index}_");
+            d.insert(
+                format!("{prefix}trip"),
+                row.entity_id.clone().unwrap_or_default(),
+            );
+            d.insert(
+                format!("{prefix}line"),
+                row.line.unwrap_or_default().to_string(),
+            );
+            if let Some(value) = row.observed_value.as_ref() {
+                d.insert(format!("{prefix}observed"), value.clone());
+            }
+            if let Some(value) = row.expected_value.as_ref() {
+                d.insert(format!("{prefix}expected"), value.clone());
+            }
+            if let Some(details) = row.details.as_ref() {
+                for (key, value) in details.iter() {
+                    if matches!(key, "affected_rows" | "example_trips" | "line") {
+                        continue;
+                    }
+                    d.insert(format!("{prefix}{key}"), value.to_string());
+                }
+            }
+            index += 1;
+            if index == STM056_EXAMPLE_CAP {
+                break;
+            }
+        }
+        if !took_any {
+            break;
+        }
+        round += 1;
     }
 }
 
@@ -3936,8 +4978,8 @@ fn parse_pickup_dropoff_col(
                         Some(field),
                         Some(val.to_string()),
                         Some("0-3".to_string()),
-                        format!("{field} 0, 1, 2 veya 3 olmalıdır."),
-                        "Alanı geçerli bir GTFS biniş/iniş enum değerine (0-3) ayarlayın.",
+                        format!("{field} must be one of 0, 1, 2, 3."),
+                        "Set the field to a valid GTFS pickup/drop-off enum value (0-3).",
                     ));
                 }
             }
@@ -3957,7 +4999,7 @@ fn parse_pickup_dropoff_col(
                 Some(raw.to_string()),
                 Some("0-3".to_string()),
                 err,
-                "Alanı geçerli bir GTFS biniş/iniş enum değerine (0-3) ayarlayın.",
+                "Set the field to a valid GTFS pickup/drop-off enum value (0-3).",
             ));
             None
         }
@@ -3966,6 +5008,95 @@ fn parse_pickup_dropoff_col(
 
 #[cfg(test)]
 mod tests {
+    /// The first chunk must respect the target size. The header check used to run once on the
+    /// still-empty buffer, so the reader kept going to EOF and held the whole body in memory.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn bounded_chunk_reader_splits_the_first_chunk() {
+        let mut body = String::from("trip_id,stop_id\n");
+        for t in 0..200 {
+            for s in 0..5 {
+                body.push_str(&format!("T{t},S{s}\n"));
+            }
+        }
+        let mut reader = Cursor::new(body.into_bytes());
+        let mut pending = Vec::new();
+        let mut eof = false;
+        let first = read_bounded_trip_chunk(&mut reader, &mut pending, 100, Some(0), true, &mut eof)
+            .unwrap()
+            .unwrap();
+        assert!(!eof, "the first chunk read the whole body");
+        assert!(first.len() < 200, "first chunk is {} bytes", first.len());
+        let last_row = first[..first.len() - 1].rsplit(|&b| b == b'\n').next().unwrap();
+        let next_row = pending.split(|&b| b == b'\n').next().unwrap();
+        assert_ne!(
+            last_row.split(|&b| b == b',').next(),
+            next_row.split(|&b| b == b',').next(),
+            "a trip was split across chunks"
+        );
+    }
+
+    /// Security review 11-12 #1: native K2 reopen is never unbounded; the shared budget
+    /// caps each entry and the archive total, and does not wrap to 0 on 32-bit targets.
+    /// A read error mid-body (decompression guard trip, corrupt deflate) used to look
+    /// exactly like EOF. It must now be visible as `incomplete`.
+    #[test]
+    fn zip_csv_reader_read_error_is_incomplete_not_eof() {
+        struct FailAfter(Vec<u8>, bool);
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1 {
+                    return Err(std::io::Error::other("guard tripped"));
+                }
+                self.1 = true;
+                let n = self.0.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                Ok(n)
+            }
+        }
+        let mut reader = ZipCsvReader::with_limits(
+            FailAfter(b"a,b\n1,2\n".to_vec(), false),
+            usize::MAX,
+            None,
+        );
+        let mut fields = Vec::new();
+        while reader.next_record(&mut fields) {}
+        assert!(reader.incomplete());
+        let mut clean = ZipCsvReader::with_limits(Cursor::new(b"a,b\n1,2\n"), usize::MAX, None);
+        while clean.next_record(&mut fields) {}
+        assert!(!clean.incomplete(), "a normal EOF is complete");
+    }
+
+    /// Security review #9: invalid UTF-8 anywhere in a streamed body is located, not
+    /// silently replaced; valid bodies report nothing.
+    #[test]
+    fn zip_csv_reader_reports_first_invalid_utf8_record() {
+        let mut body = b"a,b\n".to_vec();
+        for i in 0..1000 {
+            body.extend_from_slice(format!("{i},ok\n").as_bytes());
+        }
+        body.extend_from_slice(b"x,\xFF\xFE\ny,\xFF\n");
+        let mut reader = ZipCsvReader::with_limits(Cursor::new(body), usize::MAX, None);
+        let mut fields = Vec::new();
+        while reader.next_record(&mut fields) {}
+        assert_eq!(reader.first_invalid_utf8(), Some(1002), "header=1, 1000 rows, then the bad one");
+        let mut clean = ZipCsvReader::with_limits(Cursor::new(b"a,b\n1,\xC3\xA9\n"), usize::MAX, None);
+        while clean.next_record(&mut fields) {}
+        assert_eq!(clean.first_invalid_utf8(), None);
+    }
+
+    #[test]
+    fn native_stream_budget_is_bounded() {
+        assert_ne!(stream_byte_limit(None), usize::MAX);
+        const { assert!(K2_NATIVE_MAX_ENTRY_BYTES > 0 && K2_NATIVE_MAX_TOTAL_BYTES > 0) };
+        let mut budget = StreamBudget::with_entry_limit(100, 60);
+        assert_eq!(budget.limit(), 60);
+        budget.consume(60);
+        assert_eq!(budget.limit(), 40);
+        budget.consume(60);
+        assert_eq!(budget.limit(), 0);
+    }
+
     use super::*;
     use crate::k1_parse::RawFile;
 
@@ -4097,6 +5228,26 @@ mod tests {
         assert!(
             !reader.unclosed,
             "kapanış tırnağından sonraki EOF ARC_013 olmamalı"
+        );
+    }
+
+    #[test]
+    fn zip_csv_reader_keeps_the_whole_arc033_cell_and_its_column() {
+        // Both violations must report the cell AS WRITTEN; the example used to stop at the quote.
+        let mut reader = ZipCsvReader::new(Cursor::new(
+            "a,b,c\n1,\"Hotel \"Sowa\"\",x\n2,y,12\" Street\n".as_bytes(),
+        ));
+        let mut fields = Vec::new();
+        assert!(reader.next_record(&mut fields));
+        assert!(reader.next_record(&mut fields));
+        assert_eq!(
+            reader.rfc.take(),
+            Some((RFC4180_AFTER_CLOSE, "\"Hotel \"Sowa\"\"".to_string(), 1))
+        );
+        assert!(reader.next_record(&mut fields));
+        assert_eq!(
+            reader.rfc.take(),
+            Some((RFC4180_BARE_QUOTE, "12\" Street".to_string(), 2))
         );
     }
 
@@ -4323,8 +5474,8 @@ mod tests {
             .expect("STM_047 notice");
         assert_eq!(hit.field.as_deref(), Some("departure_time"));
         assert_eq!(hit.observed_value.as_deref(), Some(""));
-        assert_eq!(hit.expected_value.as_deref(), Some("dolu"));
-        assert!(hit.message.contains("departure_time eksik"));
+        assert_eq!(hit.expected_value.as_deref(), Some("non-empty"));
+        assert!(hit.message.contains("departure_time is missing"));
     }
 
     #[test]
@@ -4350,8 +5501,8 @@ mod tests {
             .expect("STM_047 notice");
         assert_eq!(hit.field.as_deref(), Some("arrival_time"));
         assert_eq!(hit.observed_value.as_deref(), Some(""));
-        assert_eq!(hit.expected_value.as_deref(), Some("dolu"));
-        assert!(hit.message.contains("arrival_time eksik"));
+        assert_eq!(hit.expected_value.as_deref(), Some("non-empty"));
+        assert!(hit.message.contains("arrival_time is missing"));
     }
 
     #[test]
@@ -4850,13 +6001,91 @@ mod tests {
                 .map(String::as_str),
             Some("T00, T01, T02, T03, T04"),
         );
+        assert_eq!(
+            stm018[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_trip"))
+                .map(String::as_str),
+            Some("T00"),
+        );
+        assert_eq!(
+            stm018[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_observed"))
+                .map(String::as_str),
+            Some("9"),
+        );
+        assert_eq!(
+            stm018[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_stop_id"))
+                .map(String::as_str),
+            Some("T00"),
+        );
+    }
+
+    #[test]
+    fn stm018_summary_is_the_same_when_the_pending_list_is_compacted() {
+        // 2,000 trips × 3 rows: 6,000 pending rows pass the compaction size, so only the 10
+        // smallest trips' first rows are kept. The summary must still count every row and show
+        // the same trips and lines. Ascending order compacts the smallest trips themselves;
+        // reverse order brings them last, after the other trips were compacted away.
+        for ascending in [true, false] {
+            let order: Vec<u32> = if ascending {
+                (0..2000).collect()
+            } else {
+                (0..2000).rev().collect()
+            };
+            let mut ids: Vec<String> = Vec::new();
+            for &t in &order {
+                for _ in 0..3 {
+                    ids.push(format!("T{t:04}"));
+                }
+            }
+            let rows: Vec<Vec<&str>> =
+                ids.iter().map(|id| vec![id.as_str(), "S1", "9"]).collect();
+            let file = make_file(vec!["trip_id", "stop_id", "continuous_pickup"], rows);
+            let (_, notices) = validate_stop_times(&file, None, false);
+            let stm018: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_018").collect();
+            assert_eq!(stm018.len(), 1);
+            let d = stm018[0].details.as_ref().expect("summary details");
+            assert_eq!(stm018[0].observed_value.as_deref(), Some("6000"));
+            assert_eq!(d.get("affected_rows").map(String::as_str), Some("6000"));
+            assert_eq!(
+                d.get("example_trips").map(String::as_str),
+                Some("T0000, T0001, T0002, T0003, T0004")
+            );
+            for i in 0..ROW_SUMMARY_EXAMPLE_TRIPS {
+                // File line of trip i's first row (header is line 1).
+                let pos = order.iter().position(|&t| t as usize == i).unwrap();
+                let line = (3 * pos + 2).to_string();
+                let trip = format!("T{i:04}");
+                assert_eq!(d.get(&format!("example_{i}_trip")), Some(&trip), "ascending={ascending}");
+                assert_eq!(d.get(&format!("example_{i}_line")), Some(&line), "ascending={ascending}");
+            }
+            assert!(d.get(&format!("example_{ROW_SUMMARY_EXAMPLE_TRIPS}_trip")).is_none());
+        }
     }
 
     #[test]
     fn stm018_at_or_below_threshold_keeps_pinpoint_notices() {
         let file = make_file(
-            vec!["trip_id", "stop_id", "continuous_pickup"],
-            vec![vec!["T2", "S2", "9"], vec!["T1", "S1", "9"]],
+            vec![
+                "trip_id",
+                "arrival_time",
+                "departure_time",
+                "stop_id",
+                "stop_sequence",
+                "continuous_pickup",
+            ],
+            vec![
+                vec!["T2", "09:00:00", "09:00:00", "S2", "1", "9"],
+                vec!["T2", "09:05:00", "09:05:00", "S3", "2", "1"],
+                vec!["T1", "08:00:00", "08:00:00", "S1", "1", "9"],
+            ],
         );
         let (_, notices) = validate_stop_times(&file, None, false);
         let stm018: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_018").collect();
@@ -4866,7 +6095,22 @@ mod tests {
             "düşük hacimde iki pinpoint notice korunmalı"
         );
         assert!(stm018.iter().all(|n| n.entity_type == EntityType::Trip));
-        assert!(stm018.iter().all(|n| n.details.is_none()));
+        let t2 = stm018
+            .iter()
+            .find(|n| n.entity_id.as_deref() == Some("T2"))
+            .expect("T2 STM_018 notice");
+        let details = t2.details.as_ref().expect("pinpoint stop context");
+        assert_eq!(details.get("stop_id").map(String::as_str), Some("S2"));
+        assert_eq!(details.get("stop_sequence").map(String::as_str), Some("1"));
+        assert_eq!(details.get("next_stop_id").map(String::as_str), Some("S3"));
+        assert_eq!(
+            details.get("next_stop_sequence").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("next_arrival").map(String::as_str),
+            Some("09:05:00")
+        );
     }
 
     #[test]
@@ -4901,6 +6145,30 @@ mod tests {
                 .and_then(|d| d.get("example_trips"))
                 .map(String::as_str),
             Some("T00, T01, T02, T03, T04"),
+        );
+        assert_eq!(
+            stm019[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_trip"))
+                .map(String::as_str),
+            Some("T00"),
+        );
+        assert_eq!(
+            stm019[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_observed"))
+                .map(String::as_str),
+            Some("9"),
+        );
+        assert_eq!(
+            stm019[0]
+                .details
+                .as_ref()
+                .and_then(|d| d.get("example_0_stop_id"))
+                .map(String::as_str),
+            Some("T00"),
         );
     }
 
@@ -4941,8 +6209,19 @@ mod tests {
     #[test]
     fn stm019_at_or_below_threshold_keeps_pinpoint_notices() {
         let file = make_file(
-            vec!["trip_id", "stop_id", "continuous_drop_off"],
-            vec![vec!["T2", "S2", "9"], vec!["T1", "S1", "9"]],
+            vec![
+                "trip_id",
+                "arrival_time",
+                "departure_time",
+                "stop_id",
+                "stop_sequence",
+                "continuous_drop_off",
+            ],
+            vec![
+                vec!["T2", "09:00:00", "09:00:00", "S2", "1", "9"],
+                vec!["T2", "09:05:00", "09:05:00", "S3", "2", "1"],
+                vec!["T1", "08:00:00", "08:00:00", "S1", "1", "9"],
+            ],
         );
         let (_, notices) = validate_stop_times(&file, None, false);
         let stm019: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_019").collect();
@@ -4952,7 +6231,22 @@ mod tests {
             "düşük hacimde iki pinpoint notice korunmalı"
         );
         assert!(stm019.iter().all(|n| n.entity_type == EntityType::Trip));
-        assert!(stm019.iter().all(|n| n.details.is_none()));
+        let t2 = stm019
+            .iter()
+            .find(|n| n.entity_id.as_deref() == Some("T2"))
+            .expect("T2 STM_019 notice");
+        let details = t2.details.as_ref().expect("pinpoint stop context");
+        assert_eq!(details.get("stop_id").map(String::as_str), Some("S2"));
+        assert_eq!(details.get("stop_sequence").map(String::as_str), Some("1"));
+        assert_eq!(details.get("next_stop_id").map(String::as_str), Some("S3"));
+        assert_eq!(
+            details.get("next_stop_sequence").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            details.get("next_arrival").map(String::as_str),
+            Some("09:05:00")
+        );
     }
 
     // ── STM_036/032 + finalize output fields (K2 hashmap-merge refactor safety net) ──
@@ -5165,50 +6459,264 @@ mod tests {
         );
     }
 
+    fn stm056_columns() -> Vec<&'static str> {
+        vec![
+            "trip_id",
+            "arrival_time",
+            "departure_time",
+            "stop_id",
+            "stop_sequence",
+            "shape_dist_traveled",
+        ]
+    }
+
     #[test]
-    fn stm056_above_threshold_aggregates_with_sorted_examples() {
+    fn stm056_above_threshold_aggregates_with_row_examples() {
         let ids: Vec<String> = (0..51).rev().map(|i| format!("T{i:02}")).collect();
-        let mut rows = Vec::with_capacity(102);
+        let mut rows = Vec::with_capacity(255);
         for id in &ids {
-            rows.push(vec![id.as_str(), "08:00:00", "08:00:00", "S1", "1", "100"]);
+            rows.push(vec![id.as_str(), "08:00:00", "08:00:00", "S0", "0", "90"]);
+            rows.push(vec![id.as_str(), "08:05:00", "08:05:00", "S1", "1", "100"]);
             rows.push(vec![id.as_str(), "08:10:00", "08:10:00", "S2", "2", "100"]);
+            rows.push(vec![id.as_str(), "08:15:00", "08:15:00", "S3", "3", "120"]);
+            rows.push(vec![id.as_str(), "08:20:00", "08:20:00", "S4", "4", "130"]);
         }
-        let file = make_file(
-            vec![
-                "trip_id",
-                "arrival_time",
-                "departure_time",
-                "stop_id",
-                "stop_sequence",
-                "shape_dist_traveled",
-            ],
-            rows,
-        );
+        let file = make_file(stm056_columns(), rows);
         let (_, notices) = validate_stop_times(&file, None, false);
         let stm056: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_056").collect();
         assert_eq!(
             stm056.len(),
             1,
-            "51 ihlal tek feed-özeti olmalı: {stm056:?}"
+            "51 ihlal tek feed özeti olmalı: {stm056:?}"
         );
-        assert_eq!(stm056[0].entity_type, EntityType::Feed);
-        assert_eq!(stm056[0].observed_value.as_deref(), Some("51"));
+        let summary = stm056[0];
+        assert_eq!(summary.entity_type, EntityType::Feed);
+        assert_eq!(summary.observed_value.as_deref(), Some("51"));
         assert_eq!(
-            stm056[0]
-                .details
-                .as_ref()
-                .and_then(|d| d.get("affected_rows"))
-                .map(String::as_str),
-            Some("51"),
+            summary.message,
+            "In 51 stop_times rows, shape_dist_traveled of the next stop_sequence in the same trip \
+             is less than or equal to the previous stop. The value must increase along \
+             stop_sequence. First 3 examples: T00 (line 254: 100, expected > 100); \
+             T01 (line 249: 100, expected > 100); T02 (line 244: 100, expected > 100)."
+        );
+        // The Turkish text is exactly what the engine wrote before the message moved to English
+        // (issue #201): this branch has no fixture, so the notice-text gate cannot see it.
+        let mut turkish = summary.clone();
+        gtfs_core::i18n::Translator::new(gtfs_core::i18n::Lang::Tr)
+            .unwrap()
+            .unwrap()
+            .translate(&mut turkish);
+        assert_eq!(
+            turkish.message,
+            "51 stop_times satırında aynı trip içinde sonraki stop_sequence'ın shape_dist_traveled \
+             değeri önceki duraktan küçük veya eşit. Bu değer stop_sequence boyunca artmalıdır. \
+             İlk örnekler: T00 (satır 254: 100, beklenen > 100); T01 (satır 249: 100, beklenen > 100); \
+             T02 (satır 244: 100, beklenen > 100)."
+        );
+        let d = summary.details.as_ref().expect("STM_056 özeti ayrıntısı");
+        assert_eq!(d.get("affected_rows").map(String::as_str), Some("51"));
+        assert_eq!(
+            d.get("example_trips").map(String::as_str),
+            Some("T00, T01, T02, T03, T04")
+        );
+        // One example per trip, capped at 50: T00..T49, T50 is left out.
+        assert_eq!(d.get("example_0_trip").map(String::as_str), Some("T00"));
+        assert_eq!(d.get("example_49_trip").map(String::as_str), Some("T49"));
+        assert!(d.get("example_50_trip").is_none(), "en fazla 50 örnek");
+        // Each example keeps the pinpoint row context the planner card needs.
+        for (key, value) in [
+            ("example_0_line", "254"),
+            ("example_0_observed", "100"),
+            ("example_0_expected", "> 100"),
+            ("example_0_prev2_stop_id", "S0"),
+            ("example_0_prev_stop_id", "S1"),
+            ("example_0_stop_id", "S2"),
+            ("example_0_next_stop_id", "S3"),
+            ("example_0_next2_stop_id", "S4"),
+            ("example_0_stop_sequence", "2"),
+            ("example_0_prev_shape_dist_traveled", "100"),
+            ("example_0_shape_dist_traveled", "100"),
+            ("example_0_arrival", "08:10:00"),
+            ("example_0_prev2_departure", "08:00:00"),
+        ] {
+            assert_eq!(d.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        assert!(d.get("example_0_affected_rows").is_none());
+        assert!(d.get("example_0_example_trips").is_none());
+    }
+
+    #[test]
+    fn zip_streamed_rows_do_not_keep_doubling_slack() {
+        // ZIP sizes are not trusted, so streamed stop_times rows grow by doubling; the index
+        // must not keep the empty half (mdb-2014: 134.5M slots for 69.5M rows, 1.49 GB).
+        use std::io::Write;
+        let n = 3_000;
+        let mut text = String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n");
+        for i in 0..n {
+            text.push_str(&format!("T{},08:00:00,08:00:00,S{},{}\n", i / 10, i % 10, i % 10 + 1));
+        }
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("stop_times.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let file = RawFile {
+            name: "stop_times.txt".to_string(),
+            headers: ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            rows: Vec::new(),
+            raw_text: None,
+            bytes: text.len() as u32,
+            zip_entry_name: Some("stop_times.txt".to_string()),
+        };
+        let (index, _) = validate_stop_times(&file, Some(&zip_bytes), false);
+        assert_eq!(index.rows.len(), n);
+        assert!(
+            index.rows.capacity() - index.rows.len() <= index.rows.len() / 8,
+            "capacity {} for {} rows",
+            index.rows.capacity(),
+            index.rows.len()
+        );
+    }
+
+    #[test]
+    fn stm056_summary_counts_the_trips_it_does_not_build() {
+        // 120 constant trips: notices are built for the first 50 only, the other 70 are counted.
+        // The summary must still report every row and every constant trip, and its examples are
+        // the first rows of the first 50 trips.
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for i in 0..120 {
+            let trip = format!("C{i:03}");
+            for seq in 1..=4u32 {
+                rows.push(vec![
+                    trip.clone(),
+                    "08:00:00".into(),
+                    "08:00:00".into(),
+                    format!("S{seq}"),
+                    seq.to_string(),
+                    "7".into(),
+                ]);
+            }
+        }
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let file = make_file(stm056_columns(), rows);
+        let (_, notices) = validate_stop_times(&file, None, false);
+        let stm056: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_056").collect();
+        assert_eq!(stm056.len(), 1);
+        let d = stm056[0].details.as_ref().expect("summary details");
+        assert_eq!(d.get("affected_rows").map(String::as_str), Some("360"));
+        assert_eq!(stm056[0].observed_value.as_deref(), Some("360"));
+        assert_eq!(d.get("constant_trips").map(String::as_str), Some("120"));
+        assert_eq!(d.get("example_trips").map(String::as_str), Some("C000, C001, C002, C003, C004"));
+        assert_eq!(d.get("example_0_trip").map(String::as_str), Some("C000"));
+        assert_eq!(d.get("example_49_trip").map(String::as_str), Some("C049"));
+        assert!(d.get("example_50_trip").is_none());
+    }
+
+    #[test]
+    fn stm056_marks_a_trip_whose_every_stop_has_the_same_distance() {
+        // ptp export: 2,010 trips wrote one value (25.644928) into every stop. The finding says
+        // the whole trip is constant; a trip with only one bad step is not marked.
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for i in 0..30 {
+            let trip = format!("C{i:02}");
+            for seq in 1..=4u32 {
+                rows.push(vec![
+                    trip.clone(),
+                    "08:00:00".into(),
+                    "08:00:00".into(),
+                    format!("S{seq}"),
+                    seq.to_string(),
+                    "25.644928".into(),
+                ]);
+            }
+        }
+        for i in 0..30 {
+            let trip = format!("P{i:02}");
+            for (seq, dist) in [(1u32, "0"), (2, "10"), (3, "10"), (4, "30")] {
+                rows.push(vec![
+                    trip.clone(),
+                    "08:00:00".into(),
+                    "08:00:00".into(),
+                    format!("S{seq}"),
+                    seq.to_string(),
+                    dist.into(),
+                ]);
+            }
+        }
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let file = make_file(stm056_columns(), rows);
+        let (_, notices) = validate_stop_times(&file, None, false);
+        let stm056: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_056").collect();
+        assert_eq!(stm056.len(), 1, "120 ihlal tek feed özeti");
+        let d = stm056[0].details.as_ref().expect("özet ayrıntısı");
+        assert_eq!(d.get("affected_rows").map(String::as_str), Some("120"));
+        assert_eq!(d.get("constant_trips").map(String::as_str), Some("30"));
+        // Examples are in trip order: C00.. first (constant), then P00.. (one bad step).
+        assert_eq!(d.get("example_0_trip").map(String::as_str), Some("C00"));
+        assert_eq!(
+            d.get("example_0_trip_constant_value").map(String::as_str),
+            Some("25.644928")
         );
         assert_eq!(
-            stm056[0]
-                .details
-                .as_ref()
-                .and_then(|d| d.get("example_trips"))
-                .map(String::as_str),
-            Some("T00, T01, T02, T03, T04"),
+            d.get("example_0_trip_stop_count").map(String::as_str),
+            Some("4")
         );
+        assert_eq!(d.get("example_30_trip").map(String::as_str), Some("P00"));
+        assert!(d.get("example_30_trip_constant_value").is_none());
+    }
+
+    #[test]
+    fn stm056_examples_take_one_row_per_trip_before_a_second() {
+        // Two trips, 30 failing rows each (60 > threshold): the first round takes one row from
+        // each trip, later rounds fill up to the 50-example cap.
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for trip in ["TA", "TB"] {
+            for seq in 0..31u32 {
+                rows.push(vec![
+                    trip.to_string(),
+                    "08:00:00".to_string(),
+                    "08:00:00".to_string(),
+                    format!("S{seq}"),
+                    seq.to_string(),
+                    "100".to_string(),
+                ]);
+            }
+        }
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let file = make_file(stm056_columns(), rows);
+        let (_, notices) = validate_stop_times(&file, None, false);
+        let stm056: Vec<_> = notices.iter().filter(|n| n.rule_id == "STM_056").collect();
+        assert_eq!(stm056.len(), 1);
+        let d = stm056[0].details.as_ref().expect("özet ayrıntısı");
+        assert_eq!(d.get("affected_rows").map(String::as_str), Some("60"));
+        let trip = |i: usize| d.get(&format!("example_{i}_trip")).cloned();
+        assert_eq!(trip(0).as_deref(), Some("TA"));
+        assert_eq!(trip(1).as_deref(), Some("TB"));
+        assert_eq!(trip(2).as_deref(), Some("TA"));
+        assert_eq!(trip(3).as_deref(), Some("TB"));
+        assert_eq!(
+            d.get("example_0_stop_sequence").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            d.get("example_2_stop_sequence").map(String::as_str),
+            Some("2")
+        );
+        assert!(trip(49).is_some());
+        assert!(trip(50).is_none(), "en fazla 50 örnek");
     }
 
     #[test]
@@ -5237,9 +6745,7 @@ mod tests {
             "düşük hacimde iki pinpoint notice korunmalı"
         );
         assert!(stm056.iter().all(|n| n.entity_type == EntityType::Trip));
-        // The pinpoint branch now carries `details`: because one message template serves both branches
-        // (feed summary / per row), count+sample are written here too, or the en/ja/fr text has empty
-        // placeholders. The distinguishing count is 1 for pinpoint.
+        // Each critical STM_056 finding is a pinpoint notice and carries its own row context.
         assert!(
             stm056.iter().all(|n| n
                 .details

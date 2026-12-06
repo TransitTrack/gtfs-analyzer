@@ -157,10 +157,13 @@ fn multi_agency_fare_id_is_normative_agn_011_not_fin_013() {
 #[test]
 fn jpn_032_is_strict_v3_only_and_does_not_recheck_blank_ids() {
     for (agency_id, fires) in [
-        ("3000123456789", false),
-        ("3000123456789_1", false),
-        ("3000123456789_branch-a", false),
-        ("3000123456789_", true),
+        ("7000123456789", false),
+        ("7000123456789_1", false),
+        ("7000123456789_branch-a", false),
+        ("7000012050002", false), // National Tax Agency's own 法人番号
+        ("3000123456789", true),  // wrong check digit
+        ("7000012050003", true),  // mistyped last digit
+        ("7000123456789_", true),
         ("300012345678", true),
         ("30001234567890", true),
         ("not-a-corporate-number", true),
@@ -177,6 +180,15 @@ fn jpn_032_is_strict_v3_only_and_does_not_recheck_blank_ids() {
         assert!(
             select(&result.notices, "JPN_011").is_empty(),
             "non-empty id: {agency_id}"
+        );
+        let check_digit_variant = select(&result.notices, "JPN_032").iter().any(|n| {
+            n.details.as_ref().and_then(|d| d.get("message_variant")).map(String::as_str)
+                == Some("check_digit")
+        });
+        assert_eq!(
+            check_digit_variant,
+            matches!(agency_id, "3000123456789" | "7000012050003"),
+            "variant: {agency_id}"
         );
     }
 
@@ -599,4 +611,479 @@ fn zone_notices_are_per_stop_and_exclude_non_platforms_and_invalid_locations() {
             "{location}"
         );
     }
+}
+
+fn variant(n: &Notice) -> Option<&str> {
+    n.details
+        .as_ref()
+        .and_then(|d| d.get("message_variant"))
+        .map(String::as_str)
+}
+
+#[test]
+fn jpn_034_weekday_service_on_national_holidays() {
+    let weekday = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,0,0,20260101,20261231\n";
+    // No holiday handled at all → one finding, `all` variant.
+    let result = validate(&[("calendar.txt", weekday)], GtfsJpProfile::Auto);
+    let hits = select(&result.notices, "JPN_034");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(variant(hits[0]), Some("all"));
+    assert!(hits[0].message.contains("20260101"), "{}", hits[0].message);
+
+    // Most holidays handled, 振替休日 2026-05-06 forgotten → `some` (no variant).
+    let mut rows = String::from("service_id,date,exception_type\n");
+    for d in [
+        "20260101", "20260112", "20260211", "20260223", "20260320", "20260429", "20260504",
+        "20260505", "20260720", "20260811", "20260921", "20260922", "20260923", "20261012",
+        "20261103", "20261123",
+    ] {
+        rows.push_str(&format!("SVC,{d},2\n"));
+    }
+    let result = validate(
+        &[("calendar.txt", weekday), ("calendar_dates.txt", &rows)],
+        GtfsJpProfile::Auto,
+    );
+    let hits = select(&result.notices, "JPN_034");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(variant(hits[0]), None);
+    assert!(hits[0].message.contains("20260506"), "{}", hits[0].message);
+
+    // All handled → silent.
+    rows.push_str("SVC,20260506,2\n");
+    let result = validate(
+        &[("calendar.txt", weekday), ("calendar_dates.txt", &rows)],
+        GtfsJpProfile::Auto,
+    );
+    assert!(select(&result.notices, "JPN_034").is_empty());
+
+    // A service that also runs on Sunday is a daily service, not a weekday one → silent.
+    let result = validate(&[], GtfsJpProfile::Auto);
+    assert!(select(&result.notices, "JPN_034").is_empty());
+}
+
+#[test]
+fn jpn_035_symbol_without_description() {
+    let trips = "route_id,service_id,trip_id,jp_trip_desc,jp_trip_desc_symbol\nR1,SVC,T1,,▲\n";
+    let result = validate(&[("trips.txt", trips)], GtfsJpProfile::Auto);
+    let hits = select(&result.notices, "JPN_035");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.contains("T1 (▲)"), "{}", hits[0].message);
+
+    let trips = "route_id,service_id,trip_id,jp_trip_desc,jp_trip_desc_symbol\nR1,SVC,T1,病院正面まで,▲\n";
+    let result = validate(&[("trips.txt", trips)], GtfsJpProfile::Auto);
+    assert!(select(&result.notices, "JPN_035").is_empty());
+}
+
+#[test]
+fn jpn_036_one_stop_name_with_two_readings() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,市役所前,35,139,0,Z\nS2,市役所前,35.001,139,0,\n";
+    let differ = "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,しやくしょまえ,S1\nstops,stop_name,ja-Hrkt,しやくしょ まえ,S2\n";
+    // Space and hiragana/katakana differences are the same reading.
+    let same = "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,しやくしょまえ,S1\nstops,stop_name,ja-Hrkt,シヤクショ マエ,S2\n";
+    let result = validate(
+        &[("stops.txt", stops), ("translations.txt", same)],
+        GtfsJpProfile::Auto,
+    );
+    assert!(select(&result.notices, "JPN_036").is_empty());
+    let differ = differ.replace("しやくしょ まえ", "いちやくしょまえ");
+    let result = validate(
+        &[("stops.txt", stops), ("translations.txt", &differ)],
+        GtfsJpProfile::Auto,
+    );
+    let hits = select(&result.notices, "JPN_036");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("市役所前"));
+}
+
+#[test]
+fn jpn_037_english_name_translated_instead_of_romanized() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,市役所前,35,139,0,Z\nS2,東西駅,35.001,139,0,\n";
+    let translated = "table_name,field_name,language,translation,record_id\nstops,stop_name,en,City Hall,S1\nstops,stop_name,en,Tozai Station,S2\n";
+    let result = validate(
+        &[("stops.txt", stops), ("translations.txt", translated)],
+        GtfsJpProfile::Auto,
+    );
+    let hits = select(&result.notices, "JPN_037");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.starts_with("1 English"), "{}", hits[0].message);
+
+    // Romaji (also with the English in brackets), and 駅 → "Station", stay silent.
+    let romaji = "table_name,field_name,language,translation,record_id\nstops,stop_name,en,Shiyakusho-mae (City Hall),S1\nstops,stop_name,en,Tozai Station,S2\n";
+    let result = validate(
+        &[("stops.txt", stops), ("translations.txt", romaji)],
+        GtfsJpProfile::Auto,
+    );
+    assert!(select(&result.notices, "JPN_037").is_empty());
+}
+
+#[test]
+fn jpn_038_check_digit_hint_outside_v3() {
+    for (agency_id, profile, fires) in [
+        ("3000123456789", GtfsJpProfile::V4, true),
+        ("3000123456789", GtfsJpProfile::Auto, true),
+        ("3000123456789", GtfsJpProfile::V3, false), // JPN_032 owns V3
+        ("7000012050002", GtfsJpProfile::V4, false),
+        ("A", GtfsJpProfile::V4, false), // any id is allowed in V4
+        ("300012345678", GtfsJpProfile::V4, false),
+    ] {
+        let agency = format!(
+            "agency_id,agency_name,agency_url,agency_timezone,agency_lang\n{agency_id},Test,https://example.jp,Asia/Tokyo,ja\n"
+        );
+        let result = validate(&[("agency.txt", &agency)], profile);
+        assert_eq!(
+            !select(&result.notices, "JPN_038").is_empty(),
+            fires,
+            "{agency_id} {profile:?}"
+        );
+    }
+}
+
+fn fires(extra: &[(&str, &str)], profile: GtfsJpProfile, rule: &str) -> usize {
+    select(&validate(extra, profile).notices, rule).len()
+}
+
+#[test]
+fn jpn_039_stops_outside_japan() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,One,35,139,0,Z\nS2,Two,139.5,35.5,0,\n";
+    let r = validate(&[("stops.txt", stops)], GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_039");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.contains("swapped"), "{}", hits[0].message);
+    assert_eq!(fires(&[], GtfsJpProfile::Auto, "JPN_039"), 0);
+}
+
+#[test]
+fn jpn_040_v4_recommended_fields() {
+    let r = validate(&[], GtfsJpProfile::V4);
+    let fields: Vec<_> = select(&r.notices, "JPN_040")
+        .iter()
+        .filter_map(|n| n.field.clone())
+        .collect();
+    for f in ["agency_phone", "route_color", "trip_headsign", "direction_id", "stop_headsign", "feed_contact_email"] {
+        assert!(fields.iter().any(|x| x == f), "{f}: {fields:?}");
+    }
+    assert_eq!(fires(&[], GtfsJpProfile::Auto, "JPN_040"), 0);
+}
+
+#[test]
+fn jpn_041_half_width_reading() {
+    let tr = "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,ｼﾔｸｼｮ,S1\n";
+    assert_eq!(fires(&[("translations.txt", tr)], GtfsJpProfile::Auto, "JPN_041"), 1);
+    let tr = "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,シヤクショ,S1\n";
+    assert_eq!(fires(&[("translations.txt", tr)], GtfsJpProfile::Auto, "JPN_041"), 0);
+}
+
+#[test]
+fn jpn_042_unneeded_fields_v4() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id,tts_stop_name\nS1,One,35,139,0,Z,ワン\nS2,Two,35.001,139,0,,\n";
+    assert_eq!(fires(&[("stops.txt", stops)], GtfsJpProfile::V4, "JPN_042"), 1);
+    assert_eq!(fires(&[("stops.txt", stops)], GtfsJpProfile::Auto, "JPN_042"), 0);
+}
+
+#[test]
+fn jpn_043_flex_files() {
+    let lg = "location_group_id,location_group_name\nG1,Zone\n";
+    assert_eq!(fires(&[("location_groups.txt", lg)], GtfsJpProfile::Auto, "JPN_043"), 1);
+    assert_eq!(fires(&[], GtfsJpProfile::Auto, "JPN_043"), 0);
+}
+
+#[test]
+fn jpn_044_feed_version_date_v4() {
+    let fi = |v: &str| format!("feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version\nTest,https://example.jp,ja,20260101,20271231,{v}\n");
+    for (version, expected) in [("test", 1), ("v3", 1), ("20260401_1", 0), ("2026-04-01", 0), ("R8.4改正_20260401", 0)] {
+        assert_eq!(fires(&[("feed_info.txt", &fi(version))], GtfsJpProfile::V4, "JPN_044"), expected, "{version}");
+    }
+}
+
+#[test]
+fn jpn_045_phone_without_hyphen() {
+    let ag = |p: &str| format!("agency_id,agency_name,agency_url,agency_timezone,agency_lang,agency_phone\nA,Test,https://example.jp,Asia/Tokyo,ja,{p}\n");
+    assert_eq!(fires(&[("agency.txt", &ag("0352538111"))], GtfsJpProfile::Auto, "JPN_045"), 1);
+    assert_eq!(fires(&[("agency.txt", &ag("03-5253-8111"))], GtfsJpProfile::Auto, "JPN_045"), 0);
+    assert_eq!(fires(&[("agency.txt", &ag("110"))], GtfsJpProfile::Auto, "JPN_045"), 0);
+}
+
+#[test]
+fn jpn_046_and_047_platforms() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id,platform_code\nS1,東西駅 1番のりば,35,139,0,Z,１\nS2,博多駅(JR),35.001,139,0,,2\n";
+    assert_eq!(fires(&[("stops.txt", stops)], GtfsJpProfile::Auto, "JPN_046"), 1);
+    let r = validate(&[("stops.txt", stops)], GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_047");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.starts_with("1 stop names"), "{}", hits[0].message);
+    // A stop whose name only mentions a boarding place, without a number, is not flagged.
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,空港バスのりば,35,139,0,Z\nS2,のりばA前,35.001,139,0,\n";
+    let r = validate(&[("stops.txt", stops)], GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_047");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].message.contains("S2"), "{}", hits[0].message);
+}
+
+#[test]
+fn jpn_048_english_stop_name_v4() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,東西駅,35,139,0,Z\nS2,南北,35.001,139,0,\n";
+    let tr = "table_name,field_name,language,translation,record_id\nstops,stop_name,en,Tozai Station,S1\n";
+    let r = validate(&[("stops.txt", stops), ("translations.txt", tr)], GtfsJpProfile::V4);
+    let hits = select(&r.notices, "JPN_048");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.starts_with("1 Japanese"), "{}", hits[0].message);
+    assert_eq!(fires(&[("stops.txt", stops), ("translations.txt", tr)], GtfsJpProfile::Auto, "JPN_048"), 0);
+}
+
+#[test]
+fn jpn_021_marks_alone_are_not_a_reading() {
+    for (reading, expected) in [
+        ("・・・", 1),
+        ("ーーー", 1),
+        ("ヽヾ", 1),
+        ("ｰｰ", 1),
+        ("ワン", 0),
+        ("ｼﾔｸｼｮ", 0),
+        ("ゆー・わん", 0),
+    ] {
+        let translations = format!(
+            "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,{reading},S1\n"
+        );
+        let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,一号,35,139,0,Z\nS2,二号,35.001,139,0,\n";
+        let hits = validate(&[("stops.txt", stops), ("translations.txt", &translations)], GtfsJpProfile::Auto)
+            .notices
+            .into_iter()
+            .filter(|n| n.rule_id == "JPN_021" && n.entity_id.as_deref() == Some("S1"))
+            .count();
+        assert_eq!(hits, expected, "{reading}");
+    }
+}
+
+#[test]
+fn jpn_049_non_kana_letters_in_reading() {
+    for (reading, expected) in [
+        ("しもうはら４", 1),
+        ("Aけいとう", 1),
+        ("せんたー前", 1),
+        ("いち①", 1),
+        ("はがてらす（はがしみん）", 0),
+        ("きたの しやくしょまえ", 0),
+        ("さんゆ～かんまえ", 0),
+        ("ゆー・わん", 0),
+        ("東西", 0), // no kana at all: JPN_021, not JPN_049
+    ] {
+        let tr = format!("table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,{reading},S1\n");
+        assert_eq!(fires(&[("translations.txt", &tr)], GtfsJpProfile::Auto, "JPN_049"), expected, "{reading}");
+    }
+}
+
+#[test]
+fn jpn_046_047_enclosed_digits_and_brackets() {
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id,platform_code\nS1,那覇空港(1番のりば),35,139,0,Z,①\nS2,バスターミナル（1のりば）,35.001,139,0,,2\n";
+    assert_eq!(fires(&[("stops.txt", stops)], GtfsJpProfile::Auto, "JPN_046"), 1);
+    let r = validate(&[("stops.txt", stops)], GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_047");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].message.starts_with("2 stop names"), "{}", hits[0].message);
+}
+
+#[test]
+fn jpn_048_all_recommended_fields_v4() {
+    let routes = "route_id,agency_id,route_short_name,route_long_name,route_type\nR1,A,1,東西線,3\n";
+    let trips = "route_id,service_id,trip_id,trip_headsign\nR1,SVC,T1,渋谷\n";
+    let tr = "table_name,field_name,language,translation,record_id,field_value\nstops,stop_name,en,One,S1,\ntrips,trip_headsign,en,Shibuya,,渋谷\n";
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,一,35,139,0,Z\nS2,Two,35.001,139,0,\n";
+    let r = validate(&[("routes.txt", routes), ("trips.txt", trips), ("translations.txt", tr), ("stops.txt", stops)], GtfsJpProfile::V4);
+    let fields: Vec<_> = select(&r.notices, "JPN_048").iter().filter_map(|n| n.field.clone()).collect();
+    // route_short_name "1" is not Japanese; stop and headsign are translated.
+    assert_eq!(fields, vec!["routes.route_long_name".to_string()], "{fields:?}");
+}
+
+#[test]
+fn jpn_050_phone_with_text() {
+    for (phone, expected) in [("0574-25-2111(内線249)", 1), ("０３-5253-8111", 1), ("03-5253-8111", 0), ("+81-3-5253-8111", 0), ("0352538111", 0)] {
+        let agency = format!("agency_id,agency_name,agency_url,agency_timezone,agency_lang,agency_phone\nA,Test,https://example.jp,Asia/Tokyo,ja,{phone}\n");
+        assert_eq!(fires(&[("agency.txt", &agency)], GtfsJpProfile::Auto, "JPN_050"), expected, "{phone}");
+    }
+}
+
+#[test]
+fn jpn_051_url_with_non_ascii() {
+    let fi = "feed_publisher_name,feed_publisher_url,feed_lang\nTest,https://ｗｗｗ.example.jp,ja\n";
+    assert_eq!(fires(&[("feed_info.txt", fi)], GtfsJpProfile::Auto, "JPN_051"), 1);
+    assert_eq!(fires(&[], GtfsJpProfile::Auto, "JPN_051"), 0);
+}
+
+#[test]
+fn jpn_052_route_colors_together() {
+    for (colors, expected) in [("FF0000,", 1), (",FFFFFF", 1), ("FF0000,FFFFFF", 0), (",", 0)] {
+        let routes = format!("route_id,agency_id,route_short_name,route_type,route_color,route_text_color\nR1,A,1,3,{colors}\n");
+        assert_eq!(fires(&[("routes.txt", &routes)], GtfsJpProfile::Auto, "JPN_052"), expected, "{colors}");
+    }
+}
+
+#[test]
+fn jpn_053_dash_for_long_vowel() {
+    for (reading, expected) in [("ぶる－こまち", 1), ("せんた-", 1), ("ぶるーこまち", 0), ("あおばだい1-17-5", 0)] {
+        let tr = format!("table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,{reading},S1\n");
+        assert_eq!(fires(&[("translations.txt", &tr)], GtfsJpProfile::Auto, "JPN_053"), expected, "{reading}");
+    }
+}
+
+#[test]
+fn jpn_034_exception_on_one_service_does_not_excuse_another() {
+    let calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,0,0,20260101,20261231\nSVC2,1,1,1,1,1,0,0,20260101,20261231\n";
+    let trips = "route_id,service_id,trip_id\nR1,SVC,T1\nR1,SVC2,T2\n";
+    let mut rows = String::from("service_id,date,exception_type\n");
+    for d in [
+        "20260101", "20260112", "20260211", "20260223", "20260320", "20260429", "20260504",
+        "20260505", "20260506", "20260720", "20260811", "20260921", "20260922", "20260923",
+        "20261012", "20261103", "20261123",
+    ] {
+        rows.push_str(&format!("SVC,{d},2\n"));
+    }
+    // SVC is handled on every holiday, SVC2 runs as usual → finding.
+    let files = [("calendar.txt", calendar), ("trips.txt", trips), ("calendar_dates.txt", rows.as_str())];
+    let r = validate(&files, GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_034");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].entity_id.as_deref(), Some("SVC2"));
+    // SVC handles every holiday, so the finding must not say nothing is handled.
+    assert_eq!(variant(hits[0]), None, "{}", hits[0].message);
+    // Both handled → silent.
+    let both = format!("{rows}{}", rows.lines().skip(1).map(|l| l.replacen("SVC,", "SVC2,", 1) + "\n").collect::<String>());
+    let files = [("calendar.txt", calendar), ("trips.txt", trips), ("calendar_dates.txt", both.as_str())];
+    assert_eq!(fires(&files, GtfsJpProfile::Auto, "JPN_034"), 0);
+}
+
+#[test]
+fn jpn_044_separated_date_must_be_real() {
+    let fi = |v: &str| format!("feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version\nTest,https://example.jp,ja,20260101,20271231,{v}\n");
+    for (version, expected) in [("2026-04-01", 0), ("2026/4/1_2", 0), ("2026-99-99", 1), ("2026-02-30", 1), ("20261301_1", 1)] {
+        assert_eq!(fires(&[("feed_info.txt", &fi(version))], GtfsJpProfile::V4, "JPN_044"), expected, "{version}");
+    }
+}
+
+#[test]
+fn jpn_045_050_attribution_phone_points_at_attributions() {
+    let attr = |p: &str| format!("attribution_id,organization_name,is_producer,attribution_phone\nAT1,Org,1,{p}\n");
+    for (rule, phone) in [("JPN_045", "0352538111"), ("JPN_050", "0574-25-2111(内線249)")] {
+        let a = attr(phone);
+        let r = validate(&[("attributions.txt", &a)], GtfsJpProfile::Auto);
+        let hits = select(&r.notices, rule);
+        assert_eq!(hits.len(), 1, "{rule} {hits:?}");
+        assert_eq!(hits[0].file.as_deref(), Some("attributions.txt"), "{rule}");
+        assert_eq!(hits[0].field.as_deref(), Some("attribution_phone"), "{rule}");
+    }
+}
+
+#[test]
+fn jpn_048_stop_headsign_record_translation_covers_only_its_row() {
+    let trips = "route_id,service_id,trip_id\nR1,SVC,T1\n";
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,One,35,139,0,Z\nS2,Two,35.001,139,0,\n";
+    let st = "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\nT1,08:00:00,08:00:00,S1,1,渋谷\nT1,08:10:00,08:10:00,S2,2,新宿\n";
+    let field_hits = |tr: &str| {
+        let r = validate(&[("trips.txt", trips), ("stops.txt", stops), ("stop_times.txt", st), ("translations.txt", tr)], GtfsJpProfile::V4);
+        select(&r.notices, "JPN_048").iter().filter(|n| n.field.as_deref() == Some("stop_times.stop_headsign")).map(|n| n.message.clone()).collect::<Vec<_>>()
+    };
+    let one = "table_name,field_name,language,translation,record_id,record_sub_id\nstop_times,stop_headsign,en,Shibuya,T1,1\n";
+    let hits = field_hits(one);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].contains("新宿") && !hits[0].contains("渋谷"), "{}", hits[0]);
+    let both = format!("{one}stop_times,stop_headsign,en,Shinjuku,T1,2\n");
+    assert!(field_hits(&both).is_empty());
+}
+
+#[test]
+fn jpn_034_exceptions_that_are_not_holiday_evidence() {
+    let holidays = [
+        "20260101", "20260112", "20260211", "20260223", "20260320", "20260429", "20260504",
+        "20260505", "20260506", "20260720", "20260811", "20260921", "20260922", "20260923",
+        "20261012", "20261103", "20261123",
+    ];
+    // A removal on a service that does not run that day (Saturday only) is no evidence
+    // for the weekday service.
+    let calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWD,1,1,1,1,1,0,0,20260101,20261231\nSAT,0,0,0,0,0,1,0,20260101,20261231\n";
+    let trips = "route_id,service_id,trip_id\nR1,WD,T1\nR1,SAT,T2\n";
+    let rows = format!("service_id,date,exception_type\n{}", holidays.iter().map(|d| format!("SAT,{d},2\n")).collect::<String>());
+    let files = [("calendar.txt", calendar), ("trips.txt", trips), ("calendar_dates.txt", rows.as_str())];
+    let r = validate(&files, GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_034");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].entity_id.as_deref(), Some("WD"));
+    // exception_type=3 is invalid and does not count as a removal.
+    let calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWD,1,1,1,1,1,0,0,20260101,20261231\n";
+    let trips = "route_id,service_id,trip_id\nR1,WD,T1\n";
+    let rows = format!("service_id,date,exception_type\n{}", holidays.iter().map(|d| format!("WD,{d},3\n")).collect::<String>());
+    let files = [("calendar.txt", calendar), ("trips.txt", trips), ("calendar_dates.txt", rows.as_str())];
+    assert_eq!(fires(&files, GtfsJpProfile::Auto, "JPN_034"), 1);
+}
+
+#[test]
+fn jpn_044_japanese_date_forms() {
+    let fi = |v: &str| format!("feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version\nTest,https://example.jp,ja,20260101,20271231,{v}\n");
+    for (version, expected) in [
+        ("2025 年 4 月 1 日改正ダイヤ", 0), // MLIT's own example
+        ("2025年4月1日改正ダイヤ_2025年4月8日修正", 0),
+        ("2025/04/01 改正-見える化 ver2.6g", 0),
+        ("令和7年4月1日改正", 0),
+        ("令和元年5月1日", 0),
+        ("R7.4.1改正", 0),
+        ("平成31年4月1日", 0),
+        ("２０２６０４０１", 0),
+        ("令和7年2月30日", 1),
+        ("ver2.6g", 1),
+        ("第3版", 1),
+        ("2026年10月版Ver1.1", 1),
+        ("2026年4月改正V3", 1),
+    ] {
+        assert_eq!(fires(&[("feed_info.txt", &fi(version))], GtfsJpProfile::V4, "JPN_044"), expected, "{version}");
+    }
+}
+
+#[test]
+fn jpn_045_050_051_one_finding_per_file() {
+    let agency = "agency_id,agency_name,agency_url,agency_timezone,agency_lang,agency_phone\nA,Test,https://example.jp,Asia/Tokyo,ja,0352538111\n";
+    let attr = "attribution_id,organization_name,is_producer,attribution_phone,attribution_url\nAT1,Org,1,0352538111,https://ｗｗｗ.example.jp\n";
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id,stop_url\nS1,One,35,139,0,Z,https://例え.jp/停留所\nS2,Two,35.001,139,0,,\n";
+    let r = validate(&[("agency.txt", agency), ("attributions.txt", attr), ("stops.txt", stops)], GtfsJpProfile::Auto);
+    let place = |rule: &str| {
+        let mut v: Vec<(String, String)> = select(&r.notices, rule)
+            .iter()
+            .map(|n| (n.file.clone().unwrap_or_default(), n.field.clone().unwrap_or_default()))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(place("JPN_045"), vec![("agency.txt".into(), "agency_phone".into()), ("attributions.txt".into(), "attribution_phone".into())]);
+    assert_eq!(place("JPN_051"), vec![("attributions.txt".into(), "attribution_url".into()), ("stops.txt".into(), "stop_url".into())]);
+}
+
+#[test]
+fn jpn_048_record_sub_id_is_numeric() {
+    let trips = "route_id,service_id,trip_id\nR1,SVC,T1\n";
+    let stops = "stop_id,stop_name,stop_lat,stop_lon,location_type,zone_id\nS1,One,35,139,0,Z\nS2,Two,35.001,139,0,\n";
+    let st = "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\nT1,08:00:00,08:00:00,S1,1,渋谷\nT1,08:10:00,08:10:00,S2,2,渋谷\n";
+    let tr = "table_name,field_name,language,translation,record_id,record_sub_id\nstop_times,stop_headsign,en,Shibuya,T1,001\nstop_times,stop_headsign,en,Shibuya,T1,02\n";
+    let r = validate(&[("trips.txt", trips), ("stops.txt", stops), ("stop_times.txt", st), ("translations.txt", tr)], GtfsJpProfile::V4);
+    assert!(
+        !select(&r.notices, "JPN_048").iter().any(|n| n.field.as_deref() == Some("stop_times.stop_headsign")),
+        "001 and 02 name stop_sequence 1 and 2"
+    );
+}
+
+#[test]
+fn jpn_052_names_the_missing_field() {
+    let routes = "route_id,agency_id,route_short_name,route_type,route_color,route_text_color\nR1,A,1,3,FF0000,\nR2,A,2,3,,FFFFFF\n";
+    let r = validate(&[("routes.txt", routes)], GtfsJpProfile::Auto);
+    let mut fields: Vec<String> = select(&r.notices, "JPN_052").iter().filter_map(|n| n.field.clone()).collect();
+    fields.sort();
+    assert_eq!(fields, vec!["route_color".to_string(), "route_text_color".to_string()]);
+}
+
+#[test]
+fn jpn_034_lists_every_affected_service() {
+    let calendar = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nA,1,1,1,1,1,0,0,20260101,20261231\nB,1,1,1,1,1,0,0,20260101,20261231\nC,1,1,1,1,1,0,0,20260101,20261231\n";
+    let trips = "route_id,service_id,trip_id\nR1,A,T1\nR1,B,T2\nR1,C,T3\n";
+    let r = validate(&[("calendar.txt", calendar), ("trips.txt", trips)], GtfsJpProfile::Auto);
+    let hits = select(&r.notices, "JPN_034");
+    assert_eq!(hits.len(), 1);
+    let d = hits[0].details.as_ref().unwrap();
+    assert_eq!(d.get("affected_services").map(String::as_str), Some("3"));
+    assert_eq!(d.get("example_service_ids").map(String::as_str), Some("A, B, C"));
 }

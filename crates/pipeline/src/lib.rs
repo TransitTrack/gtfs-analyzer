@@ -1,4 +1,6 @@
 pub mod agency_attribution;
+#[cfg(all(feature = "alloc-stats", not(target_family = "wasm")))]
+mod alloc_stats;
 pub mod decompress_guard;
 pub(crate) mod k1_html_elements;
 pub(crate) mod k1_html_entities;
@@ -10,7 +12,14 @@ pub mod k5_derived;
 pub mod k6_analytics;
 pub mod k7_reporting;
 pub(crate) mod notice_factory;
+mod jp_holidays;
+mod phone;
+mod phone_regions;
 pub mod recovery;
+pub mod validation_date;
+pub mod zone_longitude;
+pub mod zone_offset;
+pub(crate) mod spdx_ids;
 pub(crate) mod timing;
 pub mod whitespace_suppression;
 
@@ -27,7 +36,8 @@ pub use k4_cross_ref::{
     check_with_files_and_whitespace_roots as check_cross_ref_with_whitespace_roots, K4Result,
 };
 pub use k5_derived::{
-    build as build_derived, build_with_files as build_derived_with_files, DerivedData, K5Result,
+    build as build_derived, build_with_files as build_derived_with_files,
+    build_with_files_jump_floor as build_derived_with_files_jump_floor, DerivedData, K5Result,
 };
 pub use k6_analytics::{
     analyze as analyze_k6, analyze_with_files as analyze_k6_with_files, K6Result,
@@ -40,6 +50,7 @@ pub use k7_reporting::{
 use agency_attribution::AgencyResolver;
 use k7_reporting::annotate_whitespace_join_provenance;
 pub use recovery::FileAvailability;
+pub use validation_date::{resolve_validation_date, ResolvedDate, ValidationClock};
 pub use whitespace_suppression::WhitespaceSuppressions;
 
 // Re-exports exposed to integration tests.
@@ -54,6 +65,76 @@ pub use gtfs_core::{
 /// `stop_times.txt` bodies are read as a stream in K2, it cannot know whether these regions are
 /// actually used. After K2 completes, the exemption is applied only when a `stop_times.location_id`
 /// points to a valid feature ID.
+/// A streamed file whose body K2 could not read to the end (decompression guard,
+/// byte budget or corrupt deflate) makes the run PARTIAL: its later rows were never
+/// validated, so reporting the feed as COMPLETE would overstate coverage.
+pub fn mark_incomplete_streams(partial: &mut gtfs_core::PartialReport, files: &[String]) {
+    for file in files {
+        partial.mark_root_error(format!(
+            "'{file}' could not be read to the end (decompression limit or read error); \
+             later rows were not validated"
+        ));
+    }
+}
+
+/// Applies what K2 learned while streaming: cut streams make the run PARTIAL, and invalid
+/// UTF-8 after K1's sample gets the SAME treatment K1 gives a buffered file (ARC_002, plus
+/// ARC_003 for an optional file, and the file becomes unavailable to later stages).
+/// Before, those bytes silently became U+FFFD (security review 11-12, #9).
+pub fn apply_k2_stream_outcome(
+    partial: &mut gtfs_core::PartialReport,
+    k1_notices: &[gtfs_core::Notice],
+    k2: &mut k2::K2Result,
+) {
+    mark_incomplete_streams(partial, &k2.incomplete_streams);
+    let mut counter = 0u32;
+    for (file, record) in &k2.invalid_utf8_streams {
+        let already = k1_notices
+            .iter()
+            .any(|n| n.rule_id == "ARC_002" && n.file.as_deref() == Some(file.as_str()));
+        if already {
+            continue;
+        }
+        let mut rules = vec!["ARC_002"];
+        if !k1_parse::is_required_file(file) {
+            rules.push("ARC_003");
+        }
+        for rule in rules {
+            let message = if rule == "ARC_002" {
+                format!("'{file}' cannot be read as UTF-8.")
+            } else {
+                format!("'{file}' was skipped because it is not UTF-8.")
+            };
+            let mut notice = k2::common::make_k2_notice(
+                &mut counter,
+                rule,
+                gtfs_core::EntityType::File,
+                Some(file.clone()),
+                None,
+                file,
+                None,
+                None,
+                None,
+                None,
+                message,
+                if rule == "ARC_002" {
+                    "Re-save the file with UTF-8 encoding."
+                } else {
+                    "Save all GTFS files with UTF-8 encoding."
+                },
+            );
+            // Record number (header = 1); equals the line unless an earlier quoted field
+            // spans lines.
+            notice
+                .details
+                .get_or_insert_with(Default::default)
+                .insert("invalid_line", record.to_string());
+            k2.notices.push(notice);
+        }
+        partial.mark_unavailable(file.clone());
+    }
+}
+
 pub fn reconcile_flex_stop_requirement(
     k1_notices: &mut Vec<gtfs_core::Notice>,
     k2_notices: &mut Vec<gtfs_core::Notice>,
@@ -107,8 +188,8 @@ pub fn reconcile_flex_stop_requirement(
             None,
             Some("stops.txt".to_string()),
             None,
-            "Zorunlu GTFS dosyası eksik: 'stops.txt'.".to_string(),
-            "Eksik dosyayı feed ZIP arşivine ekleyin.",
+            "Required GTFS file is missing: 'stops.txt'.".to_string(),
+            "Add the missing file to the feed ZIP archive.",
         ));
     } else if stops_empty
         && !k1_notices.iter().any(|n| is_stops_notice(n, "ARC_035"))
@@ -126,8 +207,8 @@ pub fn reconcile_flex_stop_requirement(
             None,
             Some("stops.txt".to_string()),
             None,
-            "Zorunlu GTFS dosyası 'stops.txt' hiç veri satırı içermiyor.".to_string(),
-            "Dosyaya gerçek verileri ekleyin; boş bırakmak dosyayı eklememekle aynıdır.",
+            "Required GTFS file 'stops.txt' contains no data rows.".to_string(),
+            "Add the real records to the file; leaving it empty is equivalent to omitting it.",
         ));
     }
 }
@@ -145,7 +226,11 @@ pub fn build_feed_summary(records: &EntityRecords) -> gtfs_core::feed_summary::F
             .take(MAX_AGENCIES)
             .map(|a| AgencyContact {
                 agency_id: opt(&a.agency_id),
-                agency_name: a.agency_name.trim().to_string(),
+                agency_name: {
+                    let mut name = a.agency_name.trim().to_string();
+                    gtfs_core::notice::cap_notice_text(&mut name);
+                    name
+                },
                 agency_url: clean(&a.agency_url),
                 agency_timezone: clean(&a.agency_timezone),
                 agency_lang: opt(&a.agency_lang),
@@ -252,7 +337,7 @@ pub fn check_rule_scope(config: &ValidatorConfig) -> Result<(), FatalError> {
             None => {
                 return Err(FatalError::new(
                     FatalCode::InvalidInput,
-                    format!("disabled_rule_ids: '{rule_id}' bilinen bir kural kimliği değil."),
+                    format!("disabled_rule_ids: '{rule_id}' is not a known rule id."),
                 )
                 .variant("disabled_rule_unknown")
                 .param("rule_id", rule_id));
@@ -261,7 +346,7 @@ pub fn check_rule_scope(config: &ValidatorConfig) -> Result<(), FatalError> {
                 return Err(FatalError::new(
                     FatalCode::InvalidInput,
                     format!(
-                        "disabled_rule_ids: '{rule_id}' bir Spec kuralı; yayın kararı bu kurallara dayandığı için kapatılamaz."
+                        "disabled_rule_ids: '{rule_id}' is a Spec rule; it cannot be disabled because the publication verdict depends on these rules."
                     ),
                 )
                 .variant("disabled_rule_spec")
@@ -271,6 +356,68 @@ pub fn check_rule_scope(config: &ValidatorConfig) -> Result<(), FatalError> {
         }
     }
     Ok(())
+}
+
+/// Maximum number of trip examples in the STM_036 feed summary.
+const STM036_EXAMPLE_CAP: usize = 50;
+
+/// STM_036 summary context: up to [`STM036_EXAMPLE_CAP`] trips in trip_id order, each with its
+/// case (`example_<i>_kind`: `order` — a stop written after a later one, from K2, with
+/// `curr_stop`/`curr_seq` and `prev_stop`/`prev_seq`; `scattered` — the trip's rows spread over the
+/// file, from K6, with `line_from`/`line_to`) and the count of trips in each case.
+fn stm036_row_examples(
+    representative: &gtfs_core::Notice,
+    rest: &[gtfs_core::Notice],
+) -> std::collections::BTreeMap<String, String> {
+    let mut rows: Vec<&gtfs_core::Notice> =
+        std::iter::once(representative).chain(rest.iter()).collect();
+    rows.sort_by(|a, b| {
+        a.entity_id
+            .cmp(&b.entity_id)
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let is_order = |n: &gtfs_core::Notice| {
+        n.details
+            .as_ref()
+            .is_some_and(|d| d.get("curr_stop").is_some())
+    };
+    let mut out = std::collections::BTreeMap::new();
+    let order = rows.iter().filter(|n| is_order(n)).count();
+    out.insert("order_trips".to_string(), order.to_string());
+    out.insert(
+        "scattered_trips".to_string(),
+        (rows.len() - order).to_string(),
+    );
+    for (i, row) in rows.iter().take(STM036_EXAMPLE_CAP).enumerate() {
+        let prefix = format!("example_{i}_");
+        out.insert(
+            format!("{prefix}trip"),
+            row.entity_id.clone().unwrap_or_default(),
+        );
+        out.insert(
+            format!("{prefix}line"),
+            row.line.unwrap_or_default().to_string(),
+        );
+        out.insert(
+            format!("{prefix}kind"),
+            if is_order(row) { "order" } else { "scattered" }.to_string(),
+        );
+        if let Some(d) = row.details.as_ref() {
+            for key in [
+                "curr_stop",
+                "curr_seq",
+                "prev_stop",
+                "prev_seq",
+                "line_from",
+                "line_to",
+            ] {
+                if let Some(value) = d.get(key) {
+                    out.insert(format!("{prefix}{key}"), value.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Report-scope filtering shared by every orchestration (native
@@ -306,6 +453,9 @@ fn aggregate_stm036(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     examples.sort_unstable();
     examples.dedup();
     examples.truncate(5);
+    // Planner context, before the representative loses its trip: which of the two cases each
+    // trip has (a stop written after a later one, or its rows spread over the file) and where.
+    let row_examples = stm036_row_examples(&aggregate, &matched);
 
     aggregate.entity_type = gtfs_core::EntityType::Feed;
     aggregate.entity_id = None;
@@ -316,7 +466,7 @@ fn aggregate_stm036(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_trips.to_string());
     aggregate.expected_value = Some("feed-level aggregate".to_string());
     aggregate.message = format!(
-        "stop_times.txt içinde {affected_trips} seferin satırları trip_id + stop_sequence düzeninde değil."
+        "In stop_times.txt the rows of {affected_trips} trips are not in trip_id + stop_sequence order."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -324,6 +474,7 @@ fn aggregate_stm036(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         if !examples.is_empty() {
             details.insert("example_trips".to_string(), examples.join(", "));
         }
+        details.extend(row_examples);
         details.into()
     });
     aggregate.service_id = None;
@@ -365,6 +516,14 @@ fn aggregate_dq021(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolv
     let mut aggregates = Vec::with_capacity(grouped.len());
     for (file, mut matches) in grouped {
         let mut aggregate = take_representative(&mut matches, resolver);
+        // Key → file lines (from the per-key notices), read before the aggregate is rewritten.
+        let key_lines: BTreeMap<String, String> = std::iter::once(&aggregate)
+            .chain(matches.iter())
+            .filter_map(|n| {
+                let lines = n.details.as_ref()?.get("lines")?.clone();
+                Some((n.observed_value.clone()?, lines))
+            })
+            .collect();
         let affected_duplicates = matches.len() + 1;
     let mut examples: Vec<String> = aggregate.observed_value.clone().into_iter()
             .chain(matches.iter().filter_map(|notice| notice.observed_value.clone()))
@@ -382,7 +541,7 @@ fn aggregate_dq021(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolv
         aggregate.observed_value = Some(affected_duplicates.to_string());
         aggregate.expected_value = Some("file-level aggregate".to_string());
         aggregate.message = format!(
-            "{file} içinde {affected_duplicates} birincil anahtar yinelenmesi tespit edildi."
+            "{affected_duplicates} primary key duplicates were found in {file}."
         );
         aggregate.details = Some({
             let mut details = BTreeMap::new();
@@ -392,6 +551,13 @@ fn aggregate_dq021(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolv
             );
             if !examples.is_empty() {
                 details.insert("example_keys".to_string(), examples.join(" | "));
+            }
+            // Planner context: each example key with the file lines that carry it (when known).
+            for (i, key) in examples.iter().enumerate() {
+                details.insert(format!("example_{i}_key"), key.clone());
+                if let Some(lines) = key_lines.get(key) {
+                    details.insert(format!("example_{i}_lines"), lines.clone());
+                }
             }
             details.into()
         });
@@ -451,6 +617,22 @@ fn aggregate_arc012(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
 
     let mut aggregates = Vec::with_capacity(grouped.len());
     for ((file, severity_key), mut matches) in grouped {
+        // The cause most of the rows show (`extra_fields_cause`); the first row that shows it is the example.
+        let mut causes: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+        for d in matches.iter().filter_map(|n| n.details.as_ref()) {
+            if let (Some(cause), Some(column), Some(value)) =
+                (d.get("message_variant"), d.get("cause_column"), d.get("cause_value"))
+            {
+                let seen = causes
+                    .entry((cause.to_string(), column.to_string()))
+                    .or_insert_with(|| (0, value.to_string()));
+                seen.0 += 1;
+            }
+        }
+        let cause = causes
+            .into_iter()
+            .max_by_key(|(_, (rows, _))| *rows)
+            .filter(|(_, (rows, _))| rows * 2 > matches.len());
         let mut aggregate = take_representative(&mut matches, resolver);
         let affected_rows = matches.len() + 1;
         let mut lines: Vec<u64> = aggregate.line.into_iter()
@@ -470,15 +652,44 @@ fn aggregate_arc012(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.expected_value = Some("file-level aggregate".to_string());
         aggregate.message = match severity_key {
             4 => format!(
-                "{file} içinde {affected_rows} satırda sondaki isteğe bağlı sütunlar eksik."
+                "In {file}, {affected_rows} rows omit trailing optional columns."
             ),
-            _ => format!(
-                "{file} içinde {affected_rows} satırın sütun sayısı başlıkla uyuşmuyor."
-            ),
+            _ => match &cause {
+                Some(((kind, column), _)) if kind == "decimal_comma" => format!(
+                    "In {file}, the column count of {affected_rows} rows does not match the header. Possible cause: {column} is written with a decimal comma."
+                ),
+                Some(((kind, _), _)) if kind == "trailing_comma" => format!(
+                    "In {file}, the column count of {affected_rows} rows does not match the header. Possible cause: an extra comma at the end of the row."
+                ),
+                Some(((_, column), _)) => format!(
+                    "In {file}, the column count of {affected_rows} rows does not match the header. Possible cause: a comma in {column} without quotation marks."
+                ),
+                None => format!(
+                    "In {file}, the column count of {affected_rows} rows does not match the header."
+                ),
+            },
         };
+        match &cause {
+            Some(((kind, _), _)) if kind == "decimal_comma" => {
+                aggregate.remediation = "Write coordinates with a decimal point (38.4186).".into();
+            }
+            Some(((kind, _), _)) if kind == "trailing_comma" => {
+                aggregate.remediation = "Remove the extra comma at the end of each row.".into();
+            }
+            Some(_) => {
+                aggregate.remediation =
+                    "Put text that contains a comma in quotation marks (\"Bed, Bath & Beyond\").".into();
+            }
+            None => {}
+        }
         aggregate.details = Some({
             let mut details = BTreeMap::new();
             details.insert("affected_rows".to_string(), affected_rows.to_string());
+            if let Some(((kind, column), (_, value))) = cause {
+                details.insert("message_variant".to_string(), kind);
+                details.insert("cause_column".to_string(), column);
+                details.insert("cause_value".to_string(), value);
+            }
             if !lines.is_empty() {
                 details.insert(
                     "example_lines".to_string(),
@@ -556,7 +767,7 @@ fn aggregate_cld003(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.observed_value = Some(affected_rows.to_string());
         aggregate.expected_value = Some("1 or 2".to_string());
         aggregate.message = format!(
-            "{file} içinde {affected_rows} satırda exception_type eksik veya geçersiz."
+            "In {file}, exception_type is missing or invalid on {affected_rows} rows."
         );
         aggregate.details = Some({
             let mut details = BTreeMap::new();
@@ -606,13 +817,50 @@ fn aggregate_shp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         return;
     }
     let mut aggregate = take_representative(&mut matched, resolver);
-    let affected_shapes = matched.len() + 1;
+    // One notice per decreasing point: count distinct shapes, not notices.
+    let affected_shapes = aggregate
+        .entity_id
+        .iter()
+        .chain(matched.iter().filter_map(|notice| notice.entity_id.as_ref()))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        .max(1);
     let mut examples: Vec<String> = aggregate.entity_id.clone().into_iter()
         .chain(matched.iter().filter_map(|notice| notice.entity_id.clone()))
         .collect();
     examples.sort_unstable();
     examples.dedup();
     examples.truncate(5);
+    // Planner context: each example shape's first decrease (lowest row) — the point, the point
+    // before it, the order and both distances, under `example_<i>_`.
+    let mut first_decrease: std::collections::HashMap<String, (u64, Vec<(String, String)>)> =
+        std::collections::HashMap::new();
+    for n in matched.iter().chain(std::iter::once(&aggregate)) {
+        let (Some(shape), Some(d)) = (n.entity_id.as_ref(), n.details.as_ref()) else {
+            continue;
+        };
+        let line = n.line.unwrap_or(u64::MAX);
+        let keep = first_decrease.get(shape).is_none_or(|(l, _)| line < *l);
+        if keep {
+            let pairs = SHP005_EXAMPLE_KEYS
+                .iter()
+                .filter_map(|k| d.get(k).map(|v| (k.to_string(), v.to_string())))
+                .collect();
+            first_decrease.insert(shape.clone(), (line, pairs));
+        }
+    }
+    let example_points: Vec<(String, String)> = examples
+        .iter()
+        .enumerate()
+        .flat_map(|(i, shape)| {
+            first_decrease
+                .get(shape)
+                .map(|(_, pairs)| pairs.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |(k, v)| (format!("example_{i}_{k}"), v))
+        })
+        .collect();
     aggregate.entity_type = gtfs_core::EntityType::Feed;
     aggregate.entity_id = None;
     aggregate.scope_key = None;
@@ -622,13 +870,16 @@ fn aggregate_shp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_shapes.to_string());
     aggregate.expected_value = Some("feed-level aggregate".to_string());
     aggregate.message = format!(
-        "shapes.txt içinde {affected_shapes} shape için shape_dist_traveled azalıyor."
+        "In shapes.txt, shape_dist_traveled decreases in {affected_shapes} shapes."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_shapes".to_string(), affected_shapes.to_string());
         if !examples.is_empty() {
             details.insert("example_shapes".to_string(), examples.join(", "));
+        }
+        for (k, v) in example_points {
+            details.insert(k, v);
         }
         details.into()
     });
@@ -643,6 +894,17 @@ fn aggregate_shp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     );
     *notices = retained;
 }
+
+/// SHP_005 per-example planner keys kept from each shape's first decrease.
+const SHP005_EXAMPLE_KEYS: [&str; 7] = [
+    "lat",
+    "lon",
+    "prev_lat",
+    "prev_lon",
+    "dist",
+    "prev_dist",
+    "shape_pt_sequence",
+];
 
 fn aggregate_stm008(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolver) {
     use std::collections::BTreeMap;
@@ -677,7 +939,7 @@ fn aggregate_stm008(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.observed_value = Some(affected_segments.to_string());
         aggregate.expected_value = Some("monotonic trip chronology".to_string());
         aggregate.message = format!(
-            "{affected_segments} zaman geriye gidişi bu seferin kronolojisini bozuyor."
+            "{affected_segments} backward time steps break the chronology of this trip."
         );
         aggregate.details.get_or_insert_with(gtfs_core::NoticeDetails::new).insert(
             "affected_segments".to_string(),
@@ -741,13 +1003,33 @@ fn aggregate_stm047(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.observed_value = Some(affected_rows.to_string());
         aggregate.expected_value = Some("filled at timepoint=1".to_string());
         aggregate.message = format!(
-            "trip_id '{trip_id}' için {affected_rows} kesin zaman noktası satırında saat eksik."
+            "For trip_id '{trip_id}', times are missing on {affected_rows} exact time point rows."
         );
-        aggregate.details = Some({
-            let mut details = BTreeMap::new();
-            details.insert("affected_rows".to_string(), affected_rows.to_string());
-            details.into()
+        // Planner examples: the rows' stops, sequences, the time that is there and the missing
+        // side, in stop order, at most 50 (the row details are replaced by the trip summary).
+        let mut rows: Vec<&gtfs_core::NoticeDetails> = std::iter::once(&aggregate)
+            .chain(matches.iter())
+            .filter_map(|notice| notice.details.as_ref())
+            .collect();
+        rows.sort_by_key(|row| {
+            row.get("stop_sequence")
+                .and_then(|seq| seq.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
         });
+        let mut details = BTreeMap::new();
+        details.insert("affected_rows".to_string(), affected_rows.to_string());
+        for (i, row) in rows.iter().take(50).enumerate() {
+            for key in ["stop_id", "stop_sequence", "arrival", "departure"] {
+                if let Some(value) = row.get(key) {
+                    details.insert(format!("example_{i}_{key}"), value.to_string());
+                }
+            }
+            if let Some(variant) = row.get("message_variant") {
+                let missing = variant.strip_prefix("missing_").unwrap_or(variant);
+                details.insert(format!("example_{i}_missing"), missing.to_string());
+            }
+        }
+        aggregate.details = Some(details.into());
         aggregate.service_id = None;
         aggregate.whitespace_derived = matches.iter().all(|n| n.whitespace_derived)
             && aggregate.whitespace_derived;
@@ -800,7 +1082,7 @@ fn aggregate_pth007(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.observed_value = Some(affected_rows.to_string());
         aggregate.expected_value = Some("positive integer seconds".to_string());
         aggregate.message = format!(
-            "pathway_id '{pathway_id}' için {affected_rows} satırda traversal_time geçersiz."
+            "For pathway_id '{pathway_id}', traversal_time is invalid on {affected_rows} rows."
         );
         aggregate.details = Some({
             let mut details = BTreeMap::new();
@@ -900,7 +1182,7 @@ fn aggregate_trp003(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_trips.to_string());
     aggregate.expected_value = Some("service_id defined in calendar.txt or calendar_dates.txt".to_string());
     aggregate.message = format!(
-        "trips.txt içinde {affected_trips} seferin service_id değeri takvimde tanımlı değil."
+        "In trips.txt, the service_id of {affected_trips} trips is not defined in the calendar."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -959,7 +1241,7 @@ fn aggregate_trn001(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_rows.to_string());
     aggregate.expected_value = Some("supported GTFS table name".to_string());
     aggregate.message = format!(
-        "translations.txt içinde {affected_rows} satırda table_name geçersiz."
+        "In translations.txt, table_name is invalid on {affected_rows} rows."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -1024,7 +1306,7 @@ fn aggregate_stp004(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_stops.to_string());
     aggregate.expected_value = Some("valid floating-point latitude".to_string());
     aggregate.message = format!(
-        "stops.txt içinde {affected_stops} stop için stop_lat sayısal değil."
+        "In stops.txt, stop_lat is not numeric for {affected_stops} stops."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -1079,7 +1361,7 @@ fn aggregate_stp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_stops.to_string());
     aggregate.expected_value = Some("valid longitude in [-180, 180]".to_string());
     aggregate.message = format!(
-        "stops.txt içinde {affected_stops} stop için stop_lon geçersiz veya aralık dışında."
+        "In stops.txt, stop_lon is invalid or out of range for {affected_stops} stops."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -1134,16 +1416,14 @@ fn aggregate_trf005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_rows.to_string());
     aggregate.expected_value = Some("non-negative integer seconds".to_string());
     aggregate.message = format!(
-        "transfers.txt içinde {affected_rows} satırda min_transfer_time eksik veya geçersiz."
+        "In transfers.txt, min_transfer_time is missing or invalid on {affected_rows} rows."
     );
-    aggregate.details = Some({
-        let mut details = std::collections::BTreeMap::new();
-        details.insert("affected_rows".to_string(), affected_rows.to_string());
-        if !examples.is_empty() {
-            details.insert("example_transfers".to_string(), examples.join(", "));
-        }
-        details.into()
-    });
+    // Keep the representative row's planner context (stops, trips, type, time); add the summary.
+    let details = aggregate.details.get_or_insert_with(Default::default);
+    details.insert("affected_rows".to_string(), affected_rows.to_string());
+    if !examples.is_empty() {
+        details.insert("example_transfers".to_string(), examples.join(", "));
+    }
     aggregate.service_id = None;
     aggregate.whitespace_derived = matched.iter().all(|n| n.whitespace_derived)
         && aggregate.whitespace_derived;
@@ -1189,7 +1469,7 @@ fn aggregate_pth012(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_platforms.to_string());
     aggregate.expected_value = Some("every platform reachable from an entrance".to_string());
     aggregate.message = format!(
-        "pathways.txt grafiğinde {affected_platforms} platform entrance üzerinden erişilemiyor."
+        "In the pathways.txt graph, {affected_platforms} platforms cannot be reached through an entrance."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
@@ -1235,6 +1515,16 @@ fn aggregate_stp042(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     examples.sort_unstable();
     examples.dedup();
     examples.truncate(5);
+    // Planner context: each example stop's written address (`example_<i>_url`).
+    let urls: std::collections::HashMap<String, String> = matched
+        .iter()
+        .chain(std::iter::once(&aggregate))
+        .filter_map(|n| Some((n.entity_id.clone()?, n.observed_value.clone()?)))
+        .collect();
+    let example_urls: Vec<String> = examples
+        .iter()
+        .map(|id| urls.get(id).cloned().unwrap_or_default())
+        .collect();
     aggregate.entity_type = gtfs_core::EntityType::Feed;
     aggregate.entity_id = None;
     aggregate.scope_key = None;
@@ -1242,12 +1532,17 @@ fn aggregate_stp042(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.line = None;
     aggregate.observed_value = Some(affected_stops.to_string());
     aggregate.expected_value = Some("valid http/https URL".to_string());
-    aggregate.message = format!("stops.txt içinde {affected_stops} stop için stop_url geçersiz.");
+    aggregate.message = format!("In stops.txt, stop_url is invalid for {affected_stops} stops.");
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_stops".to_string(), affected_stops.to_string());
         if !examples.is_empty() {
             details.insert("example_stop_ids".to_string(), examples.join(", "));
+        }
+        for (i, url) in example_urls.into_iter().enumerate() {
+            if !url.is_empty() {
+                details.insert(format!("example_{i}_url"), url);
+            }
         }
         details.into()
     });
@@ -1292,73 +1587,13 @@ fn aggregate_stp032(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.observed_value = Some(affected_platforms.to_string());
     aggregate.expected_value = Some("parent_station defined".to_string());
     aggregate.message = format!(
-        "pathway ağına bağlı {affected_platforms} platform için parent_station eksik."
+        "parent_station is missing for {affected_platforms} platforms linked to the pathway network."
     );
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_platforms".to_string(), affected_platforms.to_string());
         if !examples.is_empty() {
             details.insert("example_platforms".to_string(), examples.join(", "));
-        }
-        details.into()
-    });
-    aggregate.service_id = None;
-    aggregate.whitespace_derived = matched.iter().all(|n| n.whitespace_derived)
-        && aggregate.whitespace_derived;
-    aggregate.whitespace_candidate = matched.iter().all(|n| n.whitespace_candidate)
-        && aggregate.whitespace_candidate;
-    retained.insert(first_position.unwrap_or(retained.len()).min(retained.len()), aggregate);
-    *notices = retained;
-}
-
-/// FAR_010 is emitted for every raw colliding `fare_rules` row (846,630 in one corpus feed).
-/// Registry deduplication is at `Feed` level: without aggregation, deduplication kept one random
-/// row and the collision count was lost. Use one summary with the count and sample pairs.
-fn aggregate_far010(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolver) {
-    let mut first_position = None;
-    let mut matched = Vec::new();
-    let mut retained = Vec::with_capacity(notices.len());
-    for (index, notice) in notices.drain(..).enumerate() {
-        if notice.rule_id == "FAR_010" {
-            first_position.get_or_insert(index);
-            matched.push(notice);
-        } else {
-            retained.push(notice);
-        }
-    }
-    if matched.is_empty() {
-        *notices = retained;
-        return;
-    }
-    let affected_rows = matched.len();
-    let mut examples: Vec<String> = matched
-        .iter()
-        .filter_map(|notice| {
-            let fare = notice.observed_value.as_deref()?;
-            let other = notice.expected_value.as_deref()?;
-            Some(format!("{fare} ↔ {other}"))
-        })
-        .collect();
-    examples.sort_unstable();
-    examples.dedup();
-    examples.truncate(5);
-    let mut aggregate = take_representative(&mut matched, resolver);
-    aggregate.entity_type = gtfs_core::EntityType::Feed;
-    aggregate.entity_id = None;
-    aggregate.scope_key = None;
-    aggregate.file = Some("fare_rules.txt".to_string());
-    aggregate.line = None;
-    aggregate.field = Some("fare_id".to_string());
-    aggregate.observed_value = Some(affected_rows.to_string());
-    aggregate.expected_value = None;
-    aggregate.message = format!(
-        "fare_rules.txt içinde {affected_rows} kural, aynı koşul kümesini başka bir tarifeyle çakışacak biçimde tanımlıyor."
-    );
-    aggregate.details = Some({
-        let mut details = std::collections::BTreeMap::new();
-        details.insert("affected_rows".to_string(), affected_rows.to_string());
-        if !examples.is_empty() {
-            details.insert("example_fares".to_string(), examples.join(", "));
         }
         details.into()
     });
@@ -1395,6 +1630,20 @@ fn aggregate_trp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     examples.sort_unstable();
     examples.dedup();
     examples.truncate(5);
+    // Planner context: the invalid values as written (distinct, sorted, at most five).
+    let mut values: Vec<String> = aggregate
+        .observed_value
+        .clone()
+        .into_iter()
+        .chain(
+            matched
+                .iter()
+                .filter_map(|notice| notice.observed_value.clone()),
+        )
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    values.truncate(5);
     aggregate.entity_type = gtfs_core::EntityType::Feed;
     aggregate.entity_id = None;
     aggregate.scope_key = None;
@@ -1402,12 +1651,15 @@ fn aggregate_trp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.line = None;
     aggregate.observed_value = Some(affected_trips.to_string());
     aggregate.expected_value = Some("direction_id 0 or 1".to_string());
-    aggregate.message = format!("trips.txt içinde {affected_trips} seferde direction_id geçersiz.");
+    aggregate.message = format!("In trips.txt, direction_id is invalid on {affected_trips} trips.");
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_trips".to_string(), affected_trips.to_string());
         if !examples.is_empty() {
             details.insert("example_trips".to_string(), examples.join(", "));
+        }
+        if !values.is_empty() {
+            details.insert("example_values".to_string(), values.join(" | "));
         }
         details.into()
     });
@@ -1418,6 +1670,221 @@ fn aggregate_trp005(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         && aggregate.whitespace_candidate;
     retained.insert(first_position.unwrap_or(retained.len()).min(retained.len()), aggregate);
     *notices = retained;
+}
+
+/// Maximum number of trip examples in a finding grouped across trips (STM_021, STM_035).
+const TRIP_GROUP_EXAMPLE_CAP: usize = 50;
+
+/// STM_021 is a stops.txt problem: two different stops share one coordinate. K6 finds it on every
+/// trip that runs between them, so one bad pair used to appear once per trip (one FlixBus pair:
+/// 18 identical-looking rows that differed only in their monthly calendar). Reduce the findings to
+/// one per unordered stop pair (A→B and B→A are the same record to fix).
+fn aggregate_stm021(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolver) {
+    aggregate_across_trips(
+        notices,
+        resolver,
+        "STM_021",
+        |d| {
+            let a = d.get("stop_a")?.clone();
+            let b = d.get("stop_b")?.clone();
+            Some(if a <= b { (a, b) } else { (b, a) })
+        },
+        &["stop_a", "stop_b", "stop_a_sequence", "stop_b_sequence"],
+        |trips| format!("The same stop pair is used consecutively on {trips} trips."),
+    );
+}
+
+/// STM_035: the same stop twice in a row is written in a route's stop pattern, so it repeats on
+/// every trip of that pattern (corpus: 593,671 findings). One finding per route and stop: the
+/// record to fix is that route's pattern, and the same terminal on two routes may be a deliberate
+/// loop on one and an extra row on the other.
+fn aggregate_stm035(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolver) {
+    aggregate_across_trips(
+        notices,
+        resolver,
+        "STM_035",
+        |d| Some((d.get("route_id")?.clone(), d.get("stop_id")?.clone())),
+        &[
+            "stop_a_sequence",
+            "stop_b_sequence",
+            "stop_a_departure",
+            "stop_b_arrival",
+        ],
+        |trips| format!("The same stop is passed twice in a row on {trips} trips of this route."),
+    );
+}
+
+/// Reduces a trip-level rule's findings to one per `key` (taken from the finding's `details`).
+/// The representative is the first trip in trip_id/line order and keeps its own row context;
+/// `affected_trips`, `affected_rows` and up to [`TRIP_GROUP_EXAMPLE_CAP`] `example_<i>_*` trips
+/// (with `example_keys` copied) list where it occurs. Findings without a key are left as they are.
+fn aggregate_across_trips(
+    notices: &mut Vec<gtfs_core::Notice>,
+    resolver: &AgencyResolver,
+    rule_id: &str,
+    key: impl Fn(&gtfs_core::NoticeDetails) -> Option<(String, String)>,
+    example_keys: &[&str],
+    message_suffix: impl Fn(usize) -> String,
+) {
+    let mut first_position = None;
+    let mut groups: std::collections::BTreeMap<(String, String), Vec<gtfs_core::Notice>> =
+        std::collections::BTreeMap::new();
+    let mut retained = Vec::with_capacity(notices.len());
+    for (index, notice) in notices.drain(..).enumerate() {
+        let group_key = (notice.rule_id == rule_id)
+            .then(|| notice.details.as_ref().and_then(&key))
+            .flatten();
+        match group_key {
+            Some(k) => {
+                first_position.get_or_insert(index);
+                groups.entry(k).or_default().push(notice);
+            }
+            None => retained.push(notice),
+        }
+    }
+    if groups.is_empty() {
+        *notices = retained;
+        return;
+    }
+    let mut summaries = Vec::with_capacity(groups.len());
+    for (_, mut group) in groups {
+        group.sort_by(|a, b| {
+            a.entity_id
+                .cmp(&b.entity_id)
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        let mut trips: Vec<&str> = group
+            .iter()
+            .filter_map(|n| n.entity_id.as_deref())
+            .collect();
+        trips.dedup();
+        let affected_trips = trips.len();
+        let mut examples = std::collections::BTreeMap::new();
+        for (i, row) in group.iter().take(TRIP_GROUP_EXAMPLE_CAP).enumerate() {
+            let prefix = format!("example_{i}_");
+            let Some(d) = row.details.as_ref() else {
+                continue;
+            };
+            examples.insert(
+                format!("{prefix}trip"),
+                row.entity_id.clone().unwrap_or_default(),
+            );
+            examples.insert(
+                format!("{prefix}line"),
+                row.line.unwrap_or_default().to_string(),
+            );
+            for key in example_keys {
+                if let Some(value) = d.get(key) {
+                    examples.insert(format!("{prefix}{key}"), value.clone());
+                }
+            }
+        }
+        let rows = group.len();
+        let mut summary = take_representative(&mut group, resolver);
+        if affected_trips > 1 {
+            summary.message = format!("{} {}", summary.message, message_suffix(affected_trips));
+        }
+        let mut details: std::collections::BTreeMap<String, String> = summary
+            .details
+            .as_ref()
+            .map(|d| d.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+            .unwrap_or_default();
+        details.insert("affected_trips".to_string(), affected_trips.to_string());
+        details.insert("affected_rows".to_string(), rows.to_string());
+        details.extend(examples);
+        summary.details = Some(details.into());
+        summaries.push(summary);
+    }
+    let at = first_position.unwrap_or(retained.len()).min(retained.len());
+    retained.splice(at..at, summaries);
+    *notices = retained;
+}
+
+/// Maximum number of row examples in the STM_022 feed summary.
+const STM022_EXAMPLE_CAP: usize = 50;
+/// Maximum number of distinct invalid values listed in the STM_022 feed summary.
+const STM022_VALUE_CAP: usize = 10;
+
+/// Row examples and the invalid-value distribution for the STM_022 feed summary.
+///
+/// Examples (`example_<i>_*`) are taken round-robin over trips in trip_id/line order: each trip
+/// gives its first invalid row before any trip gives a second, up to [`STM022_EXAMPLE_CAP`].
+/// Each carries the trip, line, written value and the row's stop context (`stop_id`,
+/// `stop_sequence`, `arrival`, `departure`). `value_<i>` / `value_<i>_count` list the distinct
+/// written values by frequency, so a planner sees whether one setting causes every row.
+fn stm022_row_examples(
+    representative: &gtfs_core::Notice,
+    rest: &[gtfs_core::Notice],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let all: Vec<&gtfs_core::Notice> = std::iter::once(representative).chain(rest.iter()).collect();
+
+    let mut values: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for notice in &all {
+        *values
+            .entry(notice.observed_value.as_deref().unwrap_or(""))
+            .or_default() += 1;
+    }
+    let mut values: Vec<(&str, usize)> = values.into_iter().collect();
+    values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (i, (value, count)) in values.into_iter().take(STM022_VALUE_CAP).enumerate() {
+        out.insert(format!("value_{i}"), value.to_string());
+        out.insert(format!("value_{i}_count"), count.to_string());
+    }
+
+    let mut rows: Vec<&gtfs_core::Notice> = all
+        .into_iter()
+        .filter(|notice| notice.entity_id.is_some() && notice.line.is_some())
+        .collect();
+    rows.sort_by(|a, b| {
+        a.entity_id
+            .cmp(&b.entity_id)
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let mut by_trip: Vec<Vec<&gtfs_core::Notice>> = Vec::new();
+    for row in rows {
+        match by_trip.last_mut() {
+            Some(group) if group[0].entity_id == row.entity_id => group.push(row),
+            _ => by_trip.push(vec![row]),
+        }
+    }
+    let mut index = 0;
+    let mut round = 0;
+    'rounds: loop {
+        let mut took_any = false;
+        for group in &by_trip {
+            let Some(row) = group.get(round) else {
+                continue;
+            };
+            took_any = true;
+            let prefix = format!("example_{index}_");
+            out.insert(
+                format!("{prefix}trip"),
+                row.entity_id.clone().unwrap_or_default(),
+            );
+            out.insert(
+                format!("{prefix}line"),
+                row.line.unwrap_or_default().to_string(),
+            );
+            if let Some(value) = row.observed_value.as_ref() {
+                out.insert(format!("{prefix}observed"), value.clone());
+            }
+            if let Some(details) = row.details.as_ref() {
+                for (key, value) in details.iter() {
+                    out.insert(format!("{prefix}{key}"), value.to_string());
+                }
+            }
+            index += 1;
+            if index == STM022_EXAMPLE_CAP {
+                break 'rounds;
+            }
+        }
+        if !took_any {
+            break;
+        }
+        round += 1;
+    }
+    out
 }
 
 fn aggregate_stm022(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResolver) {
@@ -1437,6 +1904,8 @@ fn aggregate_stm022(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         return;
     }
     let mut aggregate = take_representative(&mut matched, resolver);
+    // Before the representative loses its trip and line below.
+    let row_examples = stm022_row_examples(&aggregate, &matched);
     let affected_rows = matched.len() + 1;
     let mut examples: Vec<String> = aggregate.entity_id.clone().into_iter()
         .chain(matched.iter().filter_map(|notice| notice.entity_id.clone()))
@@ -1451,13 +1920,14 @@ fn aggregate_stm022(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.line = None;
     aggregate.observed_value = Some(affected_rows.to_string());
     aggregate.expected_value = Some("timepoint 0 or 1".to_string());
-    aggregate.message = format!("stop_times.txt içinde {affected_rows} satırda timepoint geçersiz.");
+    aggregate.message = format!("In stop_times.txt, timepoint is invalid on {affected_rows} rows.");
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_rows".to_string(), affected_rows.to_string());
         if !examples.is_empty() {
             details.insert("example_trips".to_string(), examples.join(", "));
         }
+        details.extend(row_examples);
         details.into()
     });
     aggregate.service_id = None;
@@ -1501,15 +1971,13 @@ fn aggregate_frq007(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.field = Some("exact_times".to_string());
     aggregate.observed_value = Some(affected_trips.to_string());
     aggregate.expected_value = Some("exact_times 0 or 1".to_string());
-    aggregate.message = format!("frequencies.txt içinde {affected_trips} seferde exact_times geçersiz.");
-    aggregate.details = Some({
-        let mut details = std::collections::BTreeMap::new();
-        details.insert("affected_trips".to_string(), affected_trips.to_string());
-        if !examples.is_empty() {
-            details.insert("example_trips".to_string(), examples.join(", "));
-        }
-        details.into()
-    });
+    aggregate.message = format!("In frequencies.txt, exact_times is invalid on {affected_trips} trips.");
+    // Keep the representative row's planner context (period, headway); add the summary.
+    let details = aggregate.details.get_or_insert_with(Default::default);
+    details.insert("affected_trips".to_string(), affected_trips.to_string());
+    if !examples.is_empty() {
+        details.insert("example_trips".to_string(), examples.join(", "));
+    }
     aggregate.service_id = None;
     aggregate.whitespace_derived = matched.iter().all(|n| n.whitespace_derived)
         && aggregate.whitespace_derived;
@@ -1550,8 +2018,8 @@ fn aggregate_trf019(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.line = None;
     aggregate.field = Some("route_type".to_string());
     aggregate.observed_value = Some(affected_transfers.to_string());
-    aggregate.expected_value = Some("from_trip_id ve to_trip_id aynı route_type".to_string());
-    aggregate.message = format!("transfers.txt içinde {affected_transfers} in-seat aktarmada route_type uyumsuz.");
+    aggregate.expected_value = Some("same route_type for from_trip_id and to_trip_id".to_string());
+    aggregate.message = format!("In transfers.txt, route_type does not match on {affected_transfers} in-seat transfers.");
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_transfers".to_string(), affected_transfers.to_string());
@@ -1591,11 +2059,18 @@ fn aggregate_cal008(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     for (end_date, mut matches) in groups {
         let mut aggregate = take_representative(&mut matches, resolver);
         let affected_services = matches.len() + 1;
+        // Days left is the same for every calendar ending on this date; read it before rewriting.
+        let days_left = aggregate
+            .details
+            .as_ref()
+            .and_then(|d| d.get("days_left").cloned());
         let mut examples: Vec<String> = aggregate.entity_id.clone().into_iter()
             .chain(matches.iter().filter_map(|notice| notice.entity_id.clone()))
             .collect();
         examples.sort_unstable();
         examples.dedup();
+        // Every calendar ending on this date, so the planner context counts all their trips.
+        let services = examples.join(",");
         examples.truncate(5);
         aggregate.entity_type = gtfs_core::EntityType::Feed;
         aggregate.entity_id = None;
@@ -1605,13 +2080,17 @@ fn aggregate_cal008(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
         aggregate.field = Some("end_date".to_string());
         aggregate.observed_value = Some(end_date.clone());
         aggregate.message = format!(
-            "calendar.txt içinde {affected_services} servisinin end_date değeri {end_date} tarihinde sona eriyor."
+            "In calendar.txt, the end_date of {affected_services} services ends on {end_date}."
         );
         aggregate.details = Some({
             let mut details = std::collections::BTreeMap::new();
             details.insert("affected_services".to_string(), affected_services.to_string());
             if !examples.is_empty() {
                 details.insert("example_services".to_string(), examples.join(", "));
+            }
+            details.insert("services".to_string(), services.clone());
+            if let Some(days) = &days_left {
+                details.insert("days_left".to_string(), days.clone());
             }
             details.into()
         });
@@ -1663,8 +2142,8 @@ fn aggregate_ggl001(notices: &mut Vec<gtfs_core::Notice>, resolver: &AgencyResol
     aggregate.line = None;
     aggregate.field = Some("transfer_type".to_string());
     aggregate.observed_value = Some(affected_transfers.to_string());
-    aggregate.expected_value = Some("0, 1, 2 veya 3".to_string());
-    aggregate.message = format!("transfers.txt içinde {affected_transfers} kayıt Google Transit tarafından yoksayılıyor.");
+    aggregate.expected_value = Some("0, 1, 2 or 3".to_string());
+    aggregate.message = format!("In transfers.txt, {affected_transfers} records are ignored by Google Transit.");
     aggregate.details = Some({
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_transfers".to_string(), affected_transfers.to_string());
@@ -1708,10 +2187,20 @@ pub fn apply_report_scope(
     if !disabled.is_empty() {
         notices.retain(|notice| !disabled.contains(notice.rule_id.as_str()));
     }
+    // Every orchestration (native, both WASM paths) calls this before dedup, cap and K7, so
+    // the value cap lives here: no path can emit an uncapped feed value.
+    notices.iter_mut().for_each(gtfs_core::Notice::cap_long_values);
 }
 
 /// Full K1–K7 pipeline—for integration tests and tool integration.
 /// Unlike the WASM version, there is no notice limit and `today` is supplied externally.
+/// Writes the process's current and peak memory to stderr with `label` (native; silent with
+/// `GTFS_QUIET`). For callers outside the pipeline, e.g. the CLI around writing its report.
+#[doc(hidden)]
+pub fn diagnostic_mem_log(label: &str) {
+    crate::timing::mem_log(label);
+}
+
 pub fn validate_bytes(zip: &[u8], config: &ValidatorConfig, today: u32) -> ValidateResult {
     validate_bytes_inspected(zip, config, today, &mut |_, _, _, _| {})
 }
@@ -1726,7 +2215,7 @@ pub fn validate_bytes_without_name_index(
     config: &ValidatorConfig,
     today: u32,
 ) -> ValidateResult {
-    validate_bytes_inspected_with_name_index(zip, config, today, false, &mut |_, _, _, _| {})
+    validate_bytes_inspected_with_name_index(zip, config, today.into(), false, &mut |_, _, _, _| {})
 }
 
 /// Observer supplied to [`validate_bytes_inspected`]: raw K1–K6 notices and the records,
@@ -1745,13 +2234,38 @@ pub fn validate_bytes_inspected(
     today: u32,
     inspect: &mut NoticeInspector<'_>,
 ) -> ValidateResult {
-    validate_bytes_inspected_with_name_index(zip, config, today, true, inspect)
+    validate_bytes_inspected_with_name_index(zip, config, today.into(), true, inspect)
+}
+
+/// The same pipeline as [`validate_bytes`] / [`validate_bytes_without_name_index`], with the
+/// validation date chosen by `clock`: [`ValidationClock::Now`] evaluates "today" in the feed's
+/// `agency_timezone`. The resolved date is returned in `ValidationResult::validation_date`.
+pub fn validate_bytes_with_clock(
+    zip: &[u8],
+    config: &ValidatorConfig,
+    clock: ValidationClock,
+    include_name_index: bool,
+) -> ValidateResult {
+    validate_bytes_inspected_with_name_index(zip, config, clock, include_name_index, &mut |_, _, _, _| {})
+}
+
+/// Above this many stop_times rows, a feed is handled for memory rather than for speed.
+pub(crate) const LARGE_STOP_TIMES_ROWS: usize = 15_000_000;
+
+/// Hands freed memory back to the system. glibc keeps much of it: on the largest feeds the process
+/// held 2 to 5 GB more than the live data during K6 and K7. Other allocators need no call.
+fn return_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim takes no pointers and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn validate_bytes_inspected_with_name_index(
     zip: &[u8],
     config: &ValidatorConfig,
-    today: u32,
+    clock: ValidationClock,
     include_name_index: bool,
     inspect: &mut NoticeInspector<'_>,
 ) -> ValidateResult {
@@ -1800,6 +2314,10 @@ fn validate_bytes_inspected_with_name_index(
         // #15 W2 + #38: ZIP bytes K2'ye → stop_times stream
     };
     crate::timing::mem_log("after K2-validate");
+    // "today" for K4/K6 date rules: fixed by the caller, or "now" in the feed's agency_timezone.
+    let resolved_date = resolve_validation_date(&k2.records, clock);
+    let today = resolved_date.date;
+    apply_k2_stream_outcome(&mut partial, &k1.notices, &mut k2);
     reconcile_flex_stop_requirement(
         &mut k1.notices,
         &mut k2.notices,
@@ -1868,15 +2386,30 @@ fn validate_bytes_inspected_with_name_index(
 
     let k5 = {
         let _t = Timer::start("K5-derived");
-        build_derived_with_files(&k2.records, &k3.entity_map, &availability)
+        // K6 runs right after with this config, so only segments that can exceed a GEO_006
+        // threshold are kept (the WASM path re-runs K6 on cached K5 data and keeps them all).
+        let jump_floor_km = config.max_shape_jump_km.min(config.max_shape_jump_km_rail);
+        build_derived_with_files_jump_floor(&k2.records, &k3.entity_map, &availability, jump_floor_km)
     };
+    // Only K4 and K5 read the entity map (it lists every shape point); K6 is where memory peaks.
+    let k3_notices = k3.notices;
+    drop(k3.entity_map);
     crate::timing::mem_log("after K5-derived");
+    let large = k2.records.stop_times_index.total_rows > LARGE_STOP_TIMES_ROWS;
+    if large {
+        let _t = Timer::start("return-free-memory");
+        return_free_memory();
+    }
 
     let k6 = {
         let _t = Timer::start("K6-analytics");
         analyze_k6_with_files(&k2.records, &k5.derived, config, today, &availability)
     };
     crate::timing::mem_log("after K6-analytics");
+    if large {
+        let _t = Timer::start("return-free-memory");
+        return_free_memory();
+    }
 
     let mut all = Vec::new();
     // `skipped_checks` explains reduced coverage; an ordinary complete feed may
@@ -1890,7 +2423,7 @@ fn validate_bytes_inspected_with_name_index(
     }
     all.extend(k1.notices);
     all.extend(k2.notices);
-    all.extend(k3.notices);
+    all.extend(k3_notices);
     all.extend(k4.notices);
     all.extend(k5.notices);
     all.extend(k6.notices);
@@ -1901,6 +2434,7 @@ fn validate_bytes_inspected_with_name_index(
 
     inspect(&all, &k2.records, &k5.derived, &whitespace_suppressions);
     aggregate_feed_level_notices(&mut all, &k2.records, &k5.derived);
+    crate::timing::mem_log("after feed-level aggregation");
     apply_report_scope(&mut all, &k2.records, config);
 
     // issue #133—the publication decision and score must expose loss of COVERAGE. If a required file
@@ -1918,13 +2452,13 @@ fn validate_bytes_inspected_with_name_index(
         let prepared =
             prepare_k7_notices(all, &k2.records, &k5.derived, false, whitespace_suppressions);
         // #2201: count AFTER suppression; native has no cap, so the listing is complete.
-        let agency_breakdown = {
+        let (mut agency_breakdown, resolver) = {
             let _t = Timer::start("K7::agency_breakdown");
             agency_attribution::breakdown(&prepared, &k2.records, true)
         };
-        let k7 = report_k7_prepared(prepared, &k2.records, &k5.derived, file_stats, coverage_complete);
-        let mut agency_breakdown = agency_breakdown;
-        agency_attribution::index_notices(&mut agency_breakdown, &k7.notices, &k2.records);
+        let mut k7 = report_k7_prepared(prepared, &k2.records, &k5.derived, file_stats, coverage_complete);
+        k7.metrics.headway_coverage = k6.headway_coverage;
+        agency_attribution::index_notices_with(&mut agency_breakdown, &k7.notices, &resolver);
         (k7, agency_breakdown)
     };
     crate::timing::log_notice_memory("K7 canonical notices", &k7.notices);
@@ -1937,6 +2471,7 @@ fn validate_bytes_inspected_with_name_index(
     } else {
         Default::default()
     };
+    crate::timing::mem_log("after name index");
     crate::timing::mem_log("after name-index");
     ValidateResult::Ok(ValidationResult {
         status: if partial.is_empty() {
@@ -1952,6 +2487,8 @@ fn validate_bytes_inspected_with_name_index(
         capped_totals: std::collections::BTreeMap::new(),
         agency_breakdown,
         feed_summary: build_feed_summary(&k2.records),
+        validation_date: today,
+        validation_timezone: resolved_date.timezone,
     })
 }
 
@@ -1987,10 +2524,19 @@ pub fn aggregate_feed_level_notices(
 
     // STM_036's K2 sequence regression and K6 scattered-row subcases belong to the same
     // feed-level unsorted_stop_times signal; show the user one summary.
+    // Each summary step rebuilds the whole list, which takes 0.2 s on a feed with many findings:
+    // skip the steps whose rule has none.
+    let present: std::collections::HashSet<String> =
+        all.iter().map(|n| n.rule_id.as_str()).collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     macro_rules! timed_aggregate {
         ($name:literal, $function:ident) => {{
-            let _t = crate::timing::Timer::start(concat!("aggregate::", $name));
-            $function(all, &resolver);
+            if present.contains($name) {
+                let _t = crate::timing::Timer::start(concat!("aggregate::", $name));
+                $function(all, &resolver);
+            }
         }};
     }
     timed_aggregate!("STM_036", aggregate_stm036);
@@ -2011,11 +2557,1031 @@ pub fn aggregate_feed_level_notices(
     timed_aggregate!("STP_032", aggregate_stp032);
     timed_aggregate!("TRP_005", aggregate_trp005);
     timed_aggregate!("STM_022", aggregate_stm022);
+    timed_aggregate!("STM_021", aggregate_stm021);
+    timed_aggregate!("STM_035", aggregate_stm035);
     timed_aggregate!("FRQ_007", aggregate_frq007);
     timed_aggregate!("TRF_019", aggregate_trf019);
     timed_aggregate!("CAL_008", aggregate_cal008);
     timed_aggregate!("GGL_001", aggregate_ggl001);
-    timed_aggregate!("FAR_010", aggregate_far010);
+    {
+        let _t = crate::timing::Timer::start("aggregate::calendar_usage");
+        annotate_calendar_usage(all, records);
+    }
+    annotate_arc033_groups(all, records);
+    {
+        let _t = crate::timing::Timer::start("aggregate::stop_context");
+        annotate_stop_context(all, records);
+    }
+    {
+        let _t = crate::timing::Timer::start("aggregate::shape_context");
+        annotate_shape_context(all, records);
+    }
+    {
+        let _t = crate::timing::Timer::start("aggregate::route_context");
+        annotate_route_context(all, records);
+    }
+    {
+        let _t = crate::timing::Timer::start("aggregate::pathway_context");
+        annotate_pathway_context(all, records);
+    }
+    {
+        let _t = crate::timing::Timer::start("aggregate::translation_context");
+        annotate_translation_context(all, records);
+    }
+}
+
+/// Planner context for translation findings (`TRN_*` on a `translations.txt` row): which list and
+/// field the row translates, into which language, for which record or text, and the translation
+/// written. Rows are found by line (every row is kept as a record). Keys already on a finding are
+/// kept. Shared native/WASM step; details only, counts are unchanged.
+fn annotate_translation_context(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::FxHashMap;
+    let wanted = |n: &gtfs_core::Notice| {
+        n.rule_id.starts_with("TRN_")
+            && n.line.is_some()
+            && n.file.as_deref() == Some("translations.txt")
+    };
+    if !all.iter().any(wanted) {
+        return;
+    }
+    let by_line: FxHashMap<u64, &crate::k2::translations::TranslationRecord> =
+        records.translations.iter().map(|t| (t.line, t)).collect();
+    for notice in all.iter_mut().filter(|n| wanted(n)) {
+        let Some(rec) = notice.line.and_then(|line| by_line.get(&line)) else {
+            continue;
+        };
+        let details = notice.details.get_or_insert_with(Default::default);
+        for (key, value) in [
+            ("table_name", Some(rec.table_name.as_str())),
+            ("field_name", Some(rec.field_name.as_str())),
+            ("language", Some(rec.language.as_str())),
+            ("record_id", rec.record_id.as_deref()),
+            ("record_sub_id", rec.record_sub_id.as_deref()),
+            ("field_value", rec.field_value.as_deref()),
+            ("translation", Some(rec.translation.as_str())),
+        ] {
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
+                if !details.contains_key(key) {
+                    details.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Planner context for station pathway findings (`PTH_*` naming a pathway): its two ends, its
+/// station and the values written on the pathway row (mode, direction, length, time, stairs,
+/// slope, width). Runs after aggregation, so the PTH_007 summary gets it too. Keys already on a
+/// finding are kept. Shared native/WASM step; details only, counts are unchanged.
+fn annotate_pathway_context(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use crate::k2::common::get_trimmed_field;
+    use rustc_hash::FxHashMap;
+    if !all
+        .iter()
+        .any(|n| n.rule_id.starts_with("PTH_") && n.entity_id.is_some())
+    {
+        return;
+    }
+    let mut pathways: FxHashMap<&str, &crate::k2::pathways::PathwayRecord> = FxHashMap::default();
+    for rec in &records.pathways {
+        pathways.entry(rec.pathway_id.as_str()).or_insert(rec);
+    }
+    let stops: FxHashMap<&str, &crate::k2::stops::StopRecord> = records
+        .stops
+        .iter()
+        .map(|s| (s.stop_id.as_str(), s))
+        .collect();
+    let parent = |stop_id: &str| -> Option<String> {
+        let stop = stops.get(stop_id)?;
+        if stop.location_type == Some(1) {
+            return Some(stop.stop_id.clone());
+        }
+        get_trimmed_field(&stop.row, "parent_station")
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let mut stations: FxHashMap<&str, Option<String>> = FxHashMap::default();
+    // Only findings whose code IS a pathway: PTH_019 (node) and PTH_012/013 (station) name a
+    // stop, which could share its code with an unrelated pathway.
+    let names_pathway = |n: &gtfs_core::Notice| {
+        n.rule_id.starts_with("PTH_")
+            && matches!(
+                n.entity_type,
+                gtfs_core::EntityType::Pathway | gtfs_core::EntityType::Row
+            )
+    };
+    for notice in all.iter_mut().filter(|n| names_pathway(n)) {
+        let Some(rec) = notice.entity_id.as_deref().and_then(|id| pathways.get(id)) else {
+            continue;
+        };
+        let station = stations
+            .entry(rec.from_stop_id.as_str())
+            .or_insert_with(|| parent(&rec.from_stop_id).or_else(|| parent(&rec.to_stop_id)))
+            .clone();
+        let details = notice.details.get_or_insert_with(Default::default);
+        let mut put = |key: &str, value: Option<&str>| {
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
+                if !details.contains_key(key) {
+                    details.insert(key.to_string(), value.to_string());
+                }
+            }
+        };
+        put("from_stop_id", Some(rec.from_stop_id.as_str()));
+        put("to_stop_id", Some(rec.to_stop_id.as_str()));
+        put("station_id", station.as_deref());
+        for key in [
+            "pathway_mode",
+            "is_bidirectional",
+            "length",
+            "traversal_time",
+            "stair_count",
+            "max_slope",
+            "min_width",
+        ] {
+            put(key, get_trimmed_field(&rec.row, key));
+        }
+    }
+}
+
+/// Route findings whose planner card names the route's trips and draws an example trip.
+const ROUTE_CONTEXT_RULES: [&str; 27] = [
+    "RTS_001", "RTS_002", "RTS_003", "RTS_004", "RTS_005", "RTS_006", "RTS_007", "RTS_008",
+    "RTS_010", "RTS_011", "RTS_013", "RTS_016", "RTS_017", "RTS_018", "RTS_019", "RTS_020",
+    "RTS_021", "RTS_022", "RTS_023", "RTS_024", "RTS_025", "RTS_026", "RTS_027", "RTS_028",
+    "RTS_029", "RTS_030", "XFL_012",
+];
+
+/// Planner context for route findings: how many trips the route has (`trip_count`) and an
+/// `example_trip_id` to draw (smallest trip code with stop times and a shape, then with stop
+/// times). A finding about several routes (`conflicting_routes`) carries the same per route
+/// (`route_<i>_route_id`, `route_<i>_trips`, `route_<i>_example_trip_id`). Shared native/WASM
+/// step; details only, counts are unchanged.
+fn annotate_route_context(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::FxHashMap;
+    if !all
+        .iter()
+        .any(|n| ROUTE_CONTEXT_RULES.contains(&n.rule_id.as_str()))
+    {
+        return;
+    }
+    let ti = &records.trip_interns;
+    let has_times = &records.stop_times_index.trip_id_set;
+    // route → (trips, best example (rank, trip)); rank 2 = times + shape, 1 = times, 0 = neither.
+    type RouteUse<'a> = (usize, Option<(u8, &'a str)>);
+    let mut usage: FxHashMap<&str, RouteUse<'_>> = FxHashMap::default();
+    for t in &records.trips {
+        let e = usage.entry(ti.route_id(t)).or_default();
+        e.0 += 1;
+        let timed = has_times.contains(t.trip_id.as_str());
+        let shaped = ti.shape_id(t).is_some_and(|s| !s.is_empty());
+        let rank = u8::from(timed) + u8::from(timed && shaped);
+        let better = match e.1 {
+            None => true,
+            Some((r, id)) => rank > r || (rank == r && t.trip_id.as_str() < id),
+        };
+        if better {
+            e.1 = Some((rank, t.trip_id.as_str()));
+        }
+    }
+    for n in all.iter_mut() {
+        if !ROUTE_CONTEXT_RULES.contains(&n.rule_id.as_str()) {
+            continue;
+        }
+        let group: Vec<String> = n
+            .details
+            .as_ref()
+            .and_then(|d| d.get("conflicting_routes"))
+            .map(|v| {
+                v.as_str()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let own = n.entity_id.as_deref().and_then(|id| usage.get(id)).copied();
+        let d = n.details.get_or_insert_with(Default::default);
+        if let Some((trips, example)) = own {
+            d.insert("trip_count".to_string(), trips.to_string());
+            if let Some((_, trip)) = example {
+                d.insert("example_trip_id".to_string(), trip.to_string());
+            }
+        }
+        for (i, route) in group.iter().take(ROUTE_GROUP_LISTED).enumerate() {
+            d.insert(format!("route_{i}_route_id"), route.clone());
+            let (trips, example) = usage.get(route.as_str()).copied().unwrap_or((0, None));
+            d.insert(format!("route_{i}_trips"), trips.to_string());
+            if let Some((_, trip)) = example {
+                d.insert(format!("route_{i}_example_trip_id"), trip.to_string());
+            }
+        }
+    }
+}
+
+/// Routes described per finding about several routes.
+const ROUTE_GROUP_LISTED: usize = 10;
+
+/// Shape findings whose planner card names the routes drawn with the shape and an example trip.
+const SHAPE_CONTEXT_RULES: [&str; 30] = [
+    "SHP_001", "SHP_002", "SHP_003", "SHP_004", "SHP_005", "SHP_006", "SHP_008", "SHP_009",
+    "SHP_010", "SHP_012", "SHP_014", "SHP_015", "SHP_016", "SHP_017", "SHP_018", "SHP_019",
+    "SHP_020", "SHP_021", "SHP_022", "SHP_023", "SHP_024", "SHP_025", "SHP_026", "SHP_028",
+    "SHP_029", "SHP_030", "GEO_006", "GEO_007", "GEO_017", "GEO_020",
+];
+/// Shape point findings (one row of the point list): the row's neighbours in the file.
+const SHAPE_POINT_RULES: [&str; 7] = [
+    "SHP_001", "SHP_002", "SHP_003", "SHP_004", "SHP_008", "SHP_021", "GEO_017",
+];
+/// Shape jump findings: `details.segment_index` names a stretch between two points with a
+/// position, in order; its two points are added as `from_*` and `to_*`.
+const SHAPE_JUMP_RULES: [&str; 2] = ["GEO_006", "GEO_007"];
+/// How far up and down the file a point's neighbours with a position are looked for.
+const SHAPE_NEIGHBOUR_SCAN: usize = 50;
+
+/// Planner context for shape findings: the routes drawn with the shape (`trip_count`,
+/// `route_count`, `routes` most trips first) and an `example_trip_id` (smallest trip code with
+/// stop times). Summaries (`example_shapes`) carry it per example (`example_<i>_shape_id`,
+/// `example_<i>_*`). A point row (SHP_001–004/008) also gets its position (`lat`, `lon`) and
+/// the nearest rows of the same shape with a position before and after it in the file
+/// (`prev_lat`, `prev_lon`, `prev_line`, `next_*`); SHP_001 (no shape code) the shape codes of
+/// the rows around it (`prev_shape_id`, `next_shape_id`) and that shape's routes (`shape_`);
+/// SHP_008 the row that first used the order number (`first_line`, `first_lat`, `first_lon`).
+/// GEO_006/007 the two points of the long stretch (`from_lat`, `from_lon`, `from_seq`,
+/// `from_line`, `to_*`), counted as the geometry step counts them: in order, points without a
+/// position break the line.
+/// Shared native/WASM step; details only, counts are unchanged.
+fn annotate_shape_context(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::FxHashMap;
+    if !all
+        .iter()
+        .any(|n| SHAPE_CONTEXT_RULES.contains(&n.rule_id.as_str()))
+    {
+        return;
+    }
+    let ti = &records.trip_interns;
+    let has_times = &records.stop_times_index.trip_id_set;
+    // shape → (trips, routes → trips, example trip (has times, id)).
+    type ShapeUse<'a> = (usize, FxHashMap<&'a str, usize>, Option<(bool, &'a str)>);
+    let mut usage: FxHashMap<&str, ShapeUse<'_>> = FxHashMap::default();
+    for t in &records.trips {
+        let Some(shape) = ti.shape_id(t).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let e = usage.entry(shape).or_default();
+        e.0 += 1;
+        *e.1.entry(ti.route_id(t)).or_insert(0) += 1;
+        let cand = (has_times.contains(t.trip_id.as_str()), t.trip_id.as_str());
+        let better = match e.2 {
+            None => true,
+            Some((timed, id)) => (cand.0 && !timed) || (cand.0 == timed && cand.1 < id),
+        };
+        if better {
+            e.2 = Some(cand);
+        }
+    }
+    let describe = |shape: &str, prefix: &str| -> Vec<(String, String)> {
+        let Some((trips, routes, example)) = usage.get(shape) else {
+            return Vec::new();
+        };
+        let mut ranked: Vec<(&str, usize)> = routes.iter().map(|(&r, &c)| (r, c)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let top: Vec<&str> = ranked
+            .iter()
+            .take(STOP_CONTEXT_ROUTES)
+            .map(|(r, _)| *r)
+            .filter(|r| !r.is_empty())
+            .collect();
+        let mut out = vec![
+            (format!("{prefix}trip_count"), trips.to_string()),
+            (format!("{prefix}route_count"), routes.len().to_string()),
+        ];
+        if !top.is_empty() {
+            out.push((format!("{prefix}routes"), top.join(",")));
+        }
+        if let Some((_, trip)) = example {
+            out.push((format!("{prefix}example_trip_id"), trip.to_string()));
+        }
+        out
+    };
+    // Point rows: file line → record index (only the lines asked for).
+    let wanted_lines: rustc_hash::FxHashSet<u64> = all
+        .iter()
+        .filter(|n| SHAPE_POINT_RULES.contains(&n.rule_id.as_str()))
+        .filter_map(|n| n.line)
+        .collect();
+    let line_idx: FxHashMap<u64, usize> = records
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| wanted_lines.contains(&p.line_u64()))
+        .map(|(i, p)| (p.line_u64(), i))
+        .collect();
+    // Jump findings: shape → wanted segment indexes; then each shape's points in order.
+    let mut jumps: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for n in all.iter() {
+        if !SHAPE_JUMP_RULES.contains(&n.rule_id.as_str()) {
+            continue;
+        }
+        let seg = n
+            .details
+            .as_ref()
+            .and_then(|d| d.get("segment_index"))
+            .and_then(|v| v.as_str().parse::<usize>().ok());
+        if let (Some(shape), Some(seg)) = (n.entity_id.as_deref(), seg) {
+            jumps.entry(shape).or_default().push(seg);
+        }
+    }
+    // (shape, segment) → (from point, to point) as record indexes.
+    let mut jump_points: FxHashMap<(String, usize), (usize, usize)> = FxHashMap::default();
+    if !jumps.is_empty() {
+        let mut points: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for (i, p) in records.shapes.iter().enumerate() {
+            let id = records.shape_interns.id(p);
+            if let Some((&key, _)) = jumps.get_key_value(id) {
+                points.entry(key).or_default().push(i);
+            }
+        }
+        for (shape, mut idx) in points {
+            // Same order as the geometry step (sequence, then file order).
+            idx.sort_by_key(|&i| records.shapes[i].shape_pt_sequence().unwrap_or(0));
+            let wanted = &jumps[shape];
+            let mut prev: Option<usize> = None;
+            let mut seg = 0usize;
+            for i in idx {
+                let p = &records.shapes[i];
+                if p.shape_pt_lat().is_none() || p.shape_pt_lon().is_none() {
+                    prev = None;
+                    continue;
+                }
+                if let Some(j) = prev {
+                    if wanted.contains(&seg) {
+                        jump_points.insert((shape.to_string(), seg), (j, i));
+                    }
+                    seg += 1;
+                }
+                prev = Some(i);
+            }
+        }
+    }
+    let shape_of = |i: usize| records.shape_interns.id(&records.shapes[i]);
+    let coord_of = |i: usize| {
+        let p = &records.shapes[i];
+        p.shape_pt_lat().zip(p.shape_pt_lon())
+    };
+    // The nearest row of the same shape with a position, walking from `i` in one direction.
+    let neighbour = |i: usize, up: bool| -> Option<usize> {
+        let shape = shape_of(i);
+        (1..=SHAPE_NEIGHBOUR_SCAN)
+            .map_while(|k| if up { i.checked_sub(k) } else { Some(i + k) })
+            .take_while(|&j| j < records.shapes.len() && shape_of(j) == shape)
+            .find(|&j| coord_of(j).is_some())
+    };
+    for n in all.iter_mut() {
+        if !SHAPE_CONTEXT_RULES.contains(&n.rule_id.as_str()) {
+            continue;
+        }
+        let mut adds: Vec<(String, String)> = Vec::new();
+        // A trip or stop finding about a shape (SHP_017/022) names it in `details.shape_id`.
+        let shape_id: Option<String> = if n.entity_type == gtfs_core::EntityType::Shape {
+            n.entity_id.clone()
+        } else {
+            n.details
+                .as_ref()
+                .and_then(|d| d.get("shape_id"))
+                .map(|v| v.to_string())
+        };
+        match shape_id.as_deref() {
+            Some(shape) => adds.extend(describe(shape, "")),
+            None => {
+                let examples: Vec<String> = n
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("example_shapes"))
+                    .map(|v| {
+                        v.as_str()
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (i, shape) in examples.iter().enumerate() {
+                    adds.push((format!("example_{i}_shape_id"), shape.clone()));
+                    adds.extend(describe(shape, &format!("example_{i}_")));
+                }
+            }
+        }
+        if let Some(&i) = n
+            .line
+            .filter(|_| SHAPE_POINT_RULES.contains(&n.rule_id.as_str()))
+            .and_then(|l| line_idx.get(&l))
+        {
+            if let Some((la, lo)) = coord_of(i) {
+                adds.push(("lat".to_string(), la.to_string()));
+                adds.push(("lon".to_string(), lo.to_string()));
+            }
+            if shape_of(i).is_empty() {
+                // SHP_001: the shape codes of the rows around the code-less one.
+                let around = |j: Option<usize>| j.map(shape_of).filter(|s| !s.is_empty());
+                let prev = around(i.checked_sub(1));
+                let next = around(Some(i + 1).filter(|&j| j < records.shapes.len()));
+                if let Some(p) = prev {
+                    adds.push(("prev_shape_id".to_string(), p.to_string()));
+                }
+                if let Some(x) = next {
+                    adds.push(("next_shape_id".to_string(), x.to_string()));
+                }
+                if let Some(shape) = prev.or(next) {
+                    adds.extend(describe(shape, "shape_"));
+                }
+            } else {
+                for (up, prefix) in [(true, "prev"), (false, "next")] {
+                    if let Some(j) = neighbour(i, up) {
+                        let (la, lo) = coord_of(j).unwrap_or_default();
+                        adds.push((format!("{prefix}_lat"), la.to_string()));
+                        adds.push((format!("{prefix}_lon"), lo.to_string()));
+                        adds.push((
+                            format!("{prefix}_line"),
+                            records.shapes[j].line_u64().to_string(),
+                        ));
+                    }
+                }
+                if n.rule_id == SHP008_RULE {
+                    // The row that first used this order number in the same shape.
+                    let seq = records.shapes[i].shape_pt_sequence();
+                    let first = records.shapes[..i]
+                        .iter()
+                        .rev()
+                        .take_while(|p| records.shape_interns.id(p) == shape_of(i))
+                        .find(|p| p.shape_pt_sequence() == seq && seq.is_some());
+                    if let Some(p) = first {
+                        adds.push(("first_line".to_string(), p.line_u64().to_string()));
+                        if let (Some(la), Some(lo)) = (p.shape_pt_lat(), p.shape_pt_lon()) {
+                            adds.push(("first_lat".to_string(), la.to_string()));
+                            adds.push(("first_lon".to_string(), lo.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if SHAPE_JUMP_RULES.contains(&n.rule_id.as_str()) {
+            let seg = n
+                .details
+                .as_ref()
+                .and_then(|d| d.get("segment_index"))
+                .and_then(|v| v.as_str().parse::<usize>().ok());
+            let pair = shape_id
+                .as_deref()
+                .zip(seg)
+                .and_then(|(shape, seg)| jump_points.get(&(shape.to_string(), seg)));
+            if let Some(&(a, b)) = pair {
+                for (prefix, i) in [("from", a), ("to", b)] {
+                    let p = &records.shapes[i];
+                    let (la, lo) = coord_of(i).unwrap_or_default();
+                    adds.push((format!("{prefix}_lat"), la.to_string()));
+                    adds.push((format!("{prefix}_lon"), lo.to_string()));
+                    adds.push((format!("{prefix}_line"), p.line_u64().to_string()));
+                    if let Some(seq) = p.shape_pt_sequence() {
+                        adds.push((format!("{prefix}_seq"), seq.to_string()));
+                    }
+                }
+            }
+        }
+        if adds.is_empty() {
+            continue;
+        }
+        let d = n.details.get_or_insert_with(Default::default);
+        for (k, v) in adds {
+            d.insert(k, v);
+        }
+    }
+}
+
+/// Stop findings whose planner card names the trips, routes and neighbouring stops of the stop.
+const STOP_CONTEXT_RULES: [&str; 34] = [
+    "STP_001", "STP_003", "STP_006", "STP_007", "STP_008", "STP_009", "STP_010", "STP_012",
+    "STP_013", "STP_014", "STP_015", "STP_016", "STP_017", "STP_019", "STP_022", "STP_023",
+    "STP_024", "STP_026", "STP_028", "STP_029", "STP_031", "STP_033", "STP_036", "STP_039",
+    "STP_040", "STP_041", "STP_044", "GEO_002", "GEO_009", "GEO_012", "GEO_015", "GEO_016",
+    "GEO_019", "GEO_022",
+];
+/// STP_032 summary: per example platform, the nearest station within this distance (a likely
+/// parent).
+const STP032_STATION_KM: f64 = 1.0;
+/// STP_033 (stop without fare zone): zones of the stops before and after it, and for the
+/// summary how many stops do have a zone.
+const STP033_RULE: &str = "STP_033";
+const SHP008_RULE: &str = "SHP_008";
+// Rule ids of the context tables above, named apart from their `details` keys.
+const STP032_RULE: &str = "STP_032";
+const STP039_RULE: &str = "STP_039";
+const STP045_RULE: &str = "STP_045";
+/// Stop findings about a second stop, which gets the same context under a prefix: the other stop
+/// of a close pair (`other_`), the used stop near an unused one (`nearest_`).
+const STOP_CONTEXT_OTHER: [(&str, &str, &str); 4] = [
+    ("STP_016", "other_stop_id", "other_"),
+    ("STP_017", "other_stop_id", "other_"),
+    (STP039_RULE, "other_stop_id", "other_"),
+    ("STP_020", "nearest_used_stop_id", "nearest_"),
+];
+/// Findings whose example stops (`example_stop_ids`) get the same context, per example: the
+/// STP_004/005 feed summaries, the other stops of a GEO_012 cluster (its own stop gets the
+/// plain context too), the far stops of GEO_014 and the first stops of GEO_018.
+const STOP_CONTEXT_SUMMARIES: [&str; 5] = ["STP_004", "STP_005", "GEO_012", "GEO_014", "GEO_018"];
+/// Routes listed per stop (most trips first).
+const STOP_CONTEXT_ROUTES: usize = 5;
+
+/// Planner context for stop findings: how many trips and routes call at the stop (`trip_count`,
+/// `route_count`, `routes` most trips first) and one trip through it with the stops before and
+/// after (`example_trip_id`, `prev_stop_id`, `next_stop_id`, `stop_sequence`) — where a stop
+/// without a usable position belongs on the map. STP_004/005 summaries carry the same keys per
+/// example stop (`example_<i>_stop_id`, `example_<i>_*`). The example trip is the smallest trip
+/// code calling at the stop. Shared native/WASM step; details only, counts are unchanged.
+fn annotate_stop_context(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let summary_stops = |n: &gtfs_core::Notice| -> Vec<String> {
+        n.details
+            .as_ref()
+            .and_then(|d| d.get("example_stop_ids"))
+            .map(|v| {
+                v.as_str()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let other_stop = |n: &gtfs_core::Notice| -> Option<(String, &'static str)> {
+        let (_, key, prefix) = STOP_CONTEXT_OTHER
+            .iter()
+            .find(|(rule, _, _)| *rule == n.rule_id.as_str())?;
+        let id = n.details.as_ref()?.get(key)?.to_string();
+        Some((id, prefix))
+    };
+    let mut wanted: FxHashSet<String> = FxHashSet::default();
+    for n in all.iter() {
+        if let Some((id, _)) = other_stop(n) {
+            wanted.insert(id);
+        }
+        if STOP_CONTEXT_RULES.contains(&n.rule_id.as_str()) {
+            if let Some(id) = n.entity_id.as_deref().filter(|v| !v.is_empty()) {
+                wanted.insert(id.to_string());
+            }
+        }
+        if STOP_CONTEXT_SUMMARIES.contains(&n.rule_id.as_str()) {
+            wanted.extend(summary_stops(n));
+        }
+    }
+    // STP_032: per example platform (they belong to no station), the nearest station.
+    // Platform summaries whose example platforms (`details[key]`) get the nearest station.
+    const PLATFORM_STATION_SUMMARIES: [(&str, &str); 2] = [
+        (STP032_RULE, "example_platforms"),
+        (STP045_RULE, "example_stops"),
+    ];
+    for n in all.iter_mut() {
+        let Some(&(_, key)) = PLATFORM_STATION_SUMMARIES
+            .iter()
+            .find(|(rule, _)| *rule == n.rule_id.as_str())
+        else {
+            continue;
+        };
+        let examples: Vec<String> = n
+            .details
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .map(|v| {
+                v.as_str()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut adds = Vec::new();
+        for (i, id) in examples.iter().enumerate() {
+            adds.push((format!("example_{i}_stop_id"), id.clone()));
+            let Some((lat, lon)) = records
+                .stops
+                .iter()
+                .find(|s| &s.stop_id == id)
+                .and_then(|s| s.stop_lat.zip(s.stop_lon))
+            else {
+                continue;
+            };
+            let nearest = records
+                .stops
+                .iter()
+                .filter(|s| s.location_type == Some(1))
+                .filter_map(|s| {
+                    let (sla, slo) = s.stop_lat.zip(s.stop_lon)?;
+                    Some((
+                        crate::k5_derived::haversine_km(lat, lon, sla, slo),
+                        s.stop_id.as_str(),
+                    ))
+                })
+                .filter(|(km, _)| *km <= STP032_STATION_KM)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+            if let Some((km, sid)) = nearest {
+                adds.push((format!("example_{i}_nearest_station_id"), sid.to_string()));
+                adds.push((
+                    format!("example_{i}_nearest_station_m"),
+                    format!("{:.0}", km * 1000.0),
+                ));
+            }
+        }
+        let d = n.details.get_or_insert_with(Default::default);
+        for (k, v) in adds {
+            d.insert(k, v);
+        }
+    }
+    // STP_033: which stops do carry a fare zone (the summary says how many; a stop finding
+    // reads its neighbours' zones at the end).
+    let zone_of: FxHashMap<&str, &str> = records
+        .stops
+        .iter()
+        .filter_map(|s| {
+            let z = s
+                .row
+                .get("zone_id")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())?;
+            Some((s.stop_id.as_str(), z))
+        })
+        .collect();
+    for n in all
+        .iter_mut()
+        .filter(|n| n.rule_id == STP033_RULE && n.entity_id.is_none())
+    {
+        n.details
+            .get_or_insert_with(Default::default)
+            .insert("zoned_stops".to_string(), zone_of.len().to_string());
+    }
+    // STP_014: the feed's own timezone, the likely value for a stop.
+    let agency_timezone = records
+        .agencies
+        .iter()
+        .map(|a| a.agency_timezone.trim())
+        .find(|tz| !tz.is_empty())
+        .map(str::to_string);
+    if let Some(tz) = &agency_timezone {
+        for n in all.iter_mut().filter(|n| n.rule_id == "STP_014") {
+            n.details
+                .get_or_insert_with(Default::default)
+                .insert("agency_timezone".to_string(), tz.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let idx = &records.stop_times_index;
+    // Wanted stop → its place in `ctx`; `slot_at` finds it by stop number for the stop_times rows.
+    let mut slot_of: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut slot_at: Vec<u32> = vec![u32::MAX; idx.stop_intern.len()];
+    for stop in &wanted {
+        if let Some(&i) = idx.stop_id_to_idx.get(stop.as_str()) {
+            slot_at[i as usize] = slot_of.len() as u32;
+            slot_of.insert(stop.as_str(), slot_of.len());
+        }
+    }
+    if slot_of.is_empty() {
+        return;
+    }
+    let ti = &records.trip_interns;
+    // Routes by their number in `trip_interns`.
+    let trip_route: FxHashMap<&str, u32> = records
+        .trips
+        .iter()
+        .map(|t| (t.trip_id.as_str(), t.route_idx))
+        .collect();
+    // Per wanted stop: (trips, routes → trips, example (trip, prev, next, sequence)).
+    type Example<'a> = (&'a str, &'a str, &'a str, u32);
+    type StopContext<'a> = (usize, FxHashMap<u32, usize>, Option<Example<'a>>);
+    let mut ctx: Vec<StopContext<'_>> = vec![Default::default(); slot_of.len()];
+    let mut last_trip: Vec<usize> = vec![usize::MAX; slot_of.len()];
+    for (trip_no, (trip, &(start, end))) in idx.trip_ranges.iter().enumerate() {
+        let rows = &idx.rows[start as usize..end as usize];
+        let mut route_of_trip: Option<Option<u32>> = None;
+        for (k, st) in rows.iter().enumerate() {
+            let slot = match slot_at.get(st.stop_idx as usize) {
+                Some(&slot) if slot != u32::MAX => slot as usize,
+                _ => continue,
+            };
+            // A stop repeated within one trip counts that trip once.
+            if std::mem::replace(&mut last_trip[slot], trip_no) == trip_no {
+                continue;
+            }
+            let entry = &mut ctx[slot];
+            entry.0 += 1;
+            let route =
+                *route_of_trip.get_or_insert_with(|| trip_route.get(trip.as_str()).copied());
+            if let Some(route) = route {
+                *entry.1.entry(route).or_insert(0) += 1;
+            }
+            if entry.2.is_none_or(|e| trip.as_str() < e.0) {
+                let prev = k
+                    .checked_sub(1)
+                    .map(|p| idx.stop_id_of_idx(rows[p].stop_idx))
+                    .unwrap_or("");
+                let next = rows
+                    .get(k + 1)
+                    .map(|r| idx.stop_id_of_idx(r.stop_idx))
+                    .unwrap_or("");
+                entry.2 = Some((trip.as_str(), prev, next, st.sequence));
+            }
+        }
+    }
+    let describe = |sid: &str, prefix: &str| -> Vec<(String, String)> {
+        let Some((trips, routes, example)) =
+            slot_of.get(sid).map(|&slot| &ctx[slot]).filter(|c| c.0 > 0)
+        else {
+            return Vec::new();
+        };
+        let mut out = vec![
+            (format!("{prefix}trip_count"), trips.to_string()),
+            (format!("{prefix}route_count"), routes.len().to_string()),
+        ];
+        let mut ranked: Vec<(&str, usize)> = routes
+            .iter()
+            .map(|(&r, &c)| (ti.route_ids.get(r as usize).map_or("", |id| id.as_str()), c))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let top: Vec<&str> = ranked
+            .iter()
+            .take(STOP_CONTEXT_ROUTES)
+            .map(|(r, _)| *r)
+            .filter(|r| !r.is_empty())
+            .collect();
+        if !top.is_empty() {
+            out.push((format!("{prefix}routes"), top.join(",")));
+        }
+        if let Some((trip, prev, next, seq)) = example {
+            out.push((format!("{prefix}example_trip_id"), trip.to_string()));
+            if !prev.is_empty() {
+                out.push((format!("{prefix}prev_stop_id"), prev.to_string()));
+            }
+            if !next.is_empty() {
+                out.push((format!("{prefix}next_stop_id"), next.to_string()));
+            }
+            if *seq != u32::MAX {
+                out.push((format!("{prefix}stop_sequence"), seq.to_string()));
+            }
+        }
+        out
+    };
+    let examples = |n: &gtfs_core::Notice| -> Vec<(String, String)> {
+        summary_stops(n)
+            .iter()
+            .enumerate()
+            .flat_map(|(i, sid)| {
+                let mut v = vec![(format!("example_{i}_stop_id"), sid.clone())];
+                v.extend(describe(sid, &format!("example_{i}_")));
+                v
+            })
+            .collect()
+    };
+    for n in all.iter_mut() {
+        let other: Vec<(String, String)> = other_stop(n)
+            .map(|(id, prefix)| describe(&id, prefix))
+            .unwrap_or_default();
+        let summary = STOP_CONTEXT_SUMMARIES.contains(&n.rule_id.as_str());
+        let adds: Vec<(String, String)> = if STOP_CONTEXT_RULES.contains(&n.rule_id.as_str()) {
+            match n.entity_id.as_deref() {
+                Some(id) => {
+                    let mut v: Vec<(String, String)> =
+                        describe(id, "").into_iter().chain(other).collect();
+                    if summary {
+                        v.extend(examples(n));
+                    }
+                    v
+                }
+                None => continue,
+            }
+        } else if n.rule_id == "STP_020" {
+            other
+        } else if summary {
+            examples(n)
+        } else {
+            continue;
+        };
+        if adds.is_empty() {
+            continue;
+        }
+        let d = n.details.get_or_insert_with(Default::default);
+        for (k, v) in adds {
+            d.insert(k, v);
+        }
+    }
+    // STP_033: the fare zones around the stop on its example trip.
+    for n in all
+        .iter_mut()
+        .filter(|n| n.rule_id == STP033_RULE && n.entity_id.is_some())
+    {
+        let d = n.details.get_or_insert_with(Default::default);
+        for (key, out) in [("prev_stop_id", "prev_zone"), ("next_stop_id", "next_zone")] {
+            let zone = d.get(key).and_then(|id| zone_of.get(id.as_str()).copied());
+            if let Some(zone) = zone {
+                d.insert(out.to_string(), zone.to_string());
+            }
+        }
+    }
+}
+
+/// Calendar findings whose planner card names the trips and routes running on the calendar(s).
+const CALENDAR_USAGE_RULES: [&str; 32] = [
+    "CAL_001", "CAL_002", "CAL_003", "CAL_004", "CAL_005", "CAL_006", "CAL_007", "CAL_008",
+    "CAL_009", "CAL_010", "CAL_011", "CAL_012", "CAL_013", "CAL_014", "CAL_015", "CAL_016",
+    "CAL_017", "CAL_018", "CAL_021", "CAL_023", "CAL_024", "CAL_025", "OPR_011", "OPR_012",
+    "OPR_016", "TRP_023", "TRP_026", "CLD_002", "CLD_004", "CLD_005", "CLD_006", "CLD_007",
+];
+/// ARC_033 groups (one per distinct broken value) carry their rows' record ids. Here:
+/// - trip files: the trips become `group_<i>_routes` (most rows first) and one `group_<i>_trip`
+///   for the map; the id list itself is dropped.
+/// - `group_<i>_stop` is kept only when the broken value IS that stop's name (quotes and spacing
+///   aside): the planner then fixes ONE stop name, not hundreds of rows (mdb-1151: a stop name
+///   with quotes repeated as stop_headsign on 216 rows). In stops.txt a broken stop_name names
+///   its own stop.
+///
+/// Details only: counts, texts and severities are unchanged.
+fn annotate_arc033_groups(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::FxHashMap;
+    if !all.iter().any(|n| n.rule_id == "ARC_033") {
+        return;
+    }
+    let norm = |s: &str| s.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let stop_names: FxHashMap<&str, &str> = records
+        .stops
+        .iter()
+        .filter_map(|s| s.stop_name.as_deref().map(|n| (s.stop_id.as_str(), n)))
+        .collect();
+    let ti = &records.trip_interns;
+    let route_of: FxHashMap<&str, &str> = if all.iter().any(|n| {
+        n.rule_id == "ARC_033" && matches!(n.file.as_deref(), Some("stop_times.txt" | "trips.txt" | "frequencies.txt"))
+    }) {
+        records.trips.iter().map(|t| (t.trip_id.as_str(), ti.route_id(t))).collect()
+    } else {
+        FxHashMap::default()
+    };
+    for n in all.iter_mut().filter(|n| n.rule_id == "ARC_033") {
+        let trip_file = matches!(n.file.as_deref(), Some("stop_times.txt" | "trips.txt" | "frequencies.txt"));
+        let stops_file = n.file.as_deref() == Some("stops.txt");
+        let Some(d) = n.details.as_mut() else { continue };
+        for i in 0.. {
+            let Some(value) = d.get(&format!("group_{i}_value")).cloned() else { break };
+            let ids_key = format!("group_{i}_ids");
+            let ids: Vec<String> = d
+                .get(&ids_key)
+                .map(|v| v.split(',').map(str::to_string).collect())
+                .unwrap_or_default();
+            if trip_file {
+                let mut count: FxHashMap<&str, usize> = FxHashMap::default();
+                for id in &ids {
+                    if let Some(r) = route_of.get(id.as_str()).filter(|r| !r.is_empty()) {
+                        *count.entry(r).or_default() += 1;
+                    }
+                }
+                let mut routes: Vec<(&str, usize)> = count.into_iter().collect();
+                routes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                if !routes.is_empty() {
+                    d.insert(
+                        format!("group_{i}_routes"),
+                        routes.iter().map(|(r, _)| *r).collect::<Vec<_>>().join(","),
+                    );
+                }
+                if let Some(first) = ids.first() {
+                    d.insert(format!("group_{i}_trip"), first.clone());
+                }
+                d.remove(&ids_key);
+            }
+            let field = d.get(&format!("group_{i}_field")).cloned().unwrap_or_default();
+            let stop_key = format!("group_{i}_stop");
+            if stops_file && field == "stop_name" {
+                if let Some(first) = ids.first() {
+                    d.insert(stop_key, first.clone());
+                }
+            } else if let Some(stop) = d.get(&stop_key).cloned() {
+                let same = stop_names
+                    .get(stop.as_str())
+                    .is_some_and(|name| !value.ends_with('…') && norm(name) == norm(&value));
+                if !same {
+                    d.remove(&stop_key);
+                }
+            }
+        }
+    }
+}
+
+/// Routes listed per calendar finding (most trips first).
+const CALENDAR_USAGE_ROUTES: usize = 10;
+
+/// Planner context for the calendar findings (CAL_001–CAL_025 but CAL_020/022, and the CLD calendar exceptions): which trips and routes run on the
+/// calendar(s) the finding is about — `trip_count`, `route_count`, the routes with the most trips
+/// (`route_<i>_{route_id,trips,example_trip_id}`) and one `example_trip_id` to draw on the map
+/// (a trip with stop times first, in file order). A service finding is about its own calendar;
+/// CAL_007/008/012/013/016 summaries about the calendars in `details.services`; CAL_009 about every
+/// calendar, CAL_015/OPR_016 about every calendar with trips; OPR_011/012 about their calendar; CAL_025 (a calendar row) about its own. Runs after aggregation (the summaries carry their full calendar list then) in the
+/// shared native/WASM step. Details only: counts, texts and severities are unchanged.
+fn annotate_calendar_usage(all: &mut [gtfs_core::Notice], records: &EntityRecords) {
+    use rustc_hash::FxHashMap;
+    if !all
+        .iter()
+        .any(|n| CALENDAR_USAGE_RULES.contains(&n.rule_id.as_str()))
+    {
+        return;
+    }
+    let ti = &records.trip_interns;
+    let has_times = &records.stop_times_index.trip_id_set;
+    // service → route → (trips, example trip, example has stop times); trips in file order.
+    let mut usage: FxHashMap<&str, FxHashMap<&str, (usize, &str, bool)>> = FxHashMap::default();
+    for t in &records.trips {
+        let service = ti.service_id(t);
+        if service.is_empty() {
+            continue;
+        }
+        let entry = usage
+            .entry(service)
+            .or_default()
+            .entry(ti.route_id(t))
+            .or_insert((0, "", false));
+        entry.0 += 1;
+        let timed = has_times.contains(t.trip_id.as_str());
+        if entry.1.is_empty() || (timed && !entry.2) {
+            entry.1 = t.trip_id.as_str();
+            entry.2 = timed;
+        }
+    }
+    for n in all.iter_mut() {
+        if !CALENDAR_USAGE_RULES.contains(&n.rule_id.as_str()) {
+            continue;
+        }
+        let mut services: Vec<String> = if n.rule_id == "CAL_009" {
+            records
+                .calendars
+                .iter()
+                .filter(|c| !c.service_id.is_empty())
+                .map(|c| c.service_id.clone())
+                .collect()
+        } else if n.rule_id == "CAL_015" || n.rule_id == "OPR_016" || n.rule_id == "TRP_023" {
+            // No calendar runs yet: every trip of the feed waits for the first service date.
+            usage.keys().map(|s| s.to_string()).collect()
+        } else if n.rule_id == "TRP_026" {
+            // A trip finding about its calendar: the calendar is the observed service_id.
+            n.observed_value.clone().into_iter().collect()
+        } else if n.entity_type == gtfs_core::EntityType::Service || n.rule_id == "CAL_025" {
+            // CAL_025 is a calendar row finding: its record is the calendar itself.
+            n.entity_id.clone().into_iter().collect()
+        } else {
+            n.details
+                .as_ref()
+                .and_then(|d| d.get("services"))
+                .map(|list| {
+                    list.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        services.sort_unstable();
+        services.dedup();
+        if services.is_empty() {
+            continue;
+        }
+        // Routes across the calendars: summed trips; the example comes from the first calendar
+        // (sorted) that has one, preferring a trip with stop times.
+        let mut routes: std::collections::BTreeMap<&str, (usize, &str, bool)> =
+            std::collections::BTreeMap::new();
+        for service in &services {
+            let Some(by_route) = usage.get(service.as_str()) else {
+                continue;
+            };
+            for (&route, &(trips, example, timed)) in by_route {
+                let entry = routes.entry(route).or_insert((0, "", false));
+                entry.0 += trips;
+                if entry.1.is_empty() || (timed && !entry.2) {
+                    entry.1 = example;
+                    entry.2 = timed;
+                }
+            }
+        }
+        let trip_count: usize = routes.values().map(|v| v.0).sum();
+        let mut ranked: Vec<_> = routes.into_iter().collect();
+        ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+        let details = n.details.get_or_insert_with(Default::default);
+        details.insert("trip_count", trip_count.to_string());
+        details.insert("route_count", ranked.len().to_string());
+        let example = ranked.iter().find(|(_, v)| v.2).or(ranked.first());
+        if let Some((_, (_, trip, _))) = example {
+            details.insert("example_trip_id", trip.to_string());
+        }
+        for (i, (route, (trips, trip, _))) in
+            ranked.into_iter().take(CALENDAR_USAGE_ROUTES).enumerate()
+        {
+            details.insert(format!("route_{i}_route_id"), route.to_string());
+            details.insert(format!("route_{i}_trips"), trips.to_string());
+            details.insert(format!("route_{i}_example_trip_id"), trip.to_string());
+        }
+    }
 }
 
 pub fn build_name_index(
@@ -2228,9 +3794,12 @@ pub(crate) fn build_name_index_impl(
                 continue;
             }
             let rid = ti.route_id(trip);
+            // The direction is the raw direction_id, the same value as `trip_directions`: the
+            // planner map compares the two to pick a route's shape in the trip's direction.
+            // ("Gidiş"/"Dönüş" here never matched "0"/"1", so that lookup always failed.)
             let dir = match trip.direction_id {
-                Some(0) => "Gidiş",
-                Some(1) => "Dönüş",
+                Some(0) => "0",
+                Some(1) => "1",
                 _ => "",
             };
             let key = (shape_id.to_string(), rid.to_string(), dir.to_string());
@@ -2296,6 +3865,28 @@ pub(crate) fn build_name_index_impl(
                 .collect();
             ids.dedup();
             (trip_id.to_string(), ids)
+        })
+        .collect();
+
+    // The map uses one pin per physical stop, but retains the source stop_sequence
+    // alongside it so planner popups can identify the exact position in the trip.
+    let trip_stop_sequences: BTreeMap<String, Vec<u32>> = records
+        .stop_times_index
+        .iter_trips()
+        .filter(|(trip_id, _)| keep_trip(trip_id.as_str()))
+        .map(|(trip_id, stops)| {
+            let stm_idx = &records.stop_times_index;
+            let mut ids: Vec<String> = Vec::new();
+            let mut sequences: Vec<u32> = Vec::new();
+            for stop in stops.iter().filter(|s| s.stop_idx != u32::MAX) {
+                let id = stm_idx.stop_id_of(stop).to_string();
+                if ids.last().map(String::as_str) == Some(id.as_str()) {
+                    continue;
+                }
+                ids.push(id);
+                sequences.push(stop.sequence);
+            }
+            (trip_id.to_string(), sequences)
         })
         .collect();
 
@@ -2404,6 +3995,7 @@ pub(crate) fn build_name_index_impl(
         shape_coords,
         trip_shapes,
         trip_stops,
+        trip_stop_sequences,
         shape_trips,
         route_shapes,
         route_colors,
@@ -2519,6 +4111,19 @@ mod name_index_tests {
     }
 
     #[test]
+    fn shape_direction_uses_the_same_values_as_trip_directions() {
+        let mut recs = records();
+        recs.trips[0].direction_id = Some(0);
+        recs.trips[1].direction_id = Some(1);
+        let idx = build_name_index_impl(&recs, &[], false);
+        assert_eq!(idx.shape_routes.get("SH1"), Some(&vec![["R1".to_string(), "0".to_string()]]));
+        assert_eq!(idx.shape_routes.get("SH2"), Some(&vec![["R1".to_string(), "1".to_string()]]));
+        // The map matches these against trip_directions: the values must be comparable.
+        assert_eq!(idx.trip_directions.get("T1").map(String::as_str), Some("0"));
+        assert_eq!(idx.trip_directions.get("T2").map(String::as_str), Some("1"));
+    }
+
+    #[test]
     fn small_feed_keeps_every_map_entry() {
         let recs = records();
         let idx = build_name_index_impl(&recs, &[], false);
@@ -2539,6 +4144,7 @@ mod name_index_tests {
             "trip with a notice must be drawable on the map"
         );
         assert_eq!(idx.trip_stops.get("T1").map(|v| v.len()), Some(2));
+        assert_eq!(idx.trip_stop_sequences.get("T1").map(|v| v.as_slice()), Some([1, 2].as_slice()));
         assert!(
             !idx.trip_stops.contains_key("T2"),
             "trip without a notice must be excluded to save memory"
@@ -2580,7 +4186,7 @@ mod name_index_tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         recs.shape_interns = shape_ti.clone();
         let idx = build_name_index_impl(&recs, &[notice_for("T1")], true);
         assert!(
@@ -2763,6 +4369,32 @@ mod aggregation_tests {
         let mut notice = pth007("other", id);
         notice.rule_id = "PTH_006".into();
         notice
+    }
+
+    #[test]
+    fn stop_context_counts_a_trip_once_however_often_it_calls() {
+        use crate::k2::stop_times::{StopTimeRecord, StopTimesIndex};
+        let row = |trip: &str, stop: &str, seq: u32| StopTimeRecord {
+            trip_id: trip.into(),
+            stop_id: stop.into(),
+            stop_sequence: Some(seq),
+            ..Default::default()
+        };
+        let rows =
+            [row("T1", "A", 1), row("T1", "B", 2), row("T1", "A", 3), row("T2", "B", 1), row("T2", "A", 2)];
+        let records = EntityRecords {
+            stop_times_index: StopTimesIndex::from_records(&rows),
+            ..Default::default()
+        };
+        let mut notice = pth007("A", "n1");
+        notice.rule_id = "STP_007".into();
+        let mut all = vec![notice];
+        annotate_stop_context(&mut all, &records);
+        let d = all[0].details.as_ref().unwrap();
+        let get = |key: &str| d.get(key).map(|v| v.to_string());
+        assert_eq!(get("trip_count").as_deref(), Some("2"));
+        assert_eq!(get("example_trip_id").as_deref(), Some("T1"));
+        assert_eq!((get("prev_stop_id"), get("next_stop_id").as_deref()), (None, Some("B")));
     }
 
     #[test]

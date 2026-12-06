@@ -2,7 +2,7 @@
 
 🇹🇷 [Türkçe](RULES.md) · 🇬🇧 **English** · 🇯🇵 [日本語](RULES.ja.md) · 🇫🇷 [Français](RULES.fr.md)
 
-619 rules, 38 groups. Each rule is identified by a unique ID, severity level, and class.
+657 rules, 39 groups. Each rule is identified by a unique ID, severity level, and class.
 Severity levels: **CRITICAL** (publish blocker) · **HIGH** · **MEDIUM** · **LOW** · **INFO**
 Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Quality** (GTFS Quality) · **Analytics** (GTFS Analytics)
 
@@ -46,6 +46,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | ARC_034 | Header row repeated as a data row | HIGH | Spec |
 | ARC_035 | Required file is empty | CRITICAL | Spec |
 | ARC_036 | ZIP stream header contradicts the central directory | LOW | Quality |
+| ARC_038 | Same file name more than once in the ZIP | MEDIUM | Quality |
 | ARC_037 | Non-ASCII character in an ID field | LOW | Quality |
 
 ## BKR — Booking Rules
@@ -98,6 +99,8 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | AGN_016 | agency_phone suspect/placeholder | INFO | Quality |
 | AGN_017 | Inconsistent agency_lang across agencies | LOW | Interop |
 | AGN_018 | agency_id empty in a single-agency feed | INFO | Quality |
+| AGN_019 | agency_timezone far from the stops' location | LOW | Quality |
+| AGN_020 | agency_phone contains text besides the number | LOW | Spec |
 
 ## STP — Stops
 
@@ -121,7 +124,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | STP_016 | Two stops at identical coordinates | MEDIUM | Quality |
 | STP_017 | Two stops too close together | LOW | Quality |
 | STP_018 | No stops found | CRITICAL | Spec |
-| STP_019 | stop_name too long | LOW | Quality |
+| STP_019 | stop_name too long | INFO | Quality |
 | STP_020 | Stop with no trips | MEDIUM | Analytics |
 | STP_021 | Boarding area parent is not a platform | HIGH | Quality |
 | STP_022 | stop_code missing | MEDIUM | Quality |
@@ -137,15 +140,49 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | STP_034 | stop_url matches agency URL | LOW | Quality |
 | STP_035 | stop_url matches route URL | LOW | Quality |
 | STP_036 | Station has parent_station (invalid) | LOW | Spec |
-| STP_037 | Some stops have not set wheelchair boarding | MEDIUM | Quality |
+| STP_037 | Some stops have not set wheelchair boarding | INFO | Quality |
 | STP_038 | No stops report wheelchair boarding | INFO | Quality |
 | STP_039 | stop_code is duplicated | LOW | Quality |
 | STP_040 | Stop name contains a redundant stop/station word | LOW | Quality |
 | STP_044 | platform_code contains a redundant platform/track word | LOW | Quality |
 | STP_045 | platform_code without parent_station | INFO | Quality |
+| STP_046 | Stop without parent_station right next to a station | LOW | Quality |
+| STP_047 | Two station records for the same place | LOW | Quality |
+| STP_049 | Stop timezone ignored (inherits a different station timezone) | LOW | Quality |
+| STP_050 | Stop visit allows neither boarding nor alighting | INFO | Quality |
 | STP_041 | Child stop name does not include the parent station name | LOW | Quality |
 | STP_042 | stop_url is invalid | LOW | Spec |
 | STP_043 | stop_access used in a forbidden context | MEDIUM | Spec |
+
+## CAL — Calendar
+
+| Rule | Title | Severity | Class |
+|---|---|---|---|
+| CAL_026 | Feed validity period extends beyond the service window | INFO | Quality |
+| CAL_001 | Duplicate service_id | CRITICAL | Spec |
+| CAL_002 | Calendar day field invalid value | CRITICAL | Spec |
+| CAL_003 | start_date invalid | CRITICAL | Spec |
+| CAL_004 | end_date invalid | CRITICAL | Spec |
+| CAL_005 | start_date is after end_date | CRITICAL | Interop |
+| CAL_006 | Weekly schedule has all days disabled | INFO | Quality |
+| CAL_007 | Gap in service period | INFO | Analytics |
+| CAL_008 | Service expires soon | INFO | Analytics |
+| CAL_009 | All feed services have expired | INFO | Analytics |
+| CAL_010 | Service has too few active days | MEDIUM | Analytics |
+| CAL_011 | Unused service | LOW | Quality |
+| CAL_012 | Service gap in the near future | INFO | Analytics |
+| CAL_013 | Expired service period | INFO | Analytics |
+| CAL_014 | Service dates outside feed_info validity range | INFO | Interop |
+| CAL_015 | All calendar dates in the future (no active trips today) | INFO | Analytics |
+| CAL_016 | Service extends to a very distant future date | INFO | Quality |
+| CAL_017 | Calendar has not yet started (all active dates in the future) | INFO | Analytics |
+| CAL_018 | Service has no active weekdays (all days 0, none overridden by calendar_dates) | INFO | Quality |
+| CAL_020 | Feed validity window exceeds 5 years | INFO | Quality |
+| CAL_021 | Active today but no service in the upcoming days | INFO | Analytics |
+| CAL_022 | service_id missing | CRITICAL | Spec |
+| CAL_023 | Calendar end_date far in the future (suspect) | MEDIUM | Quality |
+| CAL_024 | Calendar inactive in the next 7 days | INFO | Analytics |
+| CAL_025 | Calendar day field is empty | CRITICAL | Spec |
 
 ## RTS — Routes
 
@@ -160,7 +197,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | RTS_007 | route_text_color invalid hex color | MEDIUM | Spec |
 | RTS_008 | Route color and text color have low contrast | MEDIUM | Quality |
 | RTS_010 | route_short_name too long | LOW | Quality |
-| RTS_011 | route_long_name too long | LOW | Quality |
+| RTS_011 | route_long_name too long | INFO | Quality |
 | RTS_012 | Route with no trips | MEDIUM | Quality |
 | RTS_013 | continuous_pickup invalid | LOW | Spec |
 | RTS_016 | Route with no active service days | LOW | Quality |
@@ -206,11 +243,12 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | TRP_024 | Inconsistent route type within block | LOW | Quality |
 | TRP_025 | High proportion of trips without wheelchair accessibility information | INFO | Quality |
 | TRP_026 | Trip with empty active-date set | MEDIUM | Analytics |
-| TRP_028 | Some trips have not set wheelchair accessibility | MEDIUM | Quality |
+| TRP_028 | Some trips have not set wheelchair accessibility | INFO | Quality |
 | TRP_029 | No trips report wheelchair accessibility | INFO | Quality |
 | TRP_031 | route_id missing | CRITICAL | Spec |
 | TRP_034 | safe_duration field is not a number | MEDIUM | Spec |
 | TRP_035 | trips.txt has an empty service_id | CRITICAL | Spec |
+| TRP_036 | Duplicate trips (same day, stops and times) | LOW | Quality |
 
 ## STM — Stop Times
 
@@ -236,7 +274,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | STM_020 | Zero travel time (distance > 200m) | HIGH | Quality |
 | STM_021 | Distance between stops is zero or negative | INFO | Analytics |
 | STM_022 | timepoint invalid | MEDIUM | Spec |
-| STM_024 | shape_dist_traveled unit inconsistency | INFO | Quality |
+| STM_024 | shape_dist_traveled unit inconsistency | MEDIUM | Spec |
 | STM_025 | Short segment timing | INFO | Analytics |
 | STM_026 | Excessive distance between stops | INFO | Analytics |
 | STM_028 | Trip duration too long | HIGH | Analytics |
@@ -254,7 +292,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | STM_060 | Zone, window and pickup/drop-off overlap at once within a trip | HIGH | Spec |
 | STM_061 | Impossible speed between distant non-consecutive stops | HIGH | Interop |
 | STM_059 | booking_rule_id recommended when pickup_type/drop_off_type=2 | LOW | Quality |
-| STM_041 | stop_id and location_id/group_id cannot be used together | HIGH | Spec |
+| STM_041 | More than one of stop_id, location_id and location_group_id | HIGH | Spec |
 | STM_042 | stop_headsign contains characters unsupported by Google Transit | LOW | Interop |
 | STM_043 | Trip has extreme stop count (>200) | INFO | Analytics |
 | STM_044 | Feed stop_times exceeds 2,000,000 rows (WASM performance warning) | INFO | Analytics |
@@ -288,41 +326,12 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | LOC_003 | Feature missing required 'id' property | CRITICAL | Spec |
 | LOC_004 | Polygon ring is not closed | MEDIUM | Spec |
 | LOC_005 | FeatureCollection has no features | LOW | Quality |
-| LOC_006 | Polygon area exceeds 500km² | MEDIUM | Quality |
+| LOC_006 | Polygon area exceeds 500km² | INFO | Quality |
 | LOC_007 | Duplicate feature 'id' in FeatureCollection | MEDIUM | Spec |
-| LOC_008 | Feature 'type' member missing or not \"Feature\ | MEDIUM | Spec |
+| LOC_008 | Feature 'type' member missing or not "Feature" | MEDIUM | Spec |
 | LOC_009 | Feature 'properties' object missing | MEDIUM | Spec |
 | LOC_011 | Invalid polygon: a ring self-intersects or a hole lies outside | HIGH | Spec |
 | LOC_010 | Geometry 'coordinates' missing or not an array — the zone geometry cannot be resolved | CRITICAL | Spec |
-
-## CAL — Calendar
-
-| Rule | Title | Severity | Class |
-|---|---|---|---|
-| CAL_001 | Duplicate service_id | CRITICAL | Spec |
-| CAL_002 | Calendar day field invalid value | CRITICAL | Spec |
-| CAL_003 | start_date invalid | CRITICAL | Spec |
-| CAL_004 | end_date invalid | CRITICAL | Spec |
-| CAL_005 | start_date is after end_date | CRITICAL | Interop |
-| CAL_006 | Weekly schedule has all days disabled | INFO | Quality |
-| CAL_007 | Gap in service period | INFO | Analytics |
-| CAL_008 | Service expires soon | HIGH | Analytics |
-| CAL_009 | All feed services have expired | INFO | Analytics |
-| CAL_010 | Service has too few active days | MEDIUM | Analytics |
-| CAL_011 | Unused service | LOW | Quality |
-| CAL_012 | Service gap in the near future | INFO | Analytics |
-| CAL_013 | Expired service period | INFO | Analytics |
-| CAL_014 | Service dates outside feed_info validity range | INFO | Interop |
-| CAL_015 | All calendar dates in the future (no active trips today) | INFO | Analytics |
-| CAL_016 | Service extends to a very distant future date | INFO | Quality |
-| CAL_017 | Calendar has not yet started (all active dates in the future) | INFO | Analytics |
-| CAL_018 | Service has no active weekdays (all days 0, none overridden by calendar_dates) | INFO | Quality |
-| CAL_020 | Feed validity window exceeds 5 years | LOW | Quality |
-| CAL_021 | Active today but no service in the upcoming days | INFO | Analytics |
-| CAL_022 | service_id missing | CRITICAL | Spec |
-| CAL_023 | Calendar end_date far in the future (suspect) | MEDIUM | Quality |
-| CAL_024 | Calendar inactive in the next 7 days | INFO | Analytics |
-| CAL_025 | Calendar day field is empty | CRITICAL | Spec |
 
 ## CLD — Calendar Dates
 
@@ -332,7 +341,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | CLD_002 | date invalid format | CRITICAL | Spec |
 | CLD_003 | exception_type missing or invalid | CRITICAL | Spec |
 | CLD_004 | Calendar-dates-only service has no active dates | HIGH | Quality |
-| CLD_005 | Date out of range | CRITICAL | Quality |
+| CLD_005 | Date out of range | INFO | Quality |
 | CLD_006 | Too many exception days | INFO | Analytics |
 | CLD_007 | Excessive calendar exceptions | INFO | Analytics |
 
@@ -400,9 +409,9 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | TRF_010 | Transfer time too long | MEDIUM | Analytics |
 | TRF_011 | Transfer defined but distance is far | INFO | Quality |
 | TRF_012 | Duplicate transfer record | CRITICAL | Spec |
-| TRF_013 | Transfer type inconsistent with context | CRITICAL | Quality |
+| TRF_013 | Transfer type inconsistent with context | CRITICAL | Spec |
 | TRF_014 | No trip for in-seat transfer | HIGH | Spec |
-| TRF_015 | in-seat transfer invalid | HIGH | Quality |
+| TRF_015 | in-seat transfer invalid | HIGH | Spec |
 | TRF_016 | Transfer condition conflicting | CRITICAL | Spec |
 | TRF_017 | Trip transfer on wrong route | HIGH | Spec |
 | TRF_018 | Trip transfer references the same trip | MEDIUM | Quality |
@@ -575,7 +584,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | PTH_011 | Pathway forms a loop | HIGH | Quality |
 | PTH_012 | No accessible pathway to station | HIGH | Spec |
 | PTH_013 | Accessible pathway analysis | INFO | Analytics |
-| PTH_014 | Pathway crosses station boundary | CRITICAL | Quality |
+| PTH_014 | Pathway crosses station boundary | MEDIUM | Quality |
 | PTH_015 | Pathway leads to an unreachable stop | MEDIUM | Analytics |
 | PTH_016 | Exit defined as bidirectional | HIGH | Spec |
 | PTH_017 | max_slope is not a number | MEDIUM | Spec |
@@ -629,7 +638,7 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | FIN_017 | Feed expires in the very distant future | INFO | Quality |
 | FIN_018 | Both feed_contact_email and feed_contact_url missing | LOW | Quality |
 | FIN_019 | Feed validity expires within 7 days | LOW | Quality |
-| FIN_020 | Feed validity window shorter than 7 days | MEDIUM | Quality |
+| FIN_020 | Feed validity window shorter than 7 days | INFO | Quality |
 
 ## TRN — Translations
 
@@ -651,6 +660,20 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | TRN_017 | stop_times translation missing record_sub_id — the row is ambiguous | MEDIUM | Spec |
 | TRN_015 | record_id and field_value are both empty | HIGH | Spec |
 | TRN_016 | field_value matches no record — the translation is never applied | MEDIUM | Spec |
+
+## LIC — Licensing
+
+| Rule | Title | Severity | Class |
+|---|---|---|---|
+| LIC_001 | License value missing | CRITICAL | Spec |
+| LIC_002 | Two license values supplied | CRITICAL | Spec |
+| LIC_003 | Unknown licensed table | MEDIUM | Interop |
+| LIC_004 | Duplicate licensed table | CRITICAL | Spec |
+| LIC_005 | Licensed table absent | INFO | Quality |
+| LIC_006 | Feed license missing | INFO | Quality |
+| LIC_007 | SPDX license identifier not listed | INFO | Quality |
+| LIC_008 | Licensed table spelling conflicts | CRITICAL | Interop |
+| LIC_009 | Custom license URL invalid | CRITICAL | Spec |
 
 ## ATR — Attributions
 
@@ -816,3 +839,23 @@ Classes: **Spec** (GTFS Validity) · **Interop** (GTFS Interoperability) · **Qu
 | JPN_031 | GTFS-JP: zone_id missing at a stop served by zone-based fares | HIGH | Interop |
 | JPN_032 | GTFS-JP V3: agency_id is not in Corporate Number format | MEDIUM | Interop |
 | JPN_033 | GTFS-JP: reserved jp namespace used by a custom file or field | MEDIUM | Interop |
+| JPN_034 | GTFS-JP: weekday service runs on national holidays | LOW | Quality |
+| JPN_035 | GTFS-JP: jp_trip_desc_symbol without jp_trip_desc | LOW | Quality |
+| JPN_036 | GTFS-JP: one stop name with different kana readings | LOW | Quality |
+| JPN_037 | GTFS-JP: English stop name translated instead of romanized | LOW | Quality |
+| JPN_038 | GTFS-JP: 法人番号 check digit is wrong | LOW | Quality |
+| JPN_039 | GTFS-JP: stop coordinates outside Japan | LOW | Quality |
+| JPN_040 | GTFS-JP v4: recommended field missing | INFO | Quality |
+| JPN_041 | GTFS-JP: half-width katakana in kana reading | INFO | Quality |
+| JPN_042 | GTFS-JP v4: field not needed in Japan is filled | INFO | Quality |
+| JPN_043 | GTFS-JP: feed contains GTFS-Flex files | INFO | Quality |
+| JPN_044 | GTFS-JP v4: feed_version has no date | INFO | Quality |
+| JPN_045 | GTFS-JP: phone number without hyphens | INFO | Quality |
+| JPN_046 | GTFS-JP: full-width characters in platform_code | INFO | Quality |
+| JPN_047 | GTFS-JP: platform number in stop name | LOW | Quality |
+| JPN_048 | GTFS-JP v4: English translation missing | INFO | Quality |
+| JPN_049 | GTFS-JP: kanji, digits or Latin letters in kana reading | LOW | Quality |
+| JPN_050 | GTFS-JP: phone number with text or full-width characters | LOW | Quality |
+| JPN_051 | GTFS-JP: URL with unencoded non-ASCII characters | LOW | Quality |
+| JPN_052 | GTFS-JP: route_color and route_text_color not set together | LOW | Quality |
+| JPN_053 | GTFS-JP: dash instead of long vowel mark in kana reading | INFO | Quality |

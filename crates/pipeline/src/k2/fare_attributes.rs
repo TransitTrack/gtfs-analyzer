@@ -3,7 +3,7 @@ use gtfs_core::EntityType;
 use super::common::{
     amount_has_iso4217_decimals, build_row_map, get_raw_field, get_trimmed_field,
     iso4217_minor_unit, make_k2_notice, parse_f64, parse_u32, validate_enum,
-    whitespace_only_parser_failure, RowMap,
+    whitespace_only_parser_failure, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 use crate::WhitespaceSuppressions;
@@ -71,11 +71,12 @@ fn validate_fare_attributes_inner(
     // FAR_013: ONE summary per file — one feed produced 1.1M rows in the measurement.
     let mut iso_bad: u64 = 0;
     let mut iso_first: Option<(u64, String, String)> = None;
-    let columns: Arc<[String]> = file.headers.clone().into();
+    let columns = shared_columns(&file.headers);
 
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let fare_id = get_raw_field(&row_map, "fare_id").unwrap_or("").to_string();
         // FAR_012: fare_id required (if the column is absent, ARC_025 takes over → skip)
         if get_raw_field(&row_map, "fare_id").map(str::trim) == Some("") {
@@ -90,8 +91,8 @@ fn validate_fare_attributes_inner(
                 Some("fare_id"),
                 Some(String::new()),
                 None,
-                "fare_id zorunludur.".to_string(),
-                "Her ücret tanımına benzersiz bir fare_id verin.",
+                "fare_id is required.".to_string(),
+                "Give every fare a unique fare_id.",
             ));
         }
         let entity_id = (!fare_id.is_empty()).then_some(fare_id.clone());
@@ -121,9 +122,9 @@ fn validate_fare_attributes_inner(
                         Some(line),
                         Some("price"),
                         Some(String::new()),
-                        Some("sayısal değer".to_string()),
-                        "price zorunludur ve boş bırakılamaz.".to_string(),
-                        "price alanına geçerli bir sayısal değer girin.",
+                        Some("numeric value".to_string()),
+                        "price is required and cannot be empty.".to_string(),
+                        "Enter a valid numeric value in price.",
                     ));
                 }
                 if let Some(v) = value {
@@ -139,8 +140,8 @@ fn validate_fare_attributes_inner(
                             Some("price"),
                             Some(v.to_string()),
                             Some(">= 0".to_string()),
-                            "price negatif olamaz.".to_string(),
-                            "price alanını sıfır veya pozitif bir değere ayarlayın.",
+                            "price cannot be negative.".to_string(),
+                            "Set price to zero or a positive value.",
                         ));
                     }
                 }
@@ -165,7 +166,7 @@ fn validate_fare_attributes_inner(
                         observed.map(str::to_string),
                         None,
                         err,
-                        "price için geçerli bir sayısal değer girin.",
+                        "Enter a valid numeric value for price.",
                     ));
                 }
                 None
@@ -193,9 +194,9 @@ fn validate_fare_attributes_inner(
                         Some(v.to_string()),
                         Some("-1 or >= 0".to_string()),
                         format!(
-                            "ic_price '{v}' geçersiz: -1 veya sıfır/pozitif (>= 0) bir değer olmalıdır."
+                            "ic_price '{v}' is invalid: it must be -1 or zero/positive (>= 0)."
                         ),
-                        "ic_price değerini -1 (bilinmiyor) veya sıfır ya da pozitif bir sayı olarak ayarlayın.",
+                        "Set ic_price to -1 (unknown) or a zero-or-positive number.",
                     ));
                 }
                 Err(_) => {
@@ -210,8 +211,8 @@ fn validate_fare_attributes_inner(
                         Some("ic_price"),
                         Some(ic_price_raw.to_string()),
                         Some("-1 or >= 0".to_string()),
-                        format!("ic_price '{ic_price_raw}' sayısal değil."),
-                        "ic_price değerini -1 (bilinmiyor) veya sıfır ya da pozitif bir sayı olarak ayarlayın.",
+                        format!("ic_price '{ic_price_raw}' is not numeric."),
+                        "Set ic_price to -1 (unknown) or a zero-or-positive number.",
                     ));
                 }
             }
@@ -234,8 +235,8 @@ fn validate_fare_attributes_inner(
                 Some("currency_type"),
                 Some(currency_type.clone()),
                 Some("ISO 4217".to_string()),
-                "currency_type geçerli bir ISO 4217 kodu değil.".to_string(),
-                "3 harfli büyük harf ISO 4217 para birimi kodu kullanın (örn. TRY, EUR).",
+                "currency_type is not a valid ISO 4217 code.".to_string(),
+                "Use a 3-letter uppercase ISO 4217 currency code (e.g., TRY, EUR).",
             ));
         }
 
@@ -265,8 +266,8 @@ fn validate_fare_attributes_inner(
                 Some("payment_method"),
                 Some(String::new()),
                 None,
-                "payment_method zorunludur.".to_string(),
-                "payment_method değerini 0 (peşin) veya 1 (önceden) olarak girin.",
+                "payment_method is required.".to_string(),
+                "Set payment_method to 0 (on board) or 1 (before boarding).",
             ));
         }
         let transfers = parse_enum_u32(
@@ -291,12 +292,26 @@ fn validate_fare_attributes_inner(
                     &file.name, Some(line), Some("transfer_duration"),
                     get_trimmed_field(&row_map, "transfer_duration").map(str::to_string),
                     Some(">= 0".to_string()), err,
-                    "transfer_duration değerini negatif olmayan bir tam sayıya ayarlayın veya boş bırakın.",
+                    "Set transfer_duration to a positive integer or leave it empty.",
                 ));
                 None
             }
         };
 
+        // Planner context: the fare's price and currency as written, so a card can name the fare.
+        // GGL_002 is raised in this loop too; another group's finding is left untouched, and a
+        // whitespace derivative (suppressed later) gets no details map.
+        for finding in notices[first_notice..]
+            .iter_mut()
+            .filter(|n| n.rule_id.starts_with("FAR_") && !n.whitespace_derived)
+        {
+            let details = finding.details.get_or_insert_with(Default::default);
+            for key in ["price", "currency_type"] {
+                if let Some(value) = get_trimmed_field(&row_map, key).filter(|v| !v.is_empty()) {
+                    details.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
         records.push(FareAttributeRecord {
             fare_id,
             price,
@@ -318,19 +333,29 @@ fn validate_fare_attributes_inner(
     if let Some((line, amount, currency)) = iso_first {
         // ⚠️ `None` = the code is not in the table or its decimal places are undefined;
         // the message must say this instead of inventing a "2 places" expectation.
-        let want = iso4217_minor_unit(&currency)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "tanımsız".to_string());
+        let minor_unit = iso4217_minor_unit(&currency);
+        let want_value = minor_unit.map_or_else(|| "undefined".to_string(), |u| u.to_string());
+        // An undefined minor unit is its own sentence, so the Turkish dictionary can say "tanımsız".
+        let want = minor_unit.map_or_else(
+            || "decimal places undefined".to_string(),
+            |u| format!("{u} decimal places expected"),
+        );
         notices.push(make_k2_notice(
             &mut counter, "FAR_013", EntityType::File, None, None,
             &file.name, Some(line), Some("price"),
-            Some(format!("{iso_bad} rows")), Some(format!("{want} decimal places")),
+            Some(format!("{iso_bad} rows")), Some(format!("{want_value} decimal places")),
             format!(
-                "fare_attributes.txt dosyasında {iso_bad} tutar, para biriminin ISO 4217 ondalık basamak \
-                 sayısını taşımıyor (ör. satır {line}: {currency} {amount} — {want} basamak beklenir)."
+                "fare_attributes.txt has {iso_bad} amounts without the ISO 4217 decimal places of their currency \
+                 (e.g. line {line}: amount {amount} in {currency} — {want})."
             ),
-            "Tutarları para biriminin ondalık basamak sayısıyla yazın (ör. EUR için 0.90, JPY için 150).",
+            "Write amounts with the decimal places of their currency (for example 0.90 for EUR, 150 for JPY).",
         ));
+        // Planner context: the first amount and currency as written.
+        if let Some(last) = notices.last_mut() {
+            let d = last.details.get_or_insert_with(Default::default);
+            d.insert("example_amount".to_string(), amount.to_string());
+            d.insert("example_currency".to_string(), currency.to_string());
+        }
     }
 
     (records, notices, whitespace_suppressions)
@@ -367,8 +392,8 @@ fn parse_enum_u32(
                         Some(field),
                         Some(v.to_string()),
                         None,
-                        format!("{field} alanı geçerli bir enum değeri değil."),
-                        "Alanı geçerli bir spec enum değerine ayarlayın.",
+                        format!("{field} is not a valid enum value."),
+                        "Set the field to a valid spec enum value.",
                     ));
                 }
             }
@@ -393,7 +418,7 @@ fn parse_enum_u32(
                     observed.map(str::to_string),
                     None,
                     err,
-                    "Alanı geçerli bir spec enum değerine ayarlayın.",
+                    "Set the field to a valid spec enum value.",
                 ));
             }
             None
@@ -422,6 +447,28 @@ mod tests {
     }
 
     #[test]
+    fn fare_findings_carry_the_fares_price_and_currency() {
+        let file = make_file(
+            &[
+                "fare_id",
+                "price",
+                "currency_type",
+                "payment_method",
+                "transfers",
+            ],
+            vec![vec!["F1", "2.50", "EUR", "7", ""]],
+        );
+        let (_, notices) = validate_fare_attributes(&file);
+        let d = notices
+            .iter()
+            .find(|n| n.rule_id == "FAR_004")
+            .and_then(|n| n.details.as_ref())
+            .expect("FAR_004 details");
+        assert_eq!(d.get("price").map(String::as_str), Some("2.50"));
+        assert_eq!(d.get("currency_type").map(String::as_str), Some("EUR"));
+    }
+
+    #[test]
     fn raw_field_matches_the_former_row_map() {
         // The same three rules as the old `RowMap` (build_row_map): None if the column is absent,
         // "" if the row is short, and the last column for a duplicate header. JPN_006 and TRN_016
@@ -432,11 +479,11 @@ mod tests {
         );
         let (records, _) = validate_fare_attributes(&file);
         for (record, row) in records.iter().zip(&file.rows) {
-            let map = build_row_map(&file.headers, row);
+            let map = build_row_map(&shared_columns(&file.headers), row);
             for field in ["fare_id", "price", "currency_type", "transfers"] {
                 assert_eq!(
                     record.raw_field(field),
-                    map.get(field).map(String::as_str),
+                    map.get(field),
                     "{field}"
                 );
             }

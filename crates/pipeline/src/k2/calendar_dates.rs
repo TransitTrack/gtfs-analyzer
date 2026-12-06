@@ -5,7 +5,7 @@ use gtfs_core::EntityType;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
-use super::common::{get_col, get_col_raw, make_k2_notice};
+use super::common::{get_col, get_col_raw, make_k2_notice, ParseError};
 use super::stop_times::{next_csv_record, ZipCsvReader};
 use crate::k1_parse::RawFile;
 
@@ -61,26 +61,26 @@ impl Cols {
     }
 }
 
-fn parse_date_raw(raw: &str) -> Result<Option<(u32, u32, u32)>, String> {
+fn parse_date_raw(raw: &str) -> Result<Option<(u32, u32, u32)>, ParseError> {
     if raw.is_empty() {
         return Ok(None);
     }
     if raw.len() != 8 {
-        return Err(format!("'{raw}' YYYYMMDD formatında değil."));
+        return Err(ParseError::plain(format!("'{raw}' is not in YYYYMMDD format.")));
     }
     let year = raw[0..4]
         .parse::<u32>()
-        .map_err(|_| format!("'{raw}' geçersiz yıl."))?;
+        .map_err(|_| ParseError::plain(format!("'{raw}' has an invalid year.")))?;
     let month = raw[4..6]
         .parse::<u32>()
-        .map_err(|_| format!("'{raw}' geçersiz ay."))?;
+        .map_err(|_| ParseError::plain(format!("'{raw}' has an invalid month.")))?;
     let day = raw[6..8]
         .parse::<u32>()
-        .map_err(|_| format!("'{raw}' geçersiz gün."))?;
+        .map_err(|_| ParseError::plain(format!("'{raw}' has an invalid day.")))?;
     // ⚠️ SHARED helper (issue #82): this used to check `month ≤ 12, day ≤ 31` and let `20260231`
     // through. The streaming and non-streaming paths must make the SAME decision.
     if !super::common::is_valid_calendar_date(year, month, day) {
-        return Err(format!("'{raw}' takvimde olmayan tarih."));
+        return Err(ParseError::plain(format!("'{raw}' takvimde olmayan tarih.")));
     }
     Ok(Some((year, month, day)))
 }
@@ -116,7 +116,6 @@ pub fn validate_calendar_dates_with_limits(
     let mut arc021_fired = false;
     let mut arc030_fired = false;
 
-    let header_count = file.headers.len();
     let mut process = |row: &[Cow<'_, str>], line: u64| {
         // ARC_012: the row's field count does not match the header. This is the same mechanism
         // described by the `ARC_034` comment below — because the file is streamed in K1, it never
@@ -124,8 +123,8 @@ pub fn validate_calendar_dates_with_limits(
         // `shapes.rs` had moved it, but `trips.rs` had not (found in corpus run 17; evidence:
         // `mdb-2013`'s trips.txt, where all 15,170 malformed rows were silent).
         // ⚠️ The rule is Critical·Spec, so it is visible to the R1 publication gate.
-        if let Some((msg, tip, observed, is_info)) =
-            crate::k1_parse::arc012_check(&file.name, line, row.len(), header_count)
+        if let Some((msg, tip, observed, is_info, cause)) =
+            crate::k1_parse::arc012_check(&file.name, line, row, &file.headers)
         {
             let mut n = make_k2_notice(
                 &mut counter,
@@ -141,6 +140,7 @@ pub fn validate_calendar_dates_with_limits(
                 msg,
                 tip,
             );
+            n.details = cause;
             if is_info {
                 n.severity = gtfs_core::Severity::Bilgi;
             }
@@ -153,8 +153,8 @@ pub fn validate_calendar_dates_with_limits(
             notices.push(make_k2_notice(
                 &mut counter, "ARC_034", EntityType::File, Some(file.name.clone()),
                 None, &file.name, Some(line), None, None, None,
-                format!("'{}' {line}. satırı başlık satırının tekrarı — veri olarak okunuyor.", file.name),
-                "Dosyanın ortasındaki tekrar eden başlık satırını kaldırın; genellikle iki dosyanın uç uca eklenmesinden doğar.",
+                format!("'{}' line {line} repeats the header row — it is read as data.", file.name),
+                "Remove the repeated header row in the middle of the file; it usually comes from two files being concatenated.",
             ));
             return;
         }
@@ -173,8 +173,8 @@ pub fn validate_calendar_dates_with_limits(
                 None,
                 None,
                 None,
-                format!("'{}' {line}. satırı tamamen boş.", file.name),
-                "Boş satırları kaldırın.",
+                format!("'{}' line {line} is completely empty.", file.name),
+                "Remove empty rows from the file.",
             ));
             return;
         }
@@ -182,7 +182,7 @@ pub fn validate_calendar_dates_with_limits(
         if !arc021_fired {
             if let Some(cp) = crate::k1_parse::arc021_bad_char(row.iter().map(|v| v.as_ref())) {
                 arc021_fired = true;
-                notices.push(make_k2_notice(
+                let mut arc021 = make_k2_notice(
                     &mut counter,
                     "ARC_021",
                     EntityType::File,
@@ -195,7 +195,9 @@ pub fn validate_calendar_dates_with_limits(
                     None,
                     crate::k1_parse::arc021_message(&file.name, cp),
                     crate::k1_parse::ARC021_REMEDIATION,
-                ));
+                );
+                crate::k1_parse::add_arc021_context(&mut arc021, &file.headers, row.iter().map(|v| v.as_ref()));
+                notices.push(arc021);
             }
         }
         // ARC_030: tab/newline in a field value — once per file
@@ -203,7 +205,7 @@ pub fn validate_calendar_dates_with_limits(
             if let Some(cp) = crate::k1_parse::arc030_bad_whitespace(row.iter().map(|v| v.as_ref()))
             {
                 arc030_fired = true;
-                notices.push(make_k2_notice(
+                let mut arc030 = make_k2_notice(
                     &mut counter,
                     "ARC_030",
                     EntityType::File,
@@ -216,7 +218,9 @@ pub fn validate_calendar_dates_with_limits(
                     None,
                     crate::k1_parse::arc030_message(&file.name, cp),
                     crate::k1_parse::ARC030_REMEDIATION,
-                ));
+                );
+                crate::k1_parse::add_arc030_context(&mut arc030, &file.headers, row.iter().map(|v| v.as_ref()));
+                notices.push(arc030);
             }
         }
         index.raw_row_count += 1;
@@ -249,9 +253,19 @@ pub fn validate_calendar_dates_with_limits(
                 Some("service_id"),
                 Some(String::new()),
                 None,
-                "service_id zorunludur.".to_string(),
-                "service_id alanını doldurun.",
+                "service_id is required.".to_string(),
+                "Fill in the service_id field.",
             ));
+            // Planner context: a row without a calendar is found by its date and kind.
+            if let Some(finding) = notices.last_mut() {
+                let details = finding.details.get_or_insert_with(Default::default);
+                for (key, col) in [("date", cols.date), ("exception_type", cols.exception_type)] {
+                    let value = get_col(row, col).trim();
+                    if !value.is_empty() {
+                        details.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
         }
 
         // CLD_002: date required + valid YYYYMMDD
@@ -270,8 +284,8 @@ pub fn validate_calendar_dates_with_limits(
                         Some("date"),
                         Some(String::new()),
                         Some("YYYYMMDD".to_string()),
-                        "date zorunludur.".to_string(),
-                        "YYYYMMDD formatında tarihi girin.",
+                        "date is required.".to_string(),
+                        "Enter the date in YYYYMMDD format.",
                     ));
                 }
                 // CLD_005: date outside 2000–2099
@@ -289,11 +303,10 @@ pub fn validate_calendar_dates_with_limits(
                             Some(format!("{year}-{month:02}-{day:02}")),
                             Some("2000–2099".to_string()),
                             format!(
-                                "service_id '{}' için tarih {year}-{month:02}-{day:02} \
-                                 makul yıl aralığı dışında.",
+                                "Date {year}-{month:02}-{day:02} of service_id '{}' is outside the plausible year range.",
                                 service_id
                             ),
-                            "GTFS tarihleri 2000–2099 yılları arasında olmalıdır.",
+                            "GTFS dates must be between 2000 and 2099.",
                         ));
                     }
                 }
@@ -312,7 +325,7 @@ pub fn validate_calendar_dates_with_limits(
                     Some(date_raw.to_string()),
                     Some("YYYYMMDD".to_string()),
                     err,
-                    "YYYYMMDD formatında tarihi girin.",
+                    "Enter the date in YYYYMMDD format.",
                 ));
                 None
             }
@@ -334,8 +347,8 @@ pub fn validate_calendar_dates_with_limits(
                         Some("exception_type"),
                         Some(String::new()),
                         Some("1 or 2".to_string()),
-                        "exception_type zorunludur.".to_string(),
-                        "exception_type değerini 1 (eklendi) veya 2 (kaldırıldı) olarak ayarlayın.",
+                        "exception_type is required.".to_string(),
+                        "Set exception_type to 1 (added) or 2 (removed).",
                     ));
                 }
                 None
@@ -347,9 +360,8 @@ pub fn validate_calendar_dates_with_limits(
                         &mut counter, "CLD_003", EntityType::Service, entity_id.clone(),
                         None, &file.name, Some(line), Some("exception_type"),
                         Some(val.to_string()), Some("1 or 2".to_string()),
-                        "exception_type 1 veya 2 olmalıdır.".to_string(),
-                        "exception_type değerini 1 (hizmet eklendi) veya 2 (hizmet kaldırıldı) \
-                         olarak ayarlayın.",
+                        "exception_type must be 1 or 2.".to_string(),
+                        "Set exception_type to 1 (service added) or 2 (service removed).",
                     ));
                         Some(val)
                     }
@@ -358,9 +370,8 @@ pub fn validate_calendar_dates_with_limits(
                         &mut counter, "CLD_003", EntityType::Service, entity_id.clone(),
                         None, &file.name, Some(line), Some("exception_type"),
                         Some(et_raw.to_string()), Some("1 or 2".to_string()),
-                        format!("exception_type '{et_raw}' geçersiz; 1 veya 2 olmalıdır."),
-                        "exception_type değerini 1 (hizmet eklendi) veya 2 (hizmet kaldırıldı) \
-                         olarak ayarlayın.",
+                        format!("exception_type '{et_raw}' is invalid; it must be 1 or 2."),
+                        "Set exception_type to 1 (service added) or 2 (service removed).",
                     ));
                         None
                     }
@@ -420,8 +431,8 @@ pub fn validate_calendar_dates_with_limits(
                     None,
                     None,
                     None,
-                    format!("'{}' ZIP yeniden açılamadı: {e}.", file.name),
-                    "ZIP arşivini kontrol edin.",
+                    format!("'{}' ZIP could not be reopened: {e}.", file.name),
+                    "Check the ZIP archive.",
                 ));
             }
             Ok(mut archive) => {
@@ -438,8 +449,8 @@ pub fn validate_calendar_dates_with_limits(
                             None,
                             None,
                             None,
-                            format!("'{}' ZIP girdisi bulunamadı: {e}.", file.name),
-                            "ZIP arşivini kontrol edin.",
+                            format!("'{}' ZIP entry not found: {e}.", file.name),
+                            "Check the ZIP archive.",
                         ));
                     }
                     Ok(entry) => {
@@ -447,8 +458,13 @@ pub fn validate_calendar_dates_with_limits(
                             .as_ref()
                             .map(|budget| budget.limit())
                             .unwrap_or(super::stop_times::stream_byte_limit(max_data_rows));
-                        let mut csv_reader =
-                            ZipCsvReader::with_limits(entry, stream_limit, max_data_rows);
+                        let compressed_size = entry.compressed_size();
+                        let mut guard_total = 0u64;
+                        let mut csv_reader = ZipCsvReader::with_limits(
+                            super::stop_times::guard_entry(entry, compressed_size, &mut guard_total),
+                            stream_limit,
+                            max_data_rows,
+                        );
                         let mut raw_fields: Vec<Vec<u8>> = Vec::with_capacity(4);
                         let mut zip_line: u64 = 2;
                         let mut header_skipped = false;
@@ -470,14 +486,21 @@ pub fn validate_calendar_dates_with_limits(
                             let cow_row: Vec<Cow<'_, str>> =
                                 strings.iter().map(|s| Cow::Borrowed(s.as_str())).collect();
                             zip_unclosed |= csv_reader.unclosed;
-                            if let Some((k, ex)) = csv_reader.rfc.take() {
-                                rfc_acc.observe(zip_line, k, &ex);
+                            if let Some((k, ex, col)) = csv_reader.rfc.take() {
+                                rfc_acc.observe(zip_line, k, &ex, col);
+                                rfc_acc.attach_row(zip_line, &cow_row, &file.headers, &file.name);
                             }
                             process(&cow_row, zip_line);
                             zip_line += 1;
                         }
                         let bytes_read = csv_reader.bytes_read();
                         if let Some(budget) = stream_budget.as_mut() {
+                            if csv_reader.incomplete() {
+                                budget.mark_incomplete(&file.name);
+                            }
+                            if let Some(record) = csv_reader.first_invalid_utf8() {
+                                budget.mark_invalid_utf8(&file.name, record);
+                            }
                             budget.consume(bytes_read);
                         }
                         if csv_reader.truncated() {
@@ -503,8 +526,9 @@ pub fn validate_calendar_dates_with_limits(
                 header_skipped = true;
                 continue;
             }
-            if let Some((k, ex)) = scan.rfc.take() {
-                rfc_acc.observe((data_idx + 2) as u64, k, &ex);
+            if let Some((k, ex, col)) = scan.rfc.take() {
+                rfc_acc.observe((data_idx + 2) as u64, k, &ex, col);
+                rfc_acc.attach_row((data_idx + 2) as u64, &buf, &file.headers, &file.name);
             }
             process(&buf, (data_idx + 2) as u64);
             data_idx += 1;
@@ -531,8 +555,8 @@ pub fn validate_calendar_dates_with_limits(
                 Some("service_id"),
                 Some(count.to_string()),
                 Some("≤ 60".to_string()),
-                format!("'{sid}' servisinin {count} istisna günü var; bu çok fazla olabilir."),
-                "Çok sayıda istisna yerine calendar.txt'te normal servis periyodu tanımlayın.",
+                format!("Service '{sid}' has {count} exception days; this may be too many."),
+                "Define a regular service period in calendar.txt instead of using many exceptions.",
             ));
         }
     }
@@ -550,7 +574,7 @@ pub fn validate_calendar_dates_with_limits(
     // ARC_032: HTML marker — ONE summary per FILE (same as K1). It did not run on streamed files
     // until 2026-10-13 (trip_headsign/stop_headsign were not checked).
     if let Some((observed, msg, cols)) = arc032.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_032",
             EntityType::File,
@@ -563,12 +587,14 @@ pub fn validate_calendar_dates_with_limits(
             None,
             msg,
             crate::k1_parse::ARC032_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc032.details());
+        notices.push(summary);
     }
 
     // ARC_037: non-ASCII character in an ID field — ONE summary per FILE (same as K1).
     if let Some((observed, msg, cols)) = arc037.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_037",
             EntityType::File,
@@ -581,7 +607,9 @@ pub fn validate_calendar_dates_with_limits(
             None,
             msg,
             crate::k1_parse::ARC037_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc037.details());
+        notices.push(summary);
     }
     if let Some((observed, msg, cols)) = dq016.summary(&file.name) {
         let mut n = make_k2_notice(
@@ -611,7 +639,7 @@ pub fn validate_calendar_dates_with_limits(
     }
 
     // ARC_033: ONE summary per FILE (no duplicate check — lesson from #75).
-    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &mut counter) {
+    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &file.headers, &mut counter) {
         notices.push(n);
     }
 

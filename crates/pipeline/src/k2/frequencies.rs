@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_gtfs_time, parse_u32,
-    validate_enum, RowMap,
+    validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -17,14 +17,34 @@ pub struct FrequencyRecord {
     pub line: u64,
 }
 
+/// Planner context on every frequency finding: the period and headway as written on its row
+/// (the engine gave them only in its Turkish message, if at all). Only `details` keys are added.
+pub(crate) fn add_frequency_row_context(findings: &mut [gtfs_core::Notice], row: &RowMap) {
+    for finding in findings {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for key in ["start_time", "end_time", "headway_secs", "exact_times"] {
+            if let Some(value) = get_trimmed_field(row, key).filter(|v| !v.is_empty()) {
+                details.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+}
+
+/// Seconds since midnight as GTFS `HH:MM:SS` (hours may exceed 24).
+pub(crate) fn hms(secs: u32) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
 pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
     let mut counter = 0u32;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
 
         let trip_id = get_raw_field(&row_map, "trip_id").unwrap_or("").to_string();
         let entity_id = (!trip_id.is_empty()).then_some(trip_id.clone());
@@ -42,8 +62,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                 Some("trip_id"),
                 Some(String::new()),
                 None,
-                "trip_id zorunludur.".to_string(),
-                "trip_id alanını doldurun.",
+                "trip_id is required.".to_string(),
+                "Fill in trip_id.",
             ));
         }
 
@@ -62,8 +82,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                         Some("start_time"),
                         Some(String::new()),
                         Some("HH:MM:SS".to_string()),
-                        "start_time zorunludur.".to_string(),
-                        "HH:MM:SS formatında start_time girin.",
+                        "start_time is required.".to_string(),
+                        "Enter start_time in HH:MM:SS format.",
                     ));
                 }
                 v
@@ -81,7 +101,7 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     get_trimmed_field(&row_map, "start_time").map(str::to_string),
                     Some("HH:MM:SS".to_string()),
                     err,
-                    "HH:MM:SS formatında start_time girin.",
+                    "Enter start_time in HH:MM:SS format.",
                 ));
                 None
             }
@@ -102,8 +122,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                         Some("end_time"),
                         Some(String::new()),
                         Some("HH:MM:SS".to_string()),
-                        "end_time zorunludur.".to_string(),
-                        "HH:MM:SS formatında end_time girin.",
+                        "end_time is required.".to_string(),
+                        "Enter end_time in HH:MM:SS format.",
                     ));
                 }
                 v
@@ -121,7 +141,7 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     get_trimmed_field(&row_map, "end_time").map(str::to_string),
                     Some("HH:MM:SS".to_string()),
                     err,
-                    "HH:MM:SS formatında end_time girin.",
+                    "Enter end_time in HH:MM:SS format.",
                 ));
                 None
             }
@@ -145,8 +165,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                                 Some("headway_secs"),
                                 Some(String::new()),
                                 Some("> 0".to_string()),
-                                "headway_secs zorunludur.".to_string(),
-                                "headway_secs pozitif bir tam sayı olarak girin.",
+                                "headway_secs is required.".to_string(),
+                                "Enter headway_secs as a positive integer.",
                             ));
                         }
                         None
@@ -165,8 +185,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                                 Some("headway_secs"),
                                 Some("0".to_string()),
                                 Some("> 0".to_string()),
-                                "headway_secs sıfırdan büyük olmalıdır.".to_string(),
-                                "headway_secs değerini pozitif bir saniye sayısına ayarlayın.",
+                                "headway_secs must be greater than zero.".to_string(),
+                                "Set headway_secs to a positive number of seconds.",
                             ));
                         }
         // FRQ_009: headway_secs is too short (< 60s)
@@ -175,8 +195,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                                 &mut counter, "FRQ_009", EntityType::Trip, entity_id.clone(),
                                 Some(&row_map), &file.name, Some(line), Some("headway_secs"),
                                 Some(format!("{val}s")), Some("≥ 60s".to_string()),
-                                format!("headway_secs '{val}' saniye — 1 dakikadan kısa frekans gerçekçi değil."),
-                                "headway_secs değerini en az 60 saniye olarak ayarlayın.",
+                                format!("headway_secs '{val}' seconds — a frequency under 1 minute is not realistic."),
+                                "Set headway_secs to at least 60 seconds.",
                             ));
                         }
                         Some(val)
@@ -196,7 +216,7 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     get_trimmed_field(&row_map, "headway_secs").map(str::to_string),
                     Some("> 0".to_string()),
                     err,
-                    "headway_secs pozitif bir tam sayı olarak girin.",
+                    "Enter headway_secs as a positive integer.",
                 ));
                 None
             }
@@ -217,9 +237,9 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     Some(line),
                     Some("end_time"),
                     get_trimmed_field(&row_map, "end_time").map(str::to_string),
-                    Some("start_time'dan sonra".to_string()),
-                    "end_time, start_time'dan sonra olmalıdır.".to_string(),
-                    "end_time değerini start_time'dan sonra olacak şekilde ayarlayın.",
+                    Some("after start_time".to_string()),
+                    "end_time must be after start_time.".to_string(),
+                    "Set end_time to be after start_time.",
                 ));
             }
         }
@@ -243,11 +263,10 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     get_trimmed_field(&row_map, "end_time").map(str::to_string),
                     Some(format!("last departure + 1..{} s", h - 1)),
                     format!(
-                        "exact_times=1 iken end_time ({}) son seferin kalkışına headway ({h} sn) \
-                         kadar uzakta — son sefer belirsiz kalıyor.",
+                        "With exact_times=1, end_time ({}) is exactly one headway ({h} s) after the last departure — the last trip is ambiguous.",
                         get_trimmed_field(&row_map, "end_time").unwrap_or("")
                     ),
-                    "end_time'ı son seferin kalkışından sonra, bir sonraki kalkıştan ÖNCE bir değere ayarlayın.",
+                    "Set end_time after the last departure but BEFORE the next one.",
                 ));
             }
         }
@@ -261,8 +280,8 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                             &mut counter, "FRQ_007", EntityType::Trip, entity_id.clone(),
                             Some(&row_map), &file.name, Some(line), Some("exact_times"),
                             Some(val.to_string()), Some("0 or 1".to_string()),
-                            "exact_times 0 veya 1 olmalıdır.".to_string(),
-                            "exact_times değerini 0 (frekans bazlı) veya 1 (tarifeli) olarak ayarlayın.",
+                            "exact_times must be 0 or 1.".to_string(),
+                            "Set exact_times to 0 (frequency-based) or 1 (schedule-based).",
                         ));
                     }
                 }
@@ -284,12 +303,13 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     get_trimmed_field(&row_map, "exact_times").map(str::to_string),
                     Some("0 or 1".to_string()),
                     err,
-                    "exact_times değerini 0 (frekans bazlı) veya 1 (tarifeli) olarak ayarlayın.",
+                    "Set exact_times to 0 (frequency-based) or 1 (schedule-based).",
                 ));
                 None
             }
         };
 
+        add_frequency_row_context(&mut notices[first_notice..], &row_map);
         records.push(FrequencyRecord {
             trip_id,
             start_time,
@@ -339,10 +359,17 @@ pub fn validate_frequencies(file: &RawFile) -> (Vec<FrequencyRecord>, Vec<gtfs_c
                     Some(cur_line),
                     Some("start_time"),
                     get_trimmed_field(cur_row, "start_time").map(str::to_string),
-                    Some("önceki dönemle çakışmamalı".to_string()),
-                    format!("trip_id '{trip}' için frequencies dönemleri zaman aralığı çakışıyor."),
-                    "Aynı trip'in frequencies dönemlerini çakışmayacak biçimde ayarlayın.",
+                    Some("must not overlap the previous period".to_string()),
+                    format!("The frequencies periods of trip_id '{trip}' overlap in time."),
+                    "Adjust the trip's frequencies periods so their time ranges do not overlap.",
                 ));
+                if let Some(finding) = notices.last_mut() {
+                    add_frequency_row_context(std::slice::from_mut(finding), cur_row);
+                    finding
+                        .details
+                        .get_or_insert_with(Default::default)
+                        .insert("overlap_until".to_string(), hms(max_end));
+                }
             }
             if cur_end > max_end {
                 max_end = cur_end;
@@ -415,6 +442,15 @@ mod tests {
         );
         let (_, notices) = validate_frequencies(&file);
         assert!(notices.iter().any(|n| n.rule_id == "FRQ_005"));
+        // Planner context: the period and headway as written (details only).
+        let d = notices
+            .iter()
+            .find(|n| n.rule_id == "FRQ_005")
+            .and_then(|n| n.details.as_ref())
+            .expect("FRQ_005 details");
+        assert_eq!(d.get("start_time").map(String::as_str), Some("12:00:00"));
+        assert_eq!(d.get("end_time").map(String::as_str), Some("08:00:00"));
+        assert_eq!(d.get("headway_secs").map(String::as_str), Some("600"));
     }
 
     #[test]
@@ -432,6 +468,13 @@ mod tests {
             "çakışan dönemler → FRQ_011: {:?}",
             notices.iter().map(|n| &n.rule_id).collect::<Vec<_>>()
         );
+        let d = notices
+            .iter()
+            .find(|n| n.rule_id == "FRQ_011")
+            .and_then(|n| n.details.as_ref())
+            .expect("FRQ_011 details");
+        assert_eq!(d.get("start_time").map(String::as_str), Some("11:00:00"));
+        assert_eq!(d.get("overlap_until").map(String::as_str), Some("12:00:00"));
     }
 
     #[test]

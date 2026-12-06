@@ -3,7 +3,7 @@ use gtfs_core::EntityType;
 use super::common::{
     build_row_map, get_lexical_field, get_raw_field, get_trimmed_field, looks_like_bcp47,
     looks_like_email, looks_like_iana_timezone, looks_like_phone, looks_like_url, make_k2_notice,
-    parse_u32, whitespace_only_format_failure, RowMap,
+    parse_u32, whitespace_only_format_failure, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -31,9 +31,11 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
     // (otherwise routes/fares cannot be assigned to an agency). MD: missing_required_agency_id.
     let multiple_agencies = file.rows.len() > 1;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
 
         let agency_id = get_raw_field(&row_map, "agency_id")
             .filter(|v| !v.trim().is_empty())
@@ -51,8 +53,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_id"),
                 Some(String::new()),
                 None,
-                "Birden fazla kuruluş tanımlıyken agency_id zorunludur.".to_string(),
-                "Çoklu kuruluş durumunda her agency satırına benzersiz bir agency_id girin.",
+                "agency_id is required when multiple agencies are defined in agency.txt.".to_string(),
+                "Assign a unique agency_id to every agency row when multiple agencies are present.",
             ));
         }
         // AGN_018: agency_id is empty for a single agency. Spec: "Conditionally Required: Required when
@@ -71,8 +73,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_id"),
                 Some(String::new()),
                 None,
-                "Tek kuruluşlu feed'de agency_id boş; spec tek kuruluşta da önerir.".to_string(),
-                "agency.txt'e bir agency_id girin; ileride ikinci bir kuruluş eklenince routes ve ücretler ona bağlanabilir.",
+                "agency_id is empty in a single-agency feed; the spec recommends it there too.".to_string(),
+                "Add an agency_id to agency.txt so routes and fares can reference it once a second agency is added.",
             ));
         }
 
@@ -99,8 +101,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_name"),
                 Some(String::new()),
                 None,
-                "agency_name zorunludur.".to_string(),
-                "agency_name alanını doldurun.",
+                "agency_name is required.".to_string(),
+                "Fill in the agency_name field.",
             ));
         }
 
@@ -125,8 +127,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_url"),
                 Some(String::new()),
                 None,
-                "agency_url zorunludur.".to_string(),
-                "Geçerli bir http/https URL'si girin.",
+                "agency_url is required.".to_string(),
+                "Enter a valid http/https URL.",
             )),
             Some(_) if !looks_like_url(&agency_url) => notices.push(make_k2_notice(
                 &mut counter,
@@ -139,8 +141,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_url"),
                 Some(agency_url.clone()),
                 None,
-                "agency_url geçerli bir URL değil.".to_string(),
-                "Geçerli bir http/https URL'si kullanın.",
+                "agency_url is not a valid URL.".to_string(),
+                "Use a valid http/https URL.",
             )),
             _ => {}
         }
@@ -174,8 +176,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 notices.push(make_k2_notice(
                     &mut counter, "AGN_016", EntityType::Agency, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("agency_phone"), Some(phone.to_string()), None,
-                    format!("agency_phone '{phone}' bilinen bir yer-tutucu/hizmet-dışı numara — gerçek iletişim numarası olmayabilir."),
-                    "agency_phone'u işleten ajansın gerçek, çalışan numarasıyla güncelleyin.",
+                    format!("agency_phone '{phone}' is a known placeholder/out-of-service number — it may not be a real contact number."),
+                    "Update agency_phone to the operating agency's real, working number.",
                 ));
             }
         }
@@ -196,8 +198,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_timezone"),
                 Some(String::new()),
                 None,
-                "agency_timezone zorunludur.".to_string(),
-                "Geçerli bir IANA saat dilimi girin.",
+                "agency_timezone is required.".to_string(),
+                "Enter a valid IANA time zone.",
             )),
             Some(_) if !looks_like_iana_timezone(&agency_timezone) => notices.push(make_k2_notice(
                 &mut counter,
@@ -210,8 +212,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 Some("agency_timezone"),
                 Some(agency_timezone.clone()),
                 None,
-                format!("agency_timezone '{agency_timezone}' geçerli bir IANA saat dilimi değil."),
-                "Geçerli bir IANA saat dilimi kullanın (örn. Europe/Istanbul).",
+                format!("agency_timezone '{agency_timezone}' is not a valid IANA time zone."),
+                "Use a valid IANA time zone (e.g. Europe/Istanbul).",
             )),
             _ => {}
         }
@@ -225,23 +227,30 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                 notices.push(make_k2_notice(
                     &mut counter, "AGN_006", EntityType::Agency, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("agency_lang"), Some(lang.clone()), None,
-                    format!("agency_lang '{lang}' geçerli bir BCP-47 dil kodu değil."),
-                    "Geçerli bir BCP-47 dil kodu kullanın (örn. tr, en-US); değerin başında veya sonunda boşluk bırakmayın.",
+                    format!("agency_lang '{lang}' is not a valid BCP-47 language code."),
+                    "Use a valid BCP-47 language code (e.g., tr, en-US), with no leading or trailing spaces.",
                 ));
             }
         }
 
-        // AGN_007: agency_phone format
+        // AGN_020 / AGN_007: agency_phone holds text beside the number / is not a phone number
         let agency_phone = get_trimmed_field(&row_map, "agency_phone")
             .filter(|v| !v.trim().is_empty())
             .map(str::to_string);
         if let Some(ref phone) = agency_phone {
-            if !looks_like_phone(phone) {
+            if crate::phone::has_text(phone, Some(&agency_timezone)) {
+                notices.push(make_k2_notice(
+                    &mut counter, "AGN_020", EntityType::Agency, entity_id.clone(), Some(&row_map),
+                    &file.name, Some(line), Some("agency_phone"), Some(phone.clone()), None,
+                    format!("agency_phone '{phone}' contains text besides the phone number."),
+                    "Remove the text and leave only the phone number.",
+                ));
+            } else if !looks_like_phone(phone) {
                 notices.push(make_k2_notice(
                     &mut counter, "AGN_007", EntityType::Agency, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("agency_phone"), Some(phone.clone()), None,
-                    format!("agency_phone '{phone}' geçerli bir telefon numarası formatında değil."),
-                    "Çevrilebilir bir telefon numarası kullanın; numaranın dışında açıklayıcı metin bulunmasın.",
+                    format!("agency_phone '{phone}' is not in a valid phone number format."),
+                    "Use a dialable phone number with no other descriptive text.",
                 ));
             }
         }
@@ -263,8 +272,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                     Some("agency_fare_url"),
                     Some(url.clone()),
                     None,
-                    "agency_fare_url geçerli bir URL değil.".to_string(),
-                    "agency_fare_url için geçerli bir http/https URL'si kullanın.",
+                    "agency_fare_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for agency_fare_url.",
                 );
                 if whitespace_only_format_failure(url, looks_like_url) {
                     n.whitespace_derived = true;
@@ -290,8 +299,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                     Some("agency_email"),
                     Some(email.clone()),
                     None,
-                    "agency_email geçerli bir e-posta adresi değil.".to_string(),
-                    "agency_email için geçerli bir e-posta adresi kullanın.",
+                    "agency_email is not a valid email address.".to_string(),
+                    "Use a valid e-mail address for agency_email.",
                 );
                 if whitespace_only_format_failure(email, looks_like_email) {
                     n.whitespace_derived = true;
@@ -309,8 +318,8 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                             &mut counter, "AGN_012", EntityType::Agency, entity_id.clone(), Some(&row_map),
                             &file.name, Some(line), Some("cemv_support"), Some(val.to_string()),
                             Some("0, 1 or 2".to_string()),
-                            "cemv_support 0, 1 veya 2 olmalıdır.".to_string(),
-                            "cemv_support alanını 0 (bilgi yok), 1 (destekleniyor) veya 2 (desteklenmiyor) olarak ayarlayın.",
+                            "cemv_support must be 0, 1 or 2.".to_string(),
+                            "Set cemv_support to 0 (no info), 1 (supported) or 2 (not supported).",
                         ));
                     }
                 }
@@ -325,12 +334,26 @@ pub fn validate_agency(file: &RawFile) -> (Vec<AgencyRecord>, Vec<gtfs_core::Not
                     Some(&row_map), &file.name, Some(line), Some("cemv_support"),
                     get_trimmed_field(&row_map, "cemv_support").map(str::to_string), Some("0, 1 or 2".to_string()),
                     err,
-                    "cemv_support alanını 0 (bilgi yok), 1 (destekleniyor) veya 2 (desteklenmiyor) olarak ayarlayın.",
+                    "Set cemv_support to 0 (no info), 1 (supported) or 2 (not supported).",
                 ));
                 None
             }
         };
 
+        // Planner context: the agency's name, so a card can name it even when it has no code
+        // (a single agency often leaves agency_id empty). Only `details` keys are added.
+        if let Some(name) = get_trimmed_field(&row_map, "agency_name").filter(|v| !v.is_empty()) {
+            // A whitespace derivative (suppressed later) gets no details map.
+            for finding in notices[first_notice..]
+                .iter_mut()
+                .filter(|n| !n.whitespace_derived)
+            {
+                finding
+                    .details
+                    .get_or_insert_with(Default::default)
+                    .insert("agency_name".to_string(), name.to_string());
+            }
+        }
         records.push(AgencyRecord {
             agency_id,
             agency_name,
@@ -366,6 +389,31 @@ mod tests {
             raw_text: None,
             zip_entry_name: None,
         }
+    }
+
+    #[test]
+    fn agency_findings_carry_the_agency_name_even_without_a_code() {
+        let file = make_file(
+            vec!["agency_id", "agency_name", "agency_url", "agency_timezone"],
+            vec![vec![
+                "",
+                "Transit Co",
+                "http://transit.example",
+                "Europe/Istanbul",
+            ]],
+        );
+        let (_, notices) = validate_agency(&file);
+        let n = notices
+            .iter()
+            .find(|n| n.rule_id == "AGN_015")
+            .expect("AGN_015");
+        assert_eq!(
+            n.details
+                .as_ref()
+                .and_then(|d| d.get("agency_name"))
+                .map(String::as_str),
+            Some("Transit Co")
+        );
     }
 
     #[test]

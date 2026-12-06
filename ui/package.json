@@ -1,7 +1,7 @@
 {
   "name": "gtfs-validator-ui",
   "private": true,
-  "version": "0.18.1",
+  "version": "0.24.0",
   "type": "module",
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=24.0.0"
@@ -25,7 +25,7 @@
     "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
-    "@playwright/test": "^1.60.0",
+    "@playwright/test": "^1.64.1",
     "@types/leaflet": "^1.9.21",
     "@vitest/coverage-v8": "^4.1.12",
     "binaryen": "^130.0.0",

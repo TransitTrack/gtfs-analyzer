@@ -104,6 +104,25 @@ export interface FileInfo {
   bytes: number;
 }
 
+export interface HeadwayCoverage {
+  route_direction_profiles: number;
+  pattern_profiles: number;
+  merged_departure_rows: number;
+  largest_merged_departures: number;
+  opr_001_skipped_profiles: number;
+  opr_001_skipped_days: number;
+  opr_003_skipped_pattern_profiles: number;
+  opr_001_window_profiles: number;
+  opr_003_window_pattern_profiles: number;
+  opr_005_evaluated_profiles: number;
+  opr_005_skipped_profiles: number;
+  opr_005_mixed_skipped_profiles: number;
+  opr_005_frequency_profiles: number;
+  opr_005_skipped_days: number;
+  opr_005_merged_departure_rows: number;
+  opr_005_largest_merged_departures: number;
+}
+
 export interface FeedMetrics {
   stop_count: number;
   route_count: number;
@@ -111,6 +130,7 @@ export interface FeedMetrics {
   shape_count: number;
   active_service_days: number;
   avg_daily_trips: number;
+  headway_coverage?: HeadwayCoverage;
   feed_start_date: number | null;     // feed_info validity window (YYYYMMDD)
   feed_end_date: number | null;
   service_start_date: number | null;  // actual service coverage range (YYYYMMDD)
@@ -145,6 +165,7 @@ export interface NameIndex {
   shape_coords: Record<string, [number, number][]>; // shape_id → [[lat, lon], ...] in order
   trip_shapes: Record<string, string>;              // trip_id → shape_id
   trip_stops: Record<string, string[]>;             // trip_id → [stop_id, ...] in order
+  trip_stop_sequences?: Record<string, number[]>;   // trip_id → sequence aligned with trip_stops
   shape_trips: Record<string, string>;              // shape_id → first trip_id
   route_shapes: Record<string, string[]>;           // route_id → [shape_id, ...]
   route_colors?: Record<string, [string, string]>; // route_id → [route_color, route_text_color] (hex, no #; text color may be empty)
@@ -167,6 +188,10 @@ export interface ValidationResult {
   agency_breakdown?: AgencyBreakdown;
   /** Ajans/yayıncı künyesi. Eklemeli alan: eski motor sürümleri taşımaz. */
   feed_summary?: FeedSummary;
+  /** The "today" (YYYYMMDD) date rules were evaluated against. Additive: older engines omit it. */
+  validation_date?: number;
+  /** IANA zone `validation_date` was derived in (feed agency_timezone); absent when the date was fixed or fell back to the local date. */
+  validation_timezone?: string;
 }
 
 export interface PartialReport {

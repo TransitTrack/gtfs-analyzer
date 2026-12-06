@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use gtfs_core::{EntityType, Severity};
 
@@ -34,7 +34,7 @@ impl ShapeInternTable {
     }
     /// The point's shape_id text; "" for an unknown index or empty value.
     #[inline]
-    pub fn id<'a>(&'a self, sp: &ShapePointRecord) -> &'a str {
+    pub fn id<'a>(&'a self, sp: &ShapePoint) -> &'a str {
         self.ids
             .get(sp.shape_idx as usize)
             .map(smol_str::SmolStr::as_str)
@@ -70,34 +70,15 @@ impl ShapeInternTable {
     }
 }
 
-/// One shapes.txt point.
-///
-/// Memory: feeds such as Entur (mdb-1078) hold 40.9M records, so every byte costs ×40.9M.
-/// `Option<f64>`/`Option<u32>` wrappers do not carry a niche and wasted 8 bytes per field;
-/// fields were converted to sentinels as in the `CompactStopTime` pattern, while the
-/// `Option` API is preserved in accessors. `shape_id` is a `ShapeInternTable` index.
-///
-/// `shape_dist_traveled` deliberately remains f64 (`CompactStopTime` uses f32 there):
-/// SHP_005 checks monotonicity with an EXACT comparison (#94), and K4::stm_shape_dist
-/// compares this value with stop_times' — at 40.9M dense points, f32 rounding could
-/// collapse adjacent values and hide real increases/decreases.
+/// One parsed shapes.txt row, on its way into [`ShapeRows`].
 #[derive(Debug, Clone)]
 pub struct ShapePointRecord {
-    /// `ShapeInternTable` index; 0 = empty/missing shape_id
-    shape_idx: u32,
-    /// NaN = field missing/unparseable
-    lat: f64,
-    /// NaN = field missing/unparseable
-    lon: f64,
-    /// u32::MAX = field missing/unparseable
-    seq: u32,
+    point: ShapePoint,
     /// NaN = field missing/unparseable
     dist: f64,
-    pub line: u32,
 }
 
 impl ShapePointRecord {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shape_idx: u32,
         shape_pt_lat: Option<f64>,
@@ -107,15 +88,39 @@ impl ShapePointRecord {
         line: u32,
     ) -> Self {
         Self {
-            shape_idx,
-            lat: shape_pt_lat.unwrap_or(f64::NAN),
-            lon: shape_pt_lon.unwrap_or(f64::NAN),
-            seq: shape_pt_sequence.unwrap_or(u32::MAX),
+            point: ShapePoint {
+                shape_idx,
+                lat: shape_pt_lat.unwrap_or(f64::NAN),
+                lon: shape_pt_lon.unwrap_or(f64::NAN),
+                seq: shape_pt_sequence.unwrap_or(u32::MAX),
+                line,
+            },
             dist: shape_dist_traveled.unwrap_or(f64::NAN),
-            line,
         }
     }
+}
 
+/// One stored shapes.txt point, without `shape_dist_traveled` (see [`ShapeRows`]).
+///
+/// Memory: mdb-2014 holds about 100M of these, so every byte costs ×100M. `Option` wrappers carry
+/// no niche and wasted 8 bytes per field; fields are sentinels behind an `Option` API, and
+/// `shape_id` is a `ShapeInternTable` index. `packed(4)` removes the 4 bytes of tail padding;
+/// the f64 fields are private and only ever copied out, never referenced.
+#[derive(Debug, Clone, Copy)]
+#[repr(C, packed(4))]
+pub struct ShapePoint {
+    /// `ShapeInternTable` index; 0 = empty/missing shape_id
+    shape_idx: u32,
+    /// NaN = field missing/unparseable
+    lat: f64,
+    /// NaN = field missing/unparseable
+    lon: f64,
+    /// u32::MAX = field missing/unparseable
+    seq: u32,
+    pub line: u32,
+}
+
+impl ShapePoint {
     #[inline]
     pub fn shape_idx(&self) -> u32 {
         self.shape_idx
@@ -123,47 +128,167 @@ impl ShapePointRecord {
 
     #[inline]
     pub fn shape_pt_lat(&self) -> Option<f64> {
-        if self.lat.is_nan() {
-            None
-        } else {
-            Some(self.lat)
-        }
+        let lat = self.lat;
+        (!lat.is_nan()).then_some(lat)
     }
     #[inline]
     pub fn shape_pt_lon(&self) -> Option<f64> {
-        if self.lon.is_nan() {
-            None
-        } else {
-            Some(self.lon)
-        }
+        let lon = self.lon;
+        (!lon.is_nan()).then_some(lon)
     }
     #[inline]
     pub fn shape_pt_sequence(&self) -> Option<u32> {
-        if self.seq == u32::MAX {
-            None
-        } else {
-            Some(self.seq)
-        }
-    }
-    #[inline]
-    pub fn shape_dist_traveled(&self) -> Option<f64> {
-        if self.dist.is_nan() {
-            None
-        } else {
-            Some(self.dist)
-        }
+        let seq = self.seq;
+        (seq != u32::MAX).then_some(seq)
     }
     /// The Notice API expects u64.
     #[inline]
     pub fn line_u64(&self) -> u64 {
-        self.line as u64
+        u64::from(self.line)
     }
 }
 
-// Size guard: compilation fails if this exceeds 40 B.
-// 88 B (with Option) → 56 B (sentinel) → 40 B (shape_id interning). ×40.9M points ≈ 1.9 GB
-// for the structs, plus ≈2.4 GB from the eliminated 40.9M separate shape_id allocations.
-const _: () = assert!(std::mem::size_of::<ShapePointRecord>() <= 40);
+// Size guard: compilation fails if this exceeds 28 B.
+// 88 B (with Option) → 56 B (sentinel) → 40 B (shape_id interning) → 28 B (distance column, packing).
+const _: () = assert!(std::mem::size_of::<ShapePoint>() <= 28);
+
+/// shapes.txt points in file order; reads like a slice of [`ShapePoint`].
+///
+/// `shape_dist_traveled` is a separate column that exists only when the feed has at least one
+/// value: mdb-2014 leaves it empty on every point and DELFI has no such column, yet each point paid
+/// 8 bytes for it. It stays f64 (`CompactStopTime` uses f32): SHP_005 checks monotonicity with an
+/// EXACT comparison (#94), and f32 rounding could collapse adjacent values on dense points.
+#[derive(Debug, Clone, Default)]
+pub struct ShapeRows {
+    points: Vec<ShapePoint>,
+    /// Empty, or one value per point (NaN = missing).
+    dists: Vec<f64>,
+}
+
+impl ShapeRows {
+    pub fn reserve(&mut self, additional: usize) {
+        self.points.reserve(additional);
+    }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.points.reserve_exact(additional);
+    }
+    pub fn capacity(&self) -> usize {
+        self.points.capacity()
+    }
+    pub fn shrink_to_fit(&mut self) {
+        self.points.shrink_to_fit();
+        self.dists.shrink_to_fit();
+    }
+    pub fn push(&mut self, r: ShapePointRecord) {
+        if !r.dist.is_nan() && self.dists.is_empty() {
+            // First value in the feed: size the column like the points, earlier rows are missing.
+            self.dists.reserve_exact(self.points.capacity().max(self.points.len() + 1));
+            self.dists.resize(self.points.len(), f64::NAN);
+            self.dists.push(r.dist);
+        } else if !self.dists.is_empty() {
+            self.dists.push(r.dist);
+        }
+        self.points.push(r.point);
+    }
+    /// Whether any point in the feed has a `shape_dist_traveled`.
+    pub fn has_dist(&self) -> bool {
+        !self.dists.is_empty()
+    }
+    /// `shape_dist_traveled` of the point at position `i`.
+    #[inline]
+    pub fn dist(&self, i: usize) -> Option<f64> {
+        self.dists.get(i).copied().filter(|d| !d.is_nan())
+    }
+    /// Points with their `shape_dist_traveled`.
+    pub fn iter_with_dist(&self) -> impl Iterator<Item = (&ShapePoint, Option<f64>)> {
+        self.points.iter().enumerate().map(|(i, p)| (p, self.dist(i)))
+    }
+    pub fn truncate(&mut self, len: usize) {
+        self.points.truncate(len);
+        self.dists.truncate(len);
+    }
+}
+
+impl std::ops::Deref for ShapeRows {
+    type Target = [ShapePoint];
+    #[inline]
+    fn deref(&self) -> &[ShapePoint] {
+        &self.points
+    }
+}
+
+impl<'a> IntoIterator for &'a ShapeRows {
+    type Item = &'a ShapePoint;
+    type IntoIter = std::slice::Iter<'a, ShapePoint>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.points.iter()
+    }
+}
+
+impl FromIterator<ShapePointRecord> for ShapeRows {
+    fn from_iter<I: IntoIterator<Item = ShapePointRecord>>(iter: I) -> Self {
+        let mut rows = Self::default();
+        for r in iter {
+            rows.push(r);
+        }
+        rows
+    }
+}
+
+impl From<Vec<ShapePointRecord>> for ShapeRows {
+    fn from(v: Vec<ShapePointRecord>) -> Self {
+        v.into_iter().collect()
+    }
+}
+
+/// SHP_008: the `shape_pt_sequence` values one shape has used so far.
+///
+/// While the values increase, none can repeat, so only the largest is kept, plus where the shape's
+/// rows are. The first value that does not increase builds the full set from the rows already
+/// stored. That happens at most once per shape, so the total work stays linear for any row order.
+/// Keeping a set for every shape cost one hash insert and one entry per point (~100M on mdb-2014).
+#[derive(Default)]
+struct SeqSeen {
+    max: Option<u32>,
+    /// Row positions of this shape as [start, end) runs; usually the single `first` run.
+    first: (u32, u32),
+    rest: Vec<(u32, u32)>,
+    set: Option<HashSet<u32>>,
+}
+
+impl SeqSeen {
+    /// Records `seq` of the row about to be stored at `pos`; false when the shape already used it.
+    fn insert(&mut self, seq: u32, pos: u32, rows: &ShapeRows) -> bool {
+        if let Some(set) = &mut self.set {
+            return set.insert(seq);
+        }
+        let Some(max) = self.max else {
+            self.max = Some(seq);
+            self.first = (pos, pos + 1);
+            return true;
+        };
+        if seq > max {
+            self.max = Some(seq);
+            let last = self.rest.last_mut().unwrap_or(&mut self.first);
+            if last.1 == pos {
+                last.1 += 1;
+            } else {
+                self.rest.push((pos, pos + 1));
+            }
+            return true;
+        }
+        // `max` is added by hand: u32::MAX is the stored form of a missing sequence.
+        let mut set: HashSet<u32> = std::iter::once(self.first)
+            .chain(std::mem::take(&mut self.rest))
+            .flat_map(|(a, b)| &rows[a as usize..b as usize])
+            .filter_map(ShapePoint::shape_pt_sequence)
+            .chain([max])
+            .collect();
+        let new = set.insert(seq);
+        self.set = Some(set);
+        new
+    }
+}
 
 struct Cols {
     shape_id: Option<usize>,
@@ -190,7 +315,7 @@ pub fn validate_shapes(
     file: &RawFile,
     zip_bytes: Option<&[u8]>,
 ) -> (
-    Vec<ShapePointRecord>,
+    ShapeRows,
     ShapeInternTable,
     Vec<gtfs_core::Notice>,
 ) {
@@ -203,7 +328,7 @@ pub fn validate_shapes_with_limits(
     max_data_rows: Option<usize>,
     mut stream_budget: Option<&mut super::stop_times::StreamBudget>,
 ) -> (
-    Vec<ShapePointRecord>,
+    ShapeRows,
     ShapeInternTable,
     Vec<gtfs_core::Notice>,
 ) {
@@ -230,12 +355,25 @@ pub fn validate_shapes_with_limits(
         .or_else(|| file.raw_text.as_ref().map(|t| t.len()));
     let mut sampled_bytes: usize = 0;
     let mut capacity_set = false;
-    let mut records: Vec<ShapePointRecord> = match stream_bytes {
-        // Stream path: reserve once after sampling completes.
-        Some(_) => Vec::new(),
-        // rows fallback: the row count is already exact.
-        None => Vec::with_capacity(file.rows.len()),
-    };
+    // Stream path: reserve once after sampling completes. rows fallback: the count is already exact.
+    let mut records = ShapeRows::default();
+    if stream_bytes.is_none() {
+        records.reserve_exact(file.rows.len());
+    }
+    // On wasm, size the stream path from the entry's real line count (see PRECOUNT_ZIP_ROWS):
+    // the sampling estimate below has no byte total to work from on the ZIP path.
+    if let (true, Some(zb)) = (super::stop_times::PRECOUNT_ZIP_ROWS, zip_bytes) {
+        let limit = stream_budget
+            .as_ref()
+            .map(|budget| budget.limit())
+            .unwrap_or(super::stop_times::stream_byte_limit(max_data_rows));
+        let name = file.zip_entry_name.as_deref().unwrap_or(&file.name);
+        if let Some(lines) = super::stop_times::count_zip_entry_lines(zb, name, limit) {
+            let est = max_data_rows.map_or(lines, |m| lines.min(m.saturating_add(1)));
+            records.reserve_exact(est);
+            capacity_set = true;
+        }
+    }
     let mut counter = 0u32;
     // ARC_033: readers observe the violation; this loop adds the line number (see trips.rs).
     let mut rfc_acc = crate::k1_parse::Rfc4180Acc::default();
@@ -243,12 +381,10 @@ pub fn validate_shapes_with_limits(
     let mut zip_unclosed = false;
 
     let cols = Cols::from_headers(&file.headers);
-    let header_count = file.headers.len();
     let mut arc021_fired = false;
     let mut arc030_fired = false;
-    // SHP_008's key is now an intern index: shape_id used to be CLONED on every row
-    // (40.9M String allocations for this map alone).
-    let mut seen_seq_by_shape: HashMap<u32, HashSet<u32>> = HashMap::new();
+    // SHP_008 state per shape, by intern index (dense).
+    let mut seq_seen: Vec<SeqSeen> = Vec::new();
     // shape_id interning state. Since points for the same shape arrive consecutively, remember
     // the last id and skip hash lookup entirely on ~99.9% of rows.
     let mut intern = ShapeInternTable::new();
@@ -265,8 +401,8 @@ pub fn validate_shapes_with_limits(
         let mut process = |row: &[Cow<'_, str>], line: u64| {
             // ── Moved generic file/row-level notices (from K1) ──
             // ARC_012: inconsistent column count
-            if let Some((msg, tip, observed, is_info)) =
-                crate::k1_parse::arc012_check(&file.name, line, row.len(), header_count)
+            if let Some((msg, tip, observed, is_info, cause)) =
+                crate::k1_parse::arc012_check(&file.name, line, row, &file.headers)
             {
                 let mut n = make_k2_notice(
                     &mut counter,
@@ -282,6 +418,7 @@ pub fn validate_shapes_with_limits(
                     msg,
                     tip,
                 );
+                n.details = cause;
                 if is_info {
                     n.severity = Severity::Bilgi;
                 }
@@ -293,8 +430,8 @@ pub fn validate_shapes_with_limits(
                 notices.push(make_k2_notice(
                     &mut counter, "ARC_034", EntityType::File, Some(file.name.clone()),
                     None, &file.name, Some(line), None, None, None,
-                    format!("'{}' {line}. satırı başlık satırının tekrarı — veri olarak okunuyor.", file.name),
-                    "Dosyanın ortasındaki tekrar eden başlık satırını kaldırın; genellikle iki dosyanın uç uca eklenmesinden doğar.",
+                    format!("'{}' line {line} repeats the header row — it is read as data.", file.name),
+                    "Remove the repeated header row in the middle of the file; it usually comes from two files being concatenated.",
                 ));
                 return;
             }
@@ -312,8 +449,8 @@ pub fn validate_shapes_with_limits(
                     None,
                     None,
                     None,
-                    format!("'{}' {line}. satırı tamamen boş.", file.name),
-                    "Boş satırları kaldırın.",
+                    format!("'{}' line {line} is completely empty.", file.name),
+                    "Remove empty rows from the file.",
                 ));
                 return;
             }
@@ -340,7 +477,7 @@ pub fn validate_shapes_with_limits(
             if !arc021_fired {
                 if let Some(cp) = crate::k1_parse::arc021_bad_char(row.iter().map(|v| v.as_ref())) {
                     arc021_fired = true;
-                    notices.push(make_k2_notice(
+                    let mut arc021 = make_k2_notice(
                         &mut counter,
                         "ARC_021",
                         EntityType::File,
@@ -353,7 +490,9 @@ pub fn validate_shapes_with_limits(
                         None,
                         crate::k1_parse::arc021_message(&file.name, cp),
                         crate::k1_parse::ARC021_REMEDIATION,
-                    ));
+                    );
+                    crate::k1_parse::add_arc021_context(&mut arc021, &file.headers, row.iter().map(|v| v.as_ref()));
+                    notices.push(arc021);
                 }
             }
 
@@ -363,7 +502,7 @@ pub fn validate_shapes_with_limits(
                     crate::k1_parse::arc030_bad_whitespace(row.iter().map(|v| v.as_ref()))
                 {
                     arc030_fired = true;
-                    notices.push(make_k2_notice(
+                    let mut arc030 = make_k2_notice(
                         &mut counter,
                         "ARC_030",
                         EntityType::File,
@@ -376,7 +515,9 @@ pub fn validate_shapes_with_limits(
                         None,
                         crate::k1_parse::arc030_message(&file.name, cp),
                         crate::k1_parse::ARC030_REMEDIATION,
-                    ));
+                    );
+                    crate::k1_parse::add_arc030_context(&mut arc030, &file.headers, row.iter().map(|v| v.as_ref()));
+                    notices.push(arc030);
                 }
             }
 
@@ -427,8 +568,8 @@ pub fn validate_shapes_with_limits(
                     Some("shape_id"),
                     Some(String::new()),
                     None,
-                    "shape_id zorunludur.".to_string(),
-                    "shape_id alanını doldurun.",
+                    "shape_id is required.".to_string(),
+                    "Fill in the shape_id field.",
                 ));
             }
 
@@ -448,8 +589,8 @@ pub fn validate_shapes_with_limits(
                             Some("shape_pt_sequence"),
                             Some(String::new()),
                             None,
-                            "shape_pt_sequence zorunludur.".to_string(),
-                            "shape_pt_sequence negatif olmayan bir tam sayı olarak girin.",
+                            "shape_pt_sequence is required.".to_string(),
+                            "Enter shape_pt_sequence as a non-negative integer.",
                         ));
                     }
                     v
@@ -466,16 +607,21 @@ pub fn validate_shapes_with_limits(
                         Some("shape_pt_sequence"),
                         Some(seq_raw.to_string()),
                         None,
-                        format!("shape_pt_sequence '{seq_raw}' geçersiz."),
-                        "shape_pt_sequence negatif olmayan bir tam sayı olarak girin.",
+                        super::common::K2Message::parse_failure(format!("shape_pt_sequence '{seq_raw}' is invalid.")),
+                        "Enter shape_pt_sequence as a non-negative integer.",
                     ));
                     None
                 }
             };
 
-            // SHP_008: shape_pt_sequence yineleniyor
-            if let Some(seq) = shape_pt_sequence {
-                if !seen_seq_by_shape.entry(shape_idx).or_default().insert(seq) {
+            // SHP_008: repeated shape_pt_sequence. Rows without a shape_id are not one shape; SHP_001
+            // reports them.
+            if let Some(seq) = shape_pt_sequence.filter(|_| !shape_id.is_empty()) {
+                if seq_seen.len() <= shape_idx as usize {
+                    seq_seen.resize_with(shape_idx as usize + 1, SeqSeen::default);
+                }
+                // `records.len()` is this row's position: every row that gets here is stored below.
+                if !seq_seen[shape_idx as usize].insert(seq, records.len() as u32, &records) {
                     notices.push(make_k2_notice(
                         &mut counter,
                         "SHP_008",
@@ -487,8 +633,8 @@ pub fn validate_shapes_with_limits(
                         Some("shape_pt_sequence"),
                         Some(seq.to_string()),
                         None,
-                        format!("shape_id '{shape_id}' için shape_pt_sequence {seq} yineleniyor."),
-                        "Her shape noktasına benzersiz bir shape_pt_sequence atayın.",
+                        format!("shape_pt_sequence {seq} is repeated for shape_id '{shape_id}'."),
+                        "Assign a unique shape_pt_sequence to each shape point.",
                     ));
                 }
             }
@@ -509,8 +655,8 @@ pub fn validate_shapes_with_limits(
                             Some("shape_pt_lat"),
                             Some(String::new()),
                             Some("[-90, 90]".to_string()),
-                            "shape_pt_lat zorunludur.".to_string(),
-                            "shape_pt_lat alanını ondalıklı enlem değeriyle doldurun.",
+                            "shape_pt_lat is required.".to_string(),
+                            "Fill in shape_pt_lat with a decimal latitude.",
                         ));
                     }
                     None
@@ -528,8 +674,8 @@ pub fn validate_shapes_with_limits(
                             Some("shape_pt_lat"),
                             Some(lat.to_string()),
                             Some("[-90, 90]".to_string()),
-                            format!("shape_pt_lat {lat} değeri [-90, 90] aralığı dışında."),
-                            "shape_pt_lat için -90 ile 90 arasında bir değer girin.",
+                            format!("shape_pt_lat {lat} is outside the range [-90, 90]."),
+                            "Enter a value between -90 and 90 for shape_pt_lat.",
                         ));
                     }
                     Some(lat)
@@ -546,8 +692,8 @@ pub fn validate_shapes_with_limits(
                         Some("shape_pt_lat"),
                         Some(lat_raw.to_string()),
                         Some("[-90, 90]".to_string()),
-                        format!("shape_pt_lat '{lat_raw}' geçersiz."),
-                        "shape_pt_lat alanını ondalıklı enlem değeriyle doldurun.",
+                        super::common::K2Message::parse_failure(format!("shape_pt_lat '{lat_raw}' is invalid.")),
+                        "Fill in shape_pt_lat with a decimal latitude.",
                     ));
                     None
                 }
@@ -569,8 +715,8 @@ pub fn validate_shapes_with_limits(
                             Some("shape_pt_lon"),
                             Some(String::new()),
                             Some("[-180, 180]".to_string()),
-                            "shape_pt_lon zorunludur.".to_string(),
-                            "shape_pt_lon alanını ondalıklı boylam değeriyle doldurun.",
+                            "shape_pt_lon is required.".to_string(),
+                            "Fill in shape_pt_lon with a decimal longitude.",
                         ));
                     }
                     None
@@ -588,8 +734,8 @@ pub fn validate_shapes_with_limits(
                             Some("shape_pt_lon"),
                             Some(lon.to_string()),
                             Some("[-180, 180]".to_string()),
-                            format!("shape_pt_lon {lon} değeri [-180, 180] aralığı dışında."),
-                            "shape_pt_lon için -180 ile 180 arasında bir değer girin.",
+                            format!("shape_pt_lon {lon} is outside the range [-180, 180]."),
+                            "Enter a value between -180 and 180 for shape_pt_lon.",
                         ));
                     }
                     Some(lon)
@@ -606,8 +752,8 @@ pub fn validate_shapes_with_limits(
                         Some("shape_pt_lon"),
                         Some(lon_raw.to_string()),
                         Some("[-180, 180]".to_string()),
-                        format!("shape_pt_lon '{lon_raw}' geçersiz."),
-                        "shape_pt_lon alanını ondalıklı boylam değeriyle doldurun.",
+                        super::common::K2Message::parse_failure(format!("shape_pt_lon '{lon_raw}' is invalid.")),
+                        "Fill in shape_pt_lon with a decimal longitude.",
                     ));
                     None
                 }
@@ -623,8 +769,8 @@ pub fn validate_shapes_with_limits(
                                 &mut counter, "SHP_021", EntityType::Shape, entity_id(),
                                 None, &file.name, Some(line), Some("shape_dist_traveled"),
                                 Some(d.to_string()), Some(">= 0".to_string()),
-                                "shape_dist_traveled negatif olamaz.".to_string(),
-                                "shape_dist_traveled alanını sıfır veya pozitif bir değere ayarlayın.",
+                                "shape_dist_traveled cannot be negative.".to_string(),
+                                "Set shape_dist_traveled to zero or a positive value.",
                             ));
                         }
                     }
@@ -645,8 +791,8 @@ pub fn validate_shapes_with_limits(
                         Some("shape_dist_traveled"),
                         Some(sdt_raw.to_string()),
                         Some(">= 0".to_string()),
-                        format!("shape_dist_traveled '{}' sayı olarak okunamıyor.", sdt_raw),
-                        "shape_dist_traveled alanını sıfır veya pozitif bir değere ayarlayın.",
+                        super::common::K2Message::parse_failure(format!("shape_dist_traveled '{}' cannot be read as a number.", sdt_raw)),
+                        "Set shape_dist_traveled to zero or a positive value.",
                     ));
                     None
                 }
@@ -682,7 +828,13 @@ pub fn validate_shapes_with_limits(
                             .as_ref()
                             .map(|budget| budget.limit())
                             .unwrap_or(super::stop_times::stream_byte_limit(max_data_rows));
-                        let mut rdr = ZipCsvReader::with_limits(entry, stream_limit, max_data_rows);
+                        let compressed_size = entry.compressed_size();
+                        let mut guard_total = 0u64;
+                        let mut rdr = ZipCsvReader::with_limits(
+                            super::stop_times::guard_entry(entry, compressed_size, &mut guard_total),
+                            stream_limit,
+                            max_data_rows,
+                        );
                         let mut fields: Vec<Vec<u8>> = Vec::with_capacity(8);
                         let mut line: u64 = 2;
                         let mut header_skipped = false;
@@ -702,13 +854,20 @@ pub fn validate_shapes_with_limits(
                                 })
                                 .collect();
                             zip_unclosed |= rdr.unclosed;
-                            if let Some((k, ex)) = rdr.rfc.take() {
-                                rfc_acc.observe(line, k, &ex);
+                            if let Some((k, ex, col)) = rdr.rfc.take() {
+                                rfc_acc.observe(line, k, &ex, col);
+                                rfc_acc.attach_row(line, &row, &file.headers, &file.name);
                             }
                             process(&row, line);
                             line += 1;
                         }
                         if let Some(budget) = stream_budget.as_mut() {
+                            if rdr.incomplete() {
+                                budget.mark_incomplete(&file.name);
+                            }
+                            if let Some(record) = rdr.first_invalid_utf8() {
+                                budget.mark_invalid_utf8(&file.name, record);
+                            }
                             budget.consume(rdr.bytes_read());
                         }
                         stream_truncated |= rdr.truncated();
@@ -728,8 +887,9 @@ pub fn validate_shapes_with_limits(
                     header_skipped = true;
                     continue;
                 }
-                if let Some((k, ex)) = scan.rfc.take() {
-                    rfc_acc.observe((data_idx + 2) as u64, k, &ex);
+                if let Some((k, ex, col)) = scan.rfc.take() {
+                    rfc_acc.observe((data_idx + 2) as u64, k, &ex, col);
+                    rfc_acc.attach_row((data_idx + 2) as u64, &buf, &file.headers, &file.name);
                 }
                 process(&buf, (data_idx + 2) as u64);
                 data_idx += 1;
@@ -759,7 +919,7 @@ pub fn validate_shapes_with_limits(
     }
 
     // ARC_033: ONE summary per FILE.
-    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &mut counter) {
+    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &file.headers, &mut counter) {
         notices.push(n);
     }
 
@@ -786,10 +946,10 @@ pub fn validate_shapes_with_limits(
             None,
             None,
             format!(
-                "'{}' dosyasında başlık satırı var ama veri satırı yok.",
+                "'{}' has a header row but no data rows.",
                 file.name
             ),
-            "Dosyaya en az bir veri satırı ekleyin (veya gereksizse dosyayı kaldırın).",
+            "Add at least one data row to the file (or remove the file if it is not needed).",
         );
         n.severity = Severity::Bilgi;
         notices.push(n);
@@ -818,7 +978,7 @@ pub fn validate_shapes_with_limits(
     // ARC_032: HTML marker — ONE summary per FILE (same as K1). It did not run for streamed
     // files until 2026-10-13 (trip_headsign/stop_headsign were not checked).
     if let Some((observed, msg, cols)) = arc032.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_032",
             EntityType::File,
@@ -831,12 +991,14 @@ pub fn validate_shapes_with_limits(
             None,
             msg,
             crate::k1_parse::ARC032_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc032.details());
+        notices.push(summary);
     }
 
     // ARC_037: non-ASCII character in an ID field — ONE summary per FILE (same as K1).
     if let Some((observed, msg, cols)) = arc037.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_037",
             EntityType::File,
@@ -849,7 +1011,17 @@ pub fn validate_shapes_with_limits(
             None,
             msg,
             crate::k1_parse::ARC037_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc037.details());
+        notices.push(summary);
+    }
+
+    // The point list grows by doubling when its size cannot be estimated (ZIP sizes are not
+    // trusted), so up to half of it can be empty and stays allocated until the end of the
+    // run: mdb-2014 held 67.1M slots for 40.2M points (1.07 GB). Return the slack now. The
+    // shrink may briefly need old + new buffers, but this is far below the K6 peak.
+    if records.capacity() - records.len() > records.len() / 8 {
+        records.shrink_to_fit();
     }
 
     (records, intern, notices)
@@ -872,6 +1044,52 @@ mod tests {
             raw_text: None,
             zip_entry_name: None,
         }
+    }
+
+    #[test]
+    fn seq_seen_agrees_with_a_plain_set_for_any_row_order() {
+        // Interleaved shapes, increasing runs, drops, repeats and u32::MAX (stored as "missing").
+        let mut x: u32 = 12345;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for round in 0..300 {
+            let mut rows = ShapeRows::default();
+            let mut seen: Vec<SeqSeen> = (0..4).map(|_| SeqSeen::default()).collect();
+            let mut plain: Vec<HashSet<u32>> = vec![HashSet::new(); 4];
+            let mut last = [0u32; 4];
+            for pos in 0..60u32 {
+                let sh = if round % 2 == 0 { (pos / 15) as usize } else { (next() % 4) as usize };
+                let seq = match next() % 12 {
+                    0 => last[sh],
+                    1 => next() % 20,
+                    2 if round % 5 == 0 => u32::MAX,
+                    _ => last[sh].saturating_add(1 + next() % 3),
+                };
+                last[sh] = seq;
+                assert_eq!(seen[sh].insert(seq, pos, &rows), plain[sh].insert(seq), "round {round} row {pos}");
+                rows.push(ShapePointRecord::new(sh as u32, None, None, Some(seq), None, pos));
+            }
+        }
+    }
+
+    #[test]
+    fn the_distance_column_exists_only_when_a_value_does() {
+        let pt = |seq: u32, dist: Option<f64>| ShapePointRecord::new(1, Some(41.0), Some(29.0), Some(seq), dist, seq + 1);
+        let rows: ShapeRows = vec![pt(1, None), pt(2, None)].into();
+        assert_eq!((rows.len(), rows.dists.len()), (2, 0));
+        assert_eq!((rows.dist(0), rows.dist(9)), (None, None));
+        // The first value arrives late and a later row is empty again: positions must not shift.
+        let mut rows: ShapeRows = vec![pt(1, None), pt(2, None), pt(3, Some(7.5)), pt(4, None), pt(5, Some(0.0))].into();
+        let d: Vec<Option<f64>> = rows.iter_with_dist().map(|(_, d)| d).collect();
+        assert_eq!(d, [None, None, Some(7.5), None, Some(0.0)]);
+        rows.truncate(3);
+        assert_eq!((rows.len(), rows.dist(2), rows.dist(3)), (3, Some(7.5), None));
+        assert_eq!(rows[2].shape_pt_sequence(), Some(3));
+        assert_eq!(rows[2].shape_pt_lat(), Some(41.0));
     }
 
     #[test]
@@ -937,6 +1155,25 @@ mod tests {
         );
         let (_, _interns, notices) = validate_shapes(&file, None);
         assert!(notices.iter().any(|n| n.rule_id == "SHP_004"));
+    }
+
+    #[test]
+    fn rows_without_a_shape_id_are_not_one_shape() {
+        let file = make_file(
+            vec!["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
+            vec![
+                vec!["", "41.0", "29.0", "1"],
+                vec!["", "41.1", "29.1", "1"],
+                vec!["S1", "41.0", "29.0", "1"],
+                vec!["S1", "41.1", "29.1", "1"],
+            ],
+        );
+        let (_, _, notices) = validate_shapes(&file, None);
+        let lines = |rule: &str| -> Vec<Option<u64>> {
+            notices.iter().filter(|n| n.rule_id == rule).map(|n| n.line).collect()
+        };
+        assert_eq!(lines("SHP_001"), [Some(2), Some(3)]);
+        assert_eq!(lines("SHP_008"), [Some(5)]);
     }
 
     #[test]
@@ -1008,6 +1245,63 @@ mod tests {
             raw_text: Some(text),
             zip_entry_name: None,
         }
+    }
+
+    #[test]
+    fn zip_streamed_points_do_not_keep_doubling_slack() {
+        // Sizes in a ZIP are not trusted, so a streamed shapes.txt grows the point list by
+        // doubling; the slack must be returned before the records leave K2 (mdb-2014: 67.1M
+        // slots for 40.2M points, 1.07 GB).
+        use std::io::Write;
+        let n = 3_000;
+        let mut text = String::from("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n");
+        for i in 0..n {
+            text.push_str(&format!("S{},59.91,10.75,{}\n", i / 100, i % 100));
+        }
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("shapes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let mut file = stream_file(String::new());
+        file.raw_text = None;
+        file.zip_entry_name = Some("shapes.txt".to_string());
+        let (records, _interns, _) = validate_shapes(&file, Some(&zip_bytes));
+        assert_eq!(records.len(), n);
+        assert!(
+            records.capacity() - records.len() <= records.len() / 8,
+            "capacity {} for {} points",
+            records.capacity(),
+            records.len()
+        );
+    }
+
+    #[test]
+    fn zip_entry_line_count_is_exact_and_respects_the_byte_limit() {
+        use std::io::Write;
+        let zip_of = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer
+                .start_file("shapes.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let mut text = String::from("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n");
+        for i in 0..2_500_000u32 {
+            text.push_str(&format!("S{},59.91,10.75,{}\n", i / 100, i % 100));
+        }
+        let count = super::super::stop_times::count_zip_entry_lines;
+        let zb = zip_of(&text);
+        // Header + 2.5M rows, read across many 1 MiB buffers.
+        assert_eq!(count(&zb, "shapes.txt", usize::MAX), Some(2_500_001));
+        // A last line without a trailing newline still counts.
+        assert_eq!(count(&zip_of("a\nb\nc"), "shapes.txt", usize::MAX), Some(3));
+        // The count stops where the stream would (the limit is checked per buffer).
+        let limited = count(&zb, "shapes.txt", 1).unwrap();
+        assert!(limited < 2_500_001 && limited > 0, "limited count {limited}");
+        assert_eq!(count(&zb, "missing.txt", usize::MAX), None);
     }
 
     #[test]

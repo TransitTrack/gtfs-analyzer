@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_service_date, parse_u32,
-    validate_enum, whitespace_trimmed_service_date, RowMap,
+    validate_enum, whitespace_trimmed_service_date, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -32,9 +32,10 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
     let mut records = Vec::new();
     let mut counter = 0u32;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
 
         let service_id = get_raw_field(&row_map, "service_id")
             .unwrap_or("")
@@ -54,8 +55,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                 Some("service_id"),
                 Some(String::new()),
                 None,
-                "service_id zorunludur.".to_string(),
-                "service_id alanını doldurun.",
+                "service_id is required.".to_string(),
+                "Fill in the service_id field.",
             ));
         }
 
@@ -72,7 +73,11 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                     .trim()
                     .parse::<u32>()
                     .map(Some)
-                    .map_err(|_| format!("'{field}' için u32 bekleniyor, alınan: {raw}")),
+                    .map_err(|_| {
+                        super::common::ParseError::gated(format!(
+                            "expected u32 for '{field}', got: {raw}"
+                        ))
+                    }),
                 _ => parse_u32(&row_map, field),
             };
             match parsed_day {
@@ -90,8 +95,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                                 Some(field),
                                 Some(val.to_string()),
                                 Some("0 or 1".to_string()),
-                                format!("{field} alanı 0 veya 1 olmalıdır."),
-                                "Her gün alanını 0 veya 1 olarak ayarlayın.",
+                                format!("{field} must be 0 or 1."),
+                                "Set each day field to 0 or 1.",
                             ));
                         }
                         if val == 1 {
@@ -113,7 +118,7 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                         get_trimmed_field(&row_map, field).map(str::to_string),
                         Some("0 or 1".to_string()),
                         err,
-                        "Her gün alanını 0 veya 1 olarak ayarlayın.",
+                        "Set each day field to 0 or 1.",
                     ));
                 }
             }
@@ -129,8 +134,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                 Some(&row_map), &file.name, Some(line),
                 // The rule is that all SEVEN day fields are 0 TOGETHER; all are named.
                 Some("monday|tuesday|wednesday|thursday|friday|saturday|sunday"), None, None,
-                format!("'{}' takviminde haftalık gün alanlarının tümü 0 — haftalık tekrar yok; servis yalnızca calendar_dates.txt istisnalarıyla aktif olabilir.", service_id),
-                "Bilinçli bir dates-only servisse işlem gerekmez; değilse en az bir gün alanını 1 yapın.",
+                format!("All weekday fields of calendar '{}' are 0 — there is no weekly repetition; the service can only be active through calendar_dates.txt exceptions.", service_id),
+                "If this is an intentional dates-only service, no action needed; otherwise set at least one weekday field to 1.",
             ));
         }
 
@@ -149,8 +154,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                         Some("start_date"),
                         Some(String::new()),
                         None,
-                        "start_date zorunludur.".to_string(),
-                        "start_date alanını YYYYMMDD formatında doldurun.",
+                        "start_date is required.".to_string(),
+                        "Fill in start_date in YYYYMMDD format.",
                     ));
                 }
                 v
@@ -168,7 +173,7 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                     get_trimmed_field(&row_map, "start_date").map(str::to_string),
                     Some("YYYYMMDD".to_string()),
                     err,
-                    "start_date alanını YYYYMMDD formatında doldurun.",
+                    "Fill in start_date in YYYYMMDD format.",
                 ));
                 // The decision above used the raw value; the record carries the trimmed date
                 // (when the error is whitespace-only). Rationale: `whitespace_trimmed_service_date`.
@@ -191,8 +196,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                         Some("end_date"),
                         Some(String::new()),
                         None,
-                        "end_date zorunludur.".to_string(),
-                        "end_date alanını YYYYMMDD formatında doldurun.",
+                        "end_date is required.".to_string(),
+                        "Fill in end_date in YYYYMMDD format.",
                     ));
                 }
                 v
@@ -210,7 +215,7 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                     get_trimmed_field(&row_map, "end_date").map(str::to_string),
                     Some("YYYYMMDD".to_string()),
                     err,
-                    "end_date alanını YYYYMMDD formatında doldurun.",
+                    "Fill in end_date in YYYYMMDD format.",
                 ));
                 whitespace_trimmed_service_date(&row_map, "end_date")
             }
@@ -232,8 +237,8 @@ pub fn validate_calendar(file: &RawFile) -> (Vec<CalendarRecord>, Vec<gtfs_core:
                     Some("end_date"),
                     Some(format!("{}", ed)),
                     Some(format!(">= {}", sd)),
-                    format!("end_date ({ed}), start_date ({sd}) tarihinden önce."),
-                    "end_date tarihini start_date tarihine eşit veya sonrasına ayarlayın.",
+                    format!("end_date ({ed}) is before start_date ({sd})."),
+                    "Set end_date to be equal to or after start_date.",
                 ));
             }
         }

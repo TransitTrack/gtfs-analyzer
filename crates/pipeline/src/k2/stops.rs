@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use super::common::{
     build_row_map, get_lexical_field, get_raw_field, get_trimmed_field, looks_like_iana_timezone,
-    looks_like_url, make_k2_notice, parse_f64, parse_u32, validate_enum, RowMap,
+    looks_like_url, make_k2_notice, parse_f64, parse_u32, validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -45,16 +45,17 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
     let mut stp045_count: usize = 0;
     let mut stp045_examples: Vec<String> = Vec::new();
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
 
         let stop_id = get_raw_field(&row_map, "stop_id").unwrap_or("").to_string();
         let entity_id = (!stop_id.is_empty()).then_some(stop_id.clone());
 
         // STP_002: stop_id required (if the column is absent, ARC_025 takes over → skip)
         if get_raw_field(&row_map, "stop_id").map(str::trim) == Some("") {
-            notices.push(make_k2_notice(
+            let mut notice = make_k2_notice(
                 &mut counter,
                 "STP_002",
                 EntityType::Stop,
@@ -65,9 +66,17 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                 Some("stop_id"),
                 Some(String::new()),
                 None,
-                "stop_id zorunludur.".to_string(),
-                "stop_id alanını doldurun.",
-            ));
+                "stop_id is required.".to_string(),
+                "Fill in the stop_id field.",
+            );
+            // Planner context: the code-less row's name, code and position.
+            let details = notice.details.get_or_insert_with(Default::default);
+            for field in ["stop_name", "stop_code", "stop_lat", "stop_lon"] {
+                if let Some(value) = get_trimmed_field(&row_map, field).filter(|v| !v.is_empty()) {
+                    details.insert(field.to_string(), value.to_string());
+                }
+            }
+            notices.push(notice);
         }
 
         let stop_code = get_trimmed_field(&row_map, "stop_code")
@@ -78,11 +87,16 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
         }
         if let Some(code) = &stop_code {
             if let Some(first_stop) = stop_code_owner.get(code) {
-                notices.push(make_k2_notice(&mut counter, "STP_039", EntityType::Stop, entity_id.clone(),
+                let mut n039 = make_k2_notice(&mut counter, "STP_039", EntityType::Stop, entity_id.clone(),
                     Some(&row_map), &file.name, Some(line), Some("stop_code"), Some(code.clone()),
                     Some("unique within the feed".to_string()),
-                    format!("stop_code '{code}' hem '{first_stop}' hem '{stop_id}' duraklarında kullanılıyor."),
-                    "Her yolcu-facing stop_code değerini feed içinde benzersiz yapın."));
+                    format!("stop_code '{code}' is used by both stop '{first_stop}' and stop '{stop_id}'."),
+                    "Make every rider-facing stop_code unique within the feed.");
+                // Planner context: the stop that already carries the code.
+                n039.details
+                    .get_or_insert_with(Default::default)
+                    .insert("other_stop_id".to_string(), first_stop.clone());
+                notices.push(n039);
             } else {
                 stop_code_owner.insert(code.clone(), stop_id.clone());
             }
@@ -91,7 +105,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
         // STP_028: stop_code is too long (>50 characters)
         if let Some(ref code) = stop_code {
             if code.len() > 50 {
-                notices.push(make_k2_notice(
+                let mut n028 = make_k2_notice(
                     &mut counter,
                     "STP_028",
                     EntityType::Stop,
@@ -103,12 +117,17 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some(code.len().to_string()),
                     Some("≤50".to_string()),
                     format!(
-                        "'{}' durağının stop_code değeri {} karakter; 50 karakteri aşıyor.",
+                        "Stop '{}' has a stop_code of {} characters; it exceeds 50 characters.",
                         stop_id,
                         code.len()
                     ),
-                    "stop_code'u 50 karakterin altında tutun.",
-                ));
+                    "Keep stop_code under 50 characters.",
+                );
+                // Planner context: the code itself.
+                n028.details
+                    .get_or_insert_with(Default::default)
+                    .insert("stop_code".to_string(), code.clone());
+                notices.push(n028);
             }
         }
 
@@ -128,8 +147,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             Some("location_type"),
                             Some(val.to_string()),
                             Some("0-4".to_string()),
-                            format!("location_type {val} geçerli bir değer değil (0-4 olmalı)."),
-                            "location_type alanını 0, 1, 2, 3 veya 4 olarak ayarlayın.",
+                            format!("location_type {val} is not a valid value (must be 0-4)."),
+                            "Set location_type to 0, 1, 2, 3 or 4.",
                         ));
                     }
                 }
@@ -151,7 +170,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     get_trimmed_field(&row_map, "location_type").map(str::to_string),
                     Some("0-4".to_string()),
                     err,
-                    "location_type alanını 0, 1, 2, 3 veya 4 olarak ayarlayın.",
+                    "Set location_type to 0, 1, 2, 3 or 4.",
                 ));
                 None
             }
@@ -177,8 +196,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                 Some("stop_code"),
                 Some(String::new()),
                 None,
-                format!("'{}' durağında stop_code eksik.", stop_id),
-                "Yolcuların tanıyabileceği kısa bir stop_code değeri girin.",
+                format!("Stop '{}' has no stop_code.", stop_id),
+                "Enter a short stop_code that riders can recognise.",
             );
             // The rule is emitted at two scales (per stop / feed summary) but has one message
             // template. Populate count+example even on the individual branch so en/ja/fr text
@@ -206,10 +225,10 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                 Some(String::new()),
                 None,
                 format!(
-                    "'{}' durağı için durak adı (stop_name) zorunludur.",
+                    "A stop name (stop_name) is required for stop '{}'.",
                     stop_id
                 ),
-                "Okunabilir bir stop_name değeri girin.",
+                "Enter a readable stop_name value.",
             ));
         }
 
@@ -228,11 +247,11 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some(name.len().to_string()),
                     Some("≤100".to_string()),
                     format!(
-                        "'{}' durağının stop_name değeri {} karakter; 100 karakteri aşıyor.",
+                        "Stop '{}' has a stop_name of {} characters; it exceeds 100 characters.",
                         stop_id,
                         name.len()
                     ),
-                    "stop_name'i 100 karakterin altında tutun.",
+                    "Keep stop_name under 100 characters.",
                 ));
             }
         }
@@ -268,10 +287,10 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some(desc.clone()),
                     None,
                     format!(
-                        "'{}' durağının stop_name ve stop_desc değerleri aynı: '{}'.",
+                        "Stop '{}' has the same stop_name and stop_desc: '{}'.",
                         stop_id, name
                     ),
-                    "stop_desc, stop_name'den farklı ve daha açıklayıcı bir değer içermelidir.",
+                    "stop_desc should contain a value different from and more descriptive than stop_name.",
                 ));
             }
         }
@@ -292,8 +311,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             Some("stop_lat"),
                             Some(String::new()),
                             Some("[-90, 90]".to_string()),
-                            format!("'{}' durağı için enlem (stop_lat) zorunludur.", stop_id),
-                            "stop_lat alanını ondalıklı enlem değeriyle doldurun.",
+                            format!("A latitude (stop_lat) is required for stop '{}'.", stop_id),
+                            "Fill in stop_lat with a decimal latitude value.",
                         ));
                     }
                     None
@@ -311,8 +330,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             Some("stop_lat"),
                             Some(lat.to_string()),
                             Some("[-90, 90]".to_string()),
-                            format!("stop_lat {lat} değeri [-90, 90] aralığı dışında."),
-                            "stop_lat için -90 ile 90 arasında bir değer girin.",
+                            format!("stop_lat {lat} is outside the range [-90, 90]."),
+                            "Enter a value between -90 and 90 for stop_lat.",
                         ));
                     }
                     Some(lat)
@@ -331,7 +350,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     get_trimmed_field(&row_map, "stop_lat").map(str::to_string),
                     Some("[-90, 90]".to_string()),
                     err,
-                    "stop_lat alanını ondalıklı enlem değeriyle doldurun.",
+                    "Fill in stop_lat with a decimal latitude value.",
                 ));
                 None
             }
@@ -353,8 +372,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             Some("stop_lon"),
                             Some(String::new()),
                             Some("[-180, 180]".to_string()),
-                            format!("'{}' durağı için boylam (stop_lon) zorunludur.", stop_id),
-                            "stop_lon alanını ondalıklı boylam değeriyle doldurun.",
+                            format!("A longitude (stop_lon) is required for stop '{}'.", stop_id),
+                            "Fill in stop_lon with a decimal longitude value.",
                         ));
                     }
                     None
@@ -372,8 +391,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             Some("stop_lon"),
                             Some(lon.to_string()),
                             Some("[-180, 180]".to_string()),
-                            format!("stop_lon {lon} değeri [-180, 180] aralığı dışında."),
-                            "stop_lon için -180 ile 180 arasında bir değer girin.",
+                            format!("stop_lon {lon} is outside the range [-180, 180]."),
+                            "Enter a value between -180 and 180 for stop_lon.",
                         ));
                     }
                     Some(lon)
@@ -392,7 +411,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     get_trimmed_field(&row_map, "stop_lon").map(str::to_string),
                     Some("[-180, 180]".to_string()),
                     err,
-                    "stop_lon alanını ondalıklı boylam değeriyle doldurun.",
+                    "Fill in stop_lon with a decimal longitude.",
                 ));
                 None
             }
@@ -415,8 +434,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some("stop_timezone"),
                     Some(tz.clone()),
                     None,
-                    format!("stop_timezone '{tz}' geçerli bir IANA saat dilimi değil."),
-                    "Geçerli bir IANA saat dilimi girin (örn. Europe/Istanbul).",
+                    format!("stop_timezone '{tz}' is not a valid IANA time zone."),
+                    "Enter a valid IANA timezone (e.g., Europe/Istanbul).",
                 ));
             }
         }
@@ -430,8 +449,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             &mut counter, "STP_013", EntityType::Stop, entity_id.clone(),
                             Some(&row_map), &file.name, Some(line), Some("wheelchair_boarding"),
                             Some(val.to_string()), Some("0, 1 or 2".to_string()),
-                            "wheelchair_boarding 0, 1 veya 2 olmalıdır.".to_string(),
-                            "wheelchair_boarding alanını 0 (bilgi yok), 1 (erişilebilir) veya 2 (erişilemez) olarak ayarlayın.",
+                            "wheelchair_boarding must be 0, 1 or 2.".to_string(),
+                            "Set wheelchair_boarding to 0 (no info), 1 (accessible) or 2 (not accessible).",
                         ));
                     }
                 }
@@ -446,7 +465,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some(&row_map), &file.name, Some(line), Some("wheelchair_boarding"),
                     get_trimmed_field(&row_map, "wheelchair_boarding").map(str::to_string), Some("0, 1 or 2".to_string()),
                     err,
-                    "wheelchair_boarding alanını 0 (bilgi yok), 1 (erişilebilir) veya 2 (erişilemez) olarak ayarlayın.",
+                    "Set wheelchair_boarding to 0 (no info), 1 (accessible) or 2 (not accessible).",
                 ));
                 None
             }
@@ -463,8 +482,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                             &mut counter, "STP_024", EntityType::Stop, entity_id.clone(),
                             Some(&row_map), &file.name, Some(line), Some("stop_access"),
                             Some(val.to_string()), Some("0–2".to_string()),
-                            format!("'{}' durağında stop_access '{val}' geçersiz.", stop_id),
-                            "stop_access için 0 veya 1 kullanın; 2 GTFS tarafından tanımlanmaz.",
+                            super::common::K2Message::parse_failure(format!("Stop '{}' has an invalid stop_access '{val}'.", stop_id)),
+                            "Use 0 or 1 for stop_access; 2 is not defined by GTFS.",
                         ));
                         }
                     }
@@ -486,7 +505,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                         get_trimmed_field(&row_map, "stop_access").map(str::to_string),
                         Some("0–2".to_string()),
                         err,
-                        "stop_access için 0 veya 1 kullanın; 2 GTFS tarafından tanımlanmaz.",
+                        "Use 0 or 1 for stop_access; 2 is not defined by GTFS.",
                     ));
                     None
                 }
@@ -526,17 +545,21 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                 "andén",
                 "plataforma",
             ];
+            // Japanese has no word separators ("1番線" is one alphanumeric token), so these
+            // are matched as substrings. 「番」 alone is NOT listed: "1番" can be the identifier.
+            const PLATFORM_WORDS_JA: &[&str] = &["番線", "のりば", "乗り場", "乗場", "ホーム"];
             let lower = pc.to_lowercase();
             if lower
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|w| PLATFORM_WORDS.contains(&w))
+                || PLATFORM_WORDS_JA.iter().any(|w| pc.contains(w))
             {
                 notices.push(make_k2_notice(
                     &mut counter, "STP_044", EntityType::Stop, entity_id.clone(),
                     Some(&row_map), &file.name, Some(line), Some("platform_code"),
                     Some(pc.to_string()), None,
-                    format!("platform_code '{pc}' gereksiz platform/track sözcüğü içeriyor; yalnız tanımlayıcı olmalı."),
-                    "platform_code'da yalnız platform tanımlayıcısını bırakın (ör. 'Gleis 5' yerine '5').",
+                    format!("platform_code '{pc}' contains an unnecessary platform/track word; it should be the identifier only."),
+                    "Leave only the platform identifier in platform_code (for example '5' instead of 'Gleis 5').",
                 ));
             }
         }
@@ -572,10 +595,10 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some(tts.clone()),
                     None,
                     format!(
-                        "'{}' durağının tts_stop_name değeri '<' veya '>' karakteri içeriyor.",
+                        "Stop '{}' has '<' or '>' in tts_stop_name.",
                         stop_id
                     ),
-                    "tts_stop_name'de HTML/SSML işaret karakterleri kullanmayın.",
+                    "Do not use HTML/SSML markup characters in tts_stop_name.",
                 ));
             }
         }
@@ -598,14 +621,16 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                 None,
                 None,
                 format!(
-                    "'{}' durağında zone_id eksik; ücret hesaplamaları etkilenebilir.",
+                    "Stop '{}' has no zone_id; fare calculations may be affected.",
                     stop_id
                 ),
-                "Ücret hesabı için zone_id alanını doldurun.",
+                "Fill in zone_id for fare calculation.",
             );
             let details = notice.details.get_or_insert_with(Default::default);
             details.insert("affected_stops".to_string(), "1".to_string());
             details.insert("example_stops".to_string(), stop_id.to_string());
+            // A single stop reads as a sentence about that stop, not as a summary of "1 stop(s)".
+            details.insert("message_variant".to_string(), "stop".to_string());
             stp033_pending.push(notice);
         }
 
@@ -628,8 +653,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
                     Some("stop_url"),
                     Some(url.clone()),
                     None,
-                    "stop_url geçerli bir URL değil.".to_string(),
-                    "stop_url için geçerli bir http/https URL'si kullanın.",
+                    "stop_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for stop_url.",
                 ));
             }
         }
@@ -661,9 +686,9 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
     let n = stp022_pending.len();
     if n > 1 && (!any_stop_code_present || n > STP022_AGG_THRESHOLD) {
         let msg = if !any_stop_code_present {
-            format!("Feed genelinde stop_code hiç kullanılmamış: {n} durakta eksik — yolcular durağı kısa kodla tanıyamaz.")
+            format!("stop_code is not used anywhere in the feed: missing on {n} stops — riders cannot recognise a stop by a short code.")
         } else {
-            format!("{n} durakta stop_code eksik (feed'de stop_code kısmen kullanılıyor) — yolcular bu durakları kısa kodla tanıyamaz.")
+            format!("stop_code is missing on {n} stops (the feed uses stop_code partly) — riders cannot recognise these stops by a short code.")
         };
         let examples: Vec<String> = stp022_pending
             .iter()
@@ -675,7 +700,7 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
             None, &file.name, None, Some("stop_code"),
             Some(n.to_string()), None,
             msg,
-            "stops.txt'teki ilgili duraklara yolcuların tanıyabileceği stop_code değerleri ekleyin.",
+            "Add stop_code values riders can recognise to the affected stops in stops.txt.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_stops".to_string(), n.to_string());
@@ -710,9 +735,9 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
             Some(n33.to_string()),
             None,
             format!(
-                "{n33} durakta zone_id eksik — ücret bölgesi tabanlı hesaplamalar etkilenebilir."
+                "zone_id is missing on {n33} stops — zone-based fare calculations may be affected."
             ),
-            "Ücret hesabı gerekiyorsa ilgili duraklara zone_id ekleyin.",
+            "Add zone_id to the affected stops if fares need it.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_stops".to_string(), n33.to_string());
@@ -739,9 +764,9 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
             Some(stp045_count.to_string()),
             None,
             format!(
-                "{stp045_count} durak platform_code taşıyor ama parent_station boş — peron bir istasyona bağlanmamış."
+                "{stp045_count} stops carry platform_code but have no parent_station — the platform is not linked to a station."
             ),
-            "Peronları location_type=1 olan istasyona parent_station ile bağlayın; peron değilse platform_code'u kaldırın.",
+            "Link platforms to their station (location_type=1) through parent_station; if the stop is not a platform, remove platform_code.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_stops".to_string(), stp045_count.to_string());
@@ -765,8 +790,8 @@ pub fn validate_stops(file: &RawFile) -> (Vec<StopRecord>, Vec<gtfs_core::Notice
             None,
             None,
             None,
-            "stops.txt dosyasında hiç durak kaydı yok.".to_string(),
-            "stops.txt'e en az bir durak kaydı ekleyin veya geçerli bir locations.geojson bölgesini stop_times.location_id ile kullanın.",
+            "No stops found in stops.txt.".to_string(),
+            "Add at least one stop record to stops.txt, or reference a valid locations.geojson zone with stop_times.location_id.",
         ));
     }
 
@@ -1179,11 +1204,14 @@ mod tests {
                 vec!["S1", "Ana", "41.0", "29.0", "Gleis 5"],
                 vec!["S2", "Yan", "41.1", "29.1", "Track 2"],
                 vec!["S3", "Üç", "41.2", "29.2", "peron 3"],
+                vec!["S4", "東西駅", "35.0", "139.0", "1番線"],
+                vec!["S5", "東西駅", "35.0", "139.0", "のりばA"],
+                vec!["S6", "東西駅", "35.0", "139.0", "2番乗り場"],
             ],
         );
         let (_, notices) = validate_stops(&file);
         let hits: Vec<_> = notices.iter().filter(|n| n.rule_id == "STP_044").collect();
-        assert_eq!(hits.len(), 3, "must be caught in all three languages: {hits:?}");
+        assert_eq!(hits.len(), 6, "must be caught in all four languages: {hits:?}");
         assert_eq!(hits[0].field.as_deref(), Some("platform_code"));
     }
 
@@ -1207,6 +1235,9 @@ mod tests {
                 vec!["S5", "E", "41.4", "29.4", "Via 4"],
                 // A value containing the word as a PART must not match (word boundary).
                 vec!["S6", "F", "41.5", "29.5", "trackside"],
+                // 「1番」 alone can be the identifier; full-width digits are not this rule's concern.
+                vec!["S7", "G", "35.0", "139.0", "1番"],
+                vec!["S8", "H", "35.0", "139.0", "Ａ"],
             ],
         );
         let (_, notices) = validate_stops(&file);

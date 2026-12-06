@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_lexical_field, get_raw_field, get_trimmed_field, looks_like_email,
-    looks_like_url, make_k2_notice, parse_u32, validate_enum, RowMap,
+    looks_like_url, make_k2_notice, parse_u32, validate_enum, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -36,10 +36,15 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
     let mut missing_id_first: Option<u64> = None;
     let mut no_role_count: u64 = 0;
     let mut no_role_first: Option<u64> = None;
+    // Planner context for the summaries: the organization of the first affected row.
+    let mut missing_id_org: Option<String> = None;
+    let mut no_role_org: Option<String> = None;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let attribution_id = get_raw_field(&row_map, "attribution_id")
             .filter(|v| !v.trim().is_empty())
             .map(str::to_string);
@@ -49,6 +54,9 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
             missing_id_count += 1;
             if missing_id_first.is_none() {
                 missing_id_first = Some(line);
+                missing_id_org = get_trimmed_field(&row_map, "organization_name")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
             }
         }
 
@@ -68,8 +76,8 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
                 Some("organization_name"),
                 Some(String::new()),
                 None,
-                "organization_name zorunludur.".to_string(),
-                "organization_name alanını doldurun.",
+                "organization_name is required.".to_string(),
+                "Fill in the organization_name field.",
             ));
         }
 
@@ -111,6 +119,7 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
             no_role_count += 1;
             if no_role_first.is_none() {
                 no_role_first = Some(line);
+                no_role_org = Some(organization_name.clone()).filter(|v| !v.is_empty());
             }
         }
 
@@ -130,8 +139,8 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
                     Some("attribution_url"),
                     Some(url.to_string()),
                     None,
-                    "attribution_url geçerli bir URL değil.".to_string(),
-                    "attribution_url için geçerli bir http/https URL'si kullanın.",
+                    "attribution_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for attribution_url.",
                 ));
             }
         }
@@ -152,8 +161,8 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
                     Some("attribution_email"),
                     Some(email.to_string()),
                     None,
-                    "attribution_email geçerli bir e-posta adresi değil.".to_string(),
-                    "attribution_email için geçerli bir e-posta adresi kullanın.",
+                    "attribution_email is not a valid email address.".to_string(),
+                    "Use a valid e-mail address for attribution_email.",
                 ));
             }
         }
@@ -168,6 +177,23 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
             .filter(|v| !v.trim().is_empty())
             .map(str::to_string);
 
+        // Planner context: whose attribution the row is and what it is attached to, as written.
+        // Only `details` keys are added.
+        for finding in &mut notices[first_notice..] {
+            let details = finding.details.get_or_insert_with(Default::default);
+            for (key, value) in [
+                ("organization_name", Some(organization_name.as_str())),
+                ("agency_id", agency_id.as_deref()),
+                ("route_id", route_id.as_deref()),
+                ("trip_id", trip_id.as_deref()),
+            ] {
+                if let Some(value) = value.filter(|v| !v.is_empty()) {
+                    if !details.contains_key(key) {
+                        details.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
+        }
         records.push(AttributionRecord {
             attribution_id,
             organization_name,
@@ -197,10 +223,15 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
             Some(format!("{missing_id_count} rows")),
             None,
             format!(
-                "attributions.txt dosyasındaki {missing_id_count} kayıtta attribution_id yok                  (ör. satır {first}); bu kayıtlar tekrarda ayrılamaz."
+                "attributions.txt has {missing_id_count} records without attribution_id (e.g. line {first}); these records cannot be told apart."
             ),
-            "Her attribution kaydına benzersiz bir attribution_id atayın.",
+            "Assign a unique attribution_id to each attribution record.",
         ));
+        if let (Some(org), Some(last)) = (missing_id_org, notices.last_mut()) {
+            last.details
+                .get_or_insert_with(Default::default)
+                .insert("example_organization".to_string(), org);
+        }
     }
 
     if let Some(first) = no_role_first {
@@ -215,12 +246,17 @@ pub fn validate_attributions(file: &RawFile) -> (Vec<AttributionRecord>, Vec<gtf
             // The rule is that all three role fields are empty TOGETHER; all three are named.
             Some("is_producer|is_operator|is_authority"),
             Some(format!("{no_role_count} rows")),
-            Some("en az bir rol = 1".to_string()),
+            Some("at least one role = 1".to_string()),
             format!(
-                "attributions.txt dosyasındaki {no_role_count} kayıtta hiçbir attribution rolü                  tanımlı değil (ör. satır {first})."
+                "No attribution role is set on {no_role_count} records in attributions.txt (e.g. line {first})."
             ),
-            "is_producer, is_operator veya is_authority değerinden en az birini 1 olarak ayarlayın.",
+            "Set at least one of is_producer, is_operator or is_authority to 1.",
         ));
+        if let (Some(org), Some(last)) = (no_role_org, notices.last_mut()) {
+            last.details
+                .get_or_insert_with(Default::default)
+                .insert("example_organization".to_string(), org);
+        }
     }
 
     (records, notices)
@@ -254,8 +290,8 @@ fn parse_role_enum(
                         Some(field),
                         Some(v.to_string()),
                         Some("0 or 1".to_string()),
-                        format!("{field} alanı 0 veya 1 olmalıdır."),
-                        "Her attribution rol alanını 0 veya 1 olarak ayarlayın.",
+                        format!("{field} must be 0 or 1."),
+                        "Set each attribution role field to 0 or 1.",
                     ));
                 }
             }
@@ -274,7 +310,7 @@ fn parse_role_enum(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 Some("0 or 1".to_string()),
                 err,
-                "Her attribution rol alanını 0 veya 1 olarak ayarlayın.",
+                "Set each attribution role field to 0 or 1.",
             ));
             None
         }

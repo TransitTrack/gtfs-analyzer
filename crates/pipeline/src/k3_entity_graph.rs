@@ -159,8 +159,8 @@ fn build_agencies(
                 rec.line,
                 "agency_id",
                 Some(aid.clone()),
-                format!("agency_id '{aid}' tekrarlanıyor (ilk görünüm: satır {prev_line})."),
-                "Her işleticiye benzersiz bir agency_id atayın.",
+                format!("agency_id '{aid}' repeats (first seen: line {prev_line})."),
+                "Assign a unique agency_id to each agency.",
             ));
         } else {
             map.agencies.insert(aid.clone(), idx);
@@ -194,7 +194,7 @@ fn build_stops(
         }
         if let Some(&prev_idx) = map.stops.get(sid.as_str()) {
             let prev_line = records.stops[prev_idx].line;
-            notices.push(make_notice(
+            let mut n = make_notice(
                 ctr,
                 "STP_001",
                 EntityType::Stop,
@@ -205,11 +205,27 @@ fn build_stops(
                 "stop_id",
                 Some(sid.clone()),
                 format!(
-                    "'{}' durağı tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Stop '{}' repeats (first seen: line {prev_line}).",
                     sid
                 ),
-                "Her durağa benzersiz bir stop_id atayın.",
-            ));
+                "Assign a unique stop_id to each stop.",
+            );
+            // Planner context: both rows' names and positions, so the card can show and map
+            // the two places one code points to.
+            let first = &records.stops[prev_idx];
+            let mut d = std::collections::BTreeMap::new();
+            d.insert("first_line".to_string(), prev_line.to_string());
+            for (prefix, stop) in [("first_", first), ("", rec)] {
+                if let Some(name) = stop.stop_name.as_deref().filter(|v| !v.trim().is_empty()) {
+                    d.insert(format!("{prefix}name"), name.to_string());
+                }
+                if let (Some(lat), Some(lon)) = (stop.stop_lat, stop.stop_lon) {
+                    d.insert(format!("{prefix}lat"), lat.to_string());
+                    d.insert(format!("{prefix}lon"), lon.to_string());
+                }
+            }
+            n.details = Some(d.into());
+            notices.push(n);
         } else {
             map.stops.insert(sid.clone(), idx);
         }
@@ -231,7 +247,7 @@ fn build_routes(
         }
         if let Some(&prev_idx) = map.routes.get(rid.as_str()) {
             let prev_line = records.routes[prev_idx].line;
-            notices.push(make_notice(
+            let mut n = make_notice(
                 ctr,
                 "RTS_001",
                 EntityType::Route,
@@ -242,11 +258,28 @@ fn build_routes(
                 "route_id",
                 Some(rid.clone()),
                 format!(
-                    "'{}' hattı tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Route '{}' repeats (first seen: line {prev_line}).",
                     rid
                 ),
-                "Her rotaya benzersiz bir route_id atayın.",
-            ));
+                "Assign a unique route_id to each route record.",
+            );
+            // Planner context: what each of the two rows says the route is.
+            let first = &records.routes[prev_idx];
+            let mut d = std::collections::BTreeMap::new();
+            d.insert("first_line".to_string(), prev_line.to_string());
+            for (prefix, route) in [("first_", first), ("", rec)] {
+                if let Some(v) = route.route_short_name.as_deref() {
+                    d.insert(format!("{prefix}short_name"), v.to_string());
+                }
+                if let Some(v) = route.route_long_name.as_deref() {
+                    d.insert(format!("{prefix}long_name"), v.to_string());
+                }
+                if let Some(v) = route.route_type {
+                    d.insert(format!("{prefix}type"), v.to_string());
+                }
+            }
+            n.details = Some(d.into());
+            notices.push(n);
         } else {
             map.routes.insert(rid.clone(), idx);
         }
@@ -269,7 +302,7 @@ fn build_trips(
         if let Some(&prev_idx) = map.trips.get(tid.as_str()) {
             let prev_line = records.trips[prev_idx].line;
             let tid_s = tid.to_string();
-            notices.push(make_notice(
+            let mut n = make_notice(
                 ctr,
                 "TRP_001",
                 EntityType::Trip,
@@ -280,11 +313,16 @@ fn build_trips(
                 "trip_id",
                 Some(tid_s),
                 format!(
-                    "'{}' sefer kodu tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Trip code '{}' repeats (first seen: line {prev_line}).",
                     tid
                 ),
-                "Her sefere benzersiz bir trip_id atayın.",
-            ));
+                "Assign a unique trip_id to each trip.",
+            );
+            // Planner context: the line where the trip code was first written.
+            n.details
+                .get_or_insert_with(Default::default)
+                .insert("first_line", prev_line.to_string());
+            notices.push(n);
         } else {
             map.trips.insert(tid.to_string(), idx);
         }
@@ -307,7 +345,7 @@ fn build_services(
             continue;
         }
         if let Some(&prev_line) = seen_cal.get(sid.as_str()) {
-            notices.push(make_notice(
+            let mut n = make_notice(
                 ctr,
                 "CAL_001",
                 EntityType::Service,
@@ -318,11 +356,16 @@ fn build_services(
                 "service_id",
                 Some(sid.clone()),
                 format!(
-                    "'{}' takvim kodu tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Calendar code '{}' repeats (first seen: line {prev_line}).",
                     sid
                 ),
-                "Her hizmet kaydına benzersiz bir service_id atayın.",
-            ));
+                "Assign a unique service_id to each calendar record.",
+            );
+            // Planner context: the line where the calendar was first written.
+            n.details
+                .get_or_insert_with(Default::default)
+                .insert("first_line", prev_line.to_string());
+            notices.push(n);
         } else {
             seen_cal.insert(sid.clone(), rec.line);
             map.services.insert(sid.clone());
@@ -382,8 +425,8 @@ fn build_pathways(
                 rec.line,
                 "pathway_id",
                 Some(pid.clone()),
-                format!("pathway_id '{pid}' tekrarlanıyor (ilk görünüm: satır {prev_line})."),
-                "Her geçide benzersiz bir pathway_id atayın.",
+                format!("pathway_id '{pid}' repeats (first seen: line {prev_line})."),
+                "Assign a unique pathway_id to each pathway record.",
             ));
         } else {
             map.pathways.insert(pid.clone(), idx);
@@ -416,9 +459,15 @@ fn build_levels(
                 rec.line,
                 "level_id",
                 Some(lid.clone()),
-                format!("level_id '{lid}' tekrarlanıyor (ilk görünüm: satır {prev_line})."),
-                "Her katmana benzersiz bir level_id atayın.",
+                format!("level_id '{lid}' repeats (first seen: line {prev_line})."),
+                "Assign a unique level_id to each level.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::levels::LEVEL_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             map.levels.insert(lid.clone(), idx);
         }
@@ -451,10 +500,10 @@ fn build_fare_attrs(
                 "fare_id",
                 Some(fid.clone()),
                 format!(
-                    "'{}' ücret tarifesi tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Fare '{}' repeats (first seen: line {prev_line}).",
                     fid
                 ),
-                "Her tarife kaydına benzersiz bir fare_id atayın.",
+                "Assign a unique fare_id to each fare record.",
             ));
         } else {
             map.fare_attrs.insert(fid.clone(), idx);
@@ -488,11 +537,17 @@ fn build_fares_v2(
                 "area_id",
                 Some(rec.area_id.clone()),
                 format!(
-                    "'{}' alan kodu tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Area code '{}' repeats (first seen: line {prev_line}).",
                     rec.area_id
                 ),
-                "Her alana benzersiz bir area_id atayın.",
+                "Assign a unique area_id to each area record.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::areas::AREA_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             map.areas.insert(rec.area_id.clone(), idx);
         }
@@ -514,9 +569,15 @@ fn build_fares_v2(
                 rec.line,
                 "network_id",
                 Some(rec.network_id.clone()),
-                format!("'{}' ağ kodu tekrarlanıyor.", rec.network_id),
-                "Her ağa benzersiz bir network_id atayın.",
+                format!("Network code '{}' repeats.", rec.network_id),
+                "Assign a unique network_id to each network record.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::networks::NETWORK_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             map.network_ids.insert(rec.network_id.clone());
         }
@@ -557,11 +618,17 @@ fn build_fares_v2(
                 "rider_category_id",
                 Some(rec.rider_category_id.clone()),
                 format!(
-                    "'{}' yolcu kategorisi tekrarlanıyor.",
+                    "Rider category '{}' repeats.",
                     rec.rider_category_id
                 ),
-                "Her yolcu kategorisine benzersiz bir rider_category_id atayın.",
+                "Assign a unique rider_category_id to each rider category.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::rider_categories::RIDER_CATEGORY_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             map.rider_category_ids.insert(rec.rider_category_id.clone());
         }
@@ -585,11 +652,17 @@ fn build_fares_v2(
                 "fare_media_id",
                 Some(rec.fare_media_id.clone()),
                 format!(
-                    "'{}' ödeme aracı tekrarlanıyor (ilk görünüm: satır {prev_line}).",
+                    "Fare media '{}' repeats (first seen: line {prev_line}).",
                     rec.fare_media_id
                 ),
-                "Her ödeme aracına benzersiz bir fare_media_id atayın.",
+                "Assign a unique fare_media_id to each fare media record.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::fare_media::FARE_MEDIA_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             map.fare_media_ids.insert(rec.fare_media_id.clone(), idx);
         }
@@ -620,9 +693,15 @@ fn build_fares_v2(
                 Some(rec.fare_product_id.clone()), Some(rec.fare_product_id.clone()),
                 "fare_products.txt", rec.line, "fare_product_id|rider_category_id|fare_media_id",
                 Some(rec.fare_product_id.clone()),
-                format!("'{}' ücret ürünü aynı (rider_category_id, fare_media_id) kombinasyonuyla tekrarlanıyor (ilk görünüm: satır {prev_line}).", rec.fare_product_id),
-                "Her (fare_product_id, rider_category_id, fare_media_id) kombinasyonu benzersiz olmalıdır.",
+                format!("Fare product '{}' repeats with the same (rider_category_id, fare_media_id) combination (first seen: line {prev_line}).", rec.fare_product_id),
+                "Each (fare_product_id, rider_category_id, fare_media_id) combination must be unique; the same fare_product_id may repeat with a different rider category or media.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::fare_products::FARE_PRODUCT_FIELDS,
+                &mut notices[at..],
+            );
         } else {
             seen_pk.insert(pk, rec.line);
         }
@@ -932,7 +1011,7 @@ mod tests {
                 None,
                 2,
             ),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let result = build(&records);
         let pts = result.entity_map.shape_points.get("SHP1").unwrap();
@@ -1020,7 +1099,7 @@ mod tests {
     #[test]
     fn zone_ids_collected_from_stops() {
         let mut records = empty_records();
-        let mut row: std::collections::HashMap<String, String> = Default::default();
+        let mut row = crate::k2::common::RowMap::default();
         row.insert("zone_id".into(), "ZoneA".into());
         records.stops = vec![StopRecord {
             stop_id: "S1".into(),

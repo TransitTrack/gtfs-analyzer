@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_u32, validate_enum,
-    RowMap,
+    RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -19,6 +19,30 @@ pub struct FareTransferRuleRecord {
     pub line: u64,
 }
 
+/// Planner context for fare transfer rule findings (K2 and K4): the rule's fields as written,
+/// so the card can say which transfer is meant. Only `details` keys are added; a key the
+/// finding already carries is kept.
+pub fn add_transfer_rule_context(row: &RowMap, findings: &mut [gtfs_core::Notice]) {
+    for finding in findings {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for key in [
+            "from_leg_group_id",
+            "to_leg_group_id",
+            "fare_product_id",
+            "fare_transfer_type",
+            "transfer_count",
+            "duration_limit",
+            "duration_limit_type",
+        ] {
+            if let Some(value) = get_trimmed_field(row, key).filter(|v| !v.is_empty()) {
+                if !details.contains_key(key) {
+                    details.insert(key.to_string(), value.to_string());
+                }
+            }
+        }
+    }
+}
+
 pub fn validate_fare_transfer_rules(
     file: &RawFile,
 ) -> (Vec<FareTransferRuleRecord>, Vec<gtfs_core::Notice>) {
@@ -26,9 +50,11 @@ pub fn validate_fare_transfer_rules(
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let from_leg = get_raw_field(&row_map, "from_leg_group_id")
             .filter(|v| !v.trim().is_empty())
             .map(str::to_string);
@@ -49,8 +75,8 @@ pub fn validate_fare_transfer_rules(
                             Some("fare_transfer_type"),
                             Some(v.to_string()),
                             Some("0–2".to_string()),
-                            "fare_transfer_type geçerli bir enum değeri değil.".to_string(),
-                            "0, 1 veya 2 kullanın.",
+                            "fare_transfer_type is not a valid enum value.".to_string(),
+                            "Use 0, 1 or 2.",
                         ));
                     }
                 } else if get_trimmed_field(&row_map, "fare_transfer_type") == Some("") {
@@ -65,8 +91,8 @@ pub fn validate_fare_transfer_rules(
                         Some("fare_transfer_type"),
                         None,
                         Some("0–2".to_string()),
-                        "fare_transfer_type zorunludur.".to_string(),
-                        "0, 1 veya 2 kullanın.",
+                        "fare_transfer_type is required.".to_string(),
+                        "Use 0, 1 or 2.",
                     ));
                 }
                 value
@@ -84,7 +110,7 @@ pub fn validate_fare_transfer_rules(
                     get_trimmed_field(&row_map, "fare_transfer_type").map(str::to_string),
                     Some("0–2".to_string()),
                     err,
-                    "Geçerli bir fare_transfer_type değeri girin.",
+                    "Enter a valid fare_transfer_type value.",
                 ));
                 None
             }
@@ -105,8 +131,8 @@ pub fn validate_fare_transfer_rules(
                             Some("duration_limit_type"),
                             Some(v.to_string()),
                             Some("0–3".to_string()),
-                            "duration_limit_type geçerli bir enum değeri değil.".to_string(),
-                            "0, 1, 2 veya 3 kullanın.",
+                            "duration_limit_type is not a valid enum value.".to_string(),
+                            "Use 0, 1, 2 or 3.",
                         ));
                     }
                 }
@@ -125,7 +151,7 @@ pub fn validate_fare_transfer_rules(
                     get_trimmed_field(&row_map, "duration_limit_type").map(str::to_string),
                     Some("0–3".to_string()),
                     err,
-                    "Geçerli bir duration_limit_type değeri girin.",
+                    "Enter a valid duration_limit_type value.",
                 ));
                 None
             }
@@ -146,8 +172,8 @@ pub fn validate_fare_transfer_rules(
                             Some("duration_limit"),
                             Some(v.to_string()),
                             Some("> 0".to_string()),
-                            "duration_limit pozitif olmalıdır.".to_string(),
-                            "duration_limit alanını pozitif bir saniye değerine ayarlayın.",
+                            "duration_limit must be positive.".to_string(),
+                            "Set duration_limit to a positive number of seconds.",
                         ));
                     }
                 }
@@ -166,7 +192,7 @@ pub fn validate_fare_transfer_rules(
                     get_trimmed_field(&row_map, "duration_limit").map(str::to_string),
                     Some("> 0".to_string()),
                     err,
-                    "duration_limit için pozitif bir saniye değeri girin.",
+                    "Enter a positive number of seconds for duration_limit.",
                 ));
                 None
             }
@@ -184,10 +210,10 @@ pub fn validate_fare_transfer_rules(
                 Some(line),
                 Some("duration_limit"),
                 None,
-                Some("dolu".to_string()),
-                "duration_limit_type tanımlandığında duration_limit de belirtilmelidir."
+                Some("non-empty".to_string()),
+                "duration_limit must also be set when duration_limit_type is defined."
                     .to_string(),
-                "duration_limit alanını doldurun ya da duration_limit_type'ı kaldırın.",
+                "Fill in duration_limit or remove duration_limit_type.",
             ));
         }
 
@@ -210,8 +236,8 @@ pub fn validate_fare_transfer_rules(
                         Some("transfer_count"),
                         Some(v.to_string()),
                         Some("-1 or > 0".to_string()),
-                        "transfer_count -1 veya pozitif bir tam sayı olmalıdır.".to_string(),
-                        "-1 (sınırsız) veya 1 gibi pozitif bir değer girin.",
+                        "transfer_count must be -1 or a positive integer.".to_string(),
+                        "Enter -1 (unlimited) or a positive value such as 1.",
                     ));
                     None
                 }
@@ -227,8 +253,8 @@ pub fn validate_fare_transfer_rules(
                         Some("transfer_count"),
                         Some(raw.clone()),
                         Some("-1 or > 0".to_string()),
-                        "transfer_count sayısal bir değer değil.".to_string(),
-                        "-1 (sınırsız) veya pozitif bir tam sayı girin.",
+                        "transfer_count is not a numeric value.".to_string(),
+                        "Enter -1 (unlimited) or a positive integer.",
                     ));
                     None
                 }
@@ -253,17 +279,17 @@ pub fn validate_fare_transfer_rules(
             if f == t && transfer_count_raw.is_none() {
                 notices.push(make_k2_notice(
                     &mut counter, "FTR_009", EntityType::Row, entity_id.clone(), Some(&row_map),
-                    &file.name, Some(line), Some("transfer_count"), None, Some("dolu".to_string()),
-                    "from_leg_group_id ile to_leg_group_id aynı olduğunda transfer_count zorunludur.".to_string(),
-                    "transfer_count girin (-1 = sınırsız veya pozitif bir değer).",
+                    &file.name, Some(line), Some("transfer_count"), None, Some("non-empty".to_string()),
+                    "transfer_count is required when from_leg_group_id equals to_leg_group_id.".to_string(),
+                    "Enter transfer_count (-1 unlimited or a positive value).",
                 ));
             } else if f != t && transfer_count_raw.is_some() {
                 notices.push(make_k2_notice(
                     &mut counter, "FTR_010", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("transfer_count"),
-                    transfer_count_raw.clone(), Some("(boş)".to_string()),
-                    "from_leg_group_id ile to_leg_group_id farklı olduğunda transfer_count tanımlanamaz.".to_string(),
-                    "transfer_count alanını kaldırın ya da leg gruplarını eşitleyin.",
+                    transfer_count_raw.clone(), Some("(empty)".to_string()),
+                    "transfer_count cannot be defined when from_leg_group_id differs from to_leg_group_id.".to_string(),
+                    "Remove transfer_count or make the leg groups equal.",
                 ));
             }
         }
@@ -280,13 +306,14 @@ pub fn validate_fare_transfer_rules(
                 Some(line),
                 Some("duration_limit_type"),
                 None,
-                Some("dolu".to_string()),
-                "duration_limit tanımlandığında duration_limit_type de belirtilmelidir."
+                Some("non-empty".to_string()),
+                "duration_limit_type must also be set when duration_limit is defined."
                     .to_string(),
-                "duration_limit_type alanını (0–3) doldurun ya da duration_limit'i kaldırın.",
+                "Fill duration_limit_type (0–3) or remove duration_limit.",
             ));
         }
 
+        add_transfer_rule_context(&row_map, &mut notices[first_notice..]);
         records.push(FareTransferRuleRecord {
             from_leg_group_id: from_leg,
             to_leg_group_id: to_leg,

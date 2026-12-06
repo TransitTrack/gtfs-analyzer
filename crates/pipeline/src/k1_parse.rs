@@ -19,6 +19,11 @@ macro_rules! k1dbg {
 
 // ── GTFS file lists ───────────────────────────────────────────────────────────
 
+/// Whether `file` is one of the GTFS files K1 treats as required.
+pub fn is_required_file(file: &str) -> bool {
+    REQUIRED_FILES.contains(&file)
+}
+
 const REQUIRED_FILES: &[&str] = &[
     "agency.txt",
     "stops.txt",
@@ -61,6 +66,7 @@ pub(crate) const KNOWN_FILES: &[&str] = &[
     "pathways.txt",
     "levels.txt",
     "feed_info.txt",
+    "licenses.txt",
     "translations.txt",
     "attributions.txt",
     "route_networks.txt",
@@ -216,6 +222,27 @@ const MAX_PREALLOC: usize = 64 * 1024 * 1024; // 64 MiB
 const MAX_ZIP_ENTRIES: usize = 100_000;
 const MAX_ZIP_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GEOJSON_BYTES: u64 = 64 * 1024 * 1024;
+/// LOC_011 topology checks compare vertex/segment pairs (O(n²) per polygon). The 64 MiB
+/// byte cap still allows ~2M vertices, so the pair work is budgeted per file: a polygon
+/// whose n² no longer fits is not topology-checked (security review 11-12, #2).
+/// 250M pairs ≈ a few seconds worst case; one polygon up to ~15.8k vertices fits alone.
+pub(crate) const LOC011_PAIR_BUDGET: u64 = 250_000_000;
+
+/// File-level LOC_011 work budget; `skipped` records that at least one polygon was
+/// NOT topology-checked so the run is reported as PARTIAL (`K1::LOC_011`).
+pub(crate) struct TopologyBudget {
+    pub(crate) remaining: u64,
+    pub(crate) skipped: bool,
+}
+
+impl TopologyBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: LOC011_PAIR_BUDGET,
+            skipped: false,
+        }
+    }
+}
 
 /// Initial capacity for a K1 raw-file buffer: cap the declared size at [`MAX_PREALLOC`] and
 /// return at least 1 (a zero-capacity allocation is pointless).
@@ -296,7 +323,7 @@ fn diagnose_unreadable_zip(zip_bytes: &[u8]) -> Option<ZipDiagnosis> {
             kind: "cd_signature",
             params: vec![("cd_offset", cd_offset.to_string()), ("eocd", eocd.to_string())],
             text: format!(
-                "merkez dizin {cd_offset}. bayta işaret ediyor ama orada merkez dizin imzası yok (EOCD {eocd}. baytta okunabildi)"
+                "the central directory points to byte {cd_offset}, but there is no central directory signature there (EOCD read at byte {eocd})"
             ),
         });
     }
@@ -312,7 +339,7 @@ fn diagnose_unreadable_zip(zip_bytes: &[u8]) -> Option<ZipDiagnosis> {
                     ("entry_count", entry_count.to_string()),
                 ],
                 text: format!(
-                    "merkez dizin {cursor}. bayttan sonra okunamıyor (beklenen girdi sayısı: {entry_count})"
+                    "the central directory cannot be read past byte {cursor} (expected entries: {entry_count})"
                 ),
             });
         }
@@ -332,7 +359,7 @@ fn diagnose_unreadable_zip(zip_bytes: &[u8]) -> Option<ZipDiagnosis> {
             return Some(ZipDiagnosis {
                 kind: "local_header",
                 text: format!(
-                    "'{name}' yerel başlığı {local_offset}. bayta göre bozuk (imza yok); EOCD ve merkez dizin sağlam, bir önceki girdinin sıkıştırılmış verisi taşmış olabilir"
+                    "the local header of '{name}' at byte {local_offset} is corrupt (no signature); the EOCD and central directory are intact, so the previous entry's compressed data may have overrun it"
                 ),
                 params: vec![("name", name), ("local_offset", local_offset.to_string())],
             });
@@ -345,7 +372,7 @@ fn diagnose_unreadable_zip(zip_bytes: &[u8]) -> Option<ZipDiagnosis> {
     Some(ZipDiagnosis {
         kind: "entry_data",
         params: Vec::new(),
-        text: "EOCD, merkez dizin ve tüm yerel başlıklar yerinde; bozukluk girdilerin sıkıştırılmış verisinde olabilir"
+        text: "the EOCD, the central directory and all local headers are in place; the corruption may be in the entries' compressed data"
             .to_string(),
     })
 }
@@ -441,7 +468,7 @@ fn read_fatal<R: Read>(
                 FatalError::new(
                     FatalCode::DecompressionLimit,
                     format!(
-                        "'{raw_name}' sıkıştırma koruması sınırını aştı: {}",
+                        "'{raw_name}' exceeded the decompression guard: {}",
                         trip.describe()
                     ),
                 )
@@ -452,7 +479,7 @@ fn read_fatal<R: Read>(
         }
         None => FatalError::new(
             FatalCode::ZipUnreadable,
-            format!("'{raw_name}' okunamadı: {e}"),
+            format!("'{raw_name}' could not be read: {e}"),
         )
         .variant("entry_read")
         .param("file", raw_name)
@@ -492,6 +519,76 @@ fn strip_bom(bytes: &[u8]) -> (&[u8], bool) {
     }
 }
 
+/// ARC_002/ARC_003 evidence: where the first invalid UTF-8 byte is, so the planner can find the
+/// broken name (line, the readable text just before it, the raw bytes). `offset_base` is the
+/// number of bytes stripped before `bytes` (a BOM), so the offset counts from the file's start.
+fn add_utf8_error_context(notice: &mut Notice, bytes: &[u8], err: std::str::Utf8Error, offset_base: usize) {
+    let pos = err.valid_up_to();
+    let line = 1 + bytes[..pos].iter().filter(|&&b| b == b'\n').count();
+    let line_start = bytes[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    // `bytes[..pos]` is valid UTF-8 by definition of `valid_up_to`.
+    let before = std::str::from_utf8(&bytes[line_start..pos]).unwrap_or_default();
+    let skip = before.chars().count().saturating_sub(40);
+    let before: String = before.chars().skip(skip).collect();
+    let bad_len = err.error_len().unwrap_or(bytes.len() - pos).clamp(1, 4);
+    let bad: Vec<String> = bytes[pos..(pos + bad_len).min(bytes.len())]
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let details = notice.details.get_or_insert_with(Default::default);
+    details.insert("invalid_line", line.to_string());
+    details.insert("invalid_byte_offset", (offset_base + pos).to_string());
+    details.insert("invalid_bytes", bad.join(" "));
+    details.insert("text_before", before);
+}
+
+/// ARC_002/ARC_003 cause: does a non-UTF-8 file read as Shift_JIS (CP932), the encoding
+/// Japanese Excel and older Windows tools save CSV in?
+///
+/// Strict on purpose, so Latin-1 / Windows-1252 text is not taken for Japanese:
+/// every non-ASCII byte must decode as Shift_JIS (a lead byte 0x81–0x9F / 0xE0–0xFC with a
+/// trail byte 0x40–0x7E / 0x80–0xFC, or a half-width katakana byte 0xA1–0xDF), there must be
+/// at least 3 two-byte characters, and at least 80 % of them must start with a kana or kanji
+/// lead byte (0x82–0x9F, 0xE0–0xEA). Latin-1 letters (0xC0–0xFF) followed by ASCII fail the
+/// trail-byte rule, and Windows-1252 quotes (0x91–0x94) are rarely followed by a trail byte.
+/// Reads at most the first 64 KiB.
+fn looks_like_shift_jis(bytes: &[u8]) -> bool {
+    let bytes = &bytes[..bytes.len().min(64 * 1024)];
+    let (mut pairs, mut japanese) = (0u32, 0u32);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x00..=0x7F | 0xA1..=0xDF => i += 1,
+            0x81..=0x9F | 0xE0..=0xFC => {
+                let Some(&t) = bytes.get(i + 1) else {
+                    // A pair cut by the 64 KiB window is not evidence either way.
+                    break;
+                };
+                if !matches!(t, 0x40..=0x7E | 0x80..=0xFC) {
+                    return false;
+                }
+                pairs += 1;
+                if matches!(b, 0x82..=0x9F | 0xE0..=0xEA) {
+                    japanese += 1;
+                }
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    pairs >= 3 && japanese * 5 >= pairs * 4
+}
+
+/// Adds the Shift_JIS cause to an ARC_002/ARC_003 notice (message variant + details).
+fn add_shift_jis_cause(notice: &mut Notice, message: String, remediation: &str) {
+    notice.message = message;
+    notice.remediation = remediation.into();
+    let details = notice.details.get_or_insert_with(Default::default);
+    details.insert("message_variant", "shift_jis".to_string());
+    details.insert("likely_encoding", "Shift_JIS".to_string());
+}
+
 fn has_malformed_eol(bytes: &[u8]) -> bool {
     bytes
         .iter()
@@ -515,7 +612,117 @@ pub(crate) struct Rfc4180Acc {
     pub example: Option<String>,
     /// Violation type — two separate spec sentences (see the `ARC_033` card).
     pub kind: Option<&'static str>,
+    /// Broken rows grouped by (column, cell as written). A planner fixes a VALUE once — e.g. a
+    /// stop name with quotes repeated on 216 stop_times rows — not 216 rows one by one.
+    pub groups: Vec<Arc033Group>,
+    group_index: rustc_hash::FxHashMap<(usize, String), usize>,
+    /// Rows past `ARC033_MAX_GROUPS` distinct values: counted in `rows`, not grouped.
+    pub ungrouped_rows: u64,
+    /// (line, group) of every grouped row, so the K1 tokenizer — which sees the row before it is
+    /// complete — can attach row context afterwards (`attach_rows`).
+    row_groups: Vec<(u64, usize)>,
+    last_group: Option<usize>,
     last_line: u64,
+}
+
+/// One distinct broken value.
+#[derive(Default, Clone)]
+pub(crate) struct Arc033Group {
+    pub col: usize,
+    pub value: String,
+    pub rows: u64,
+    /// First `ARC033_GROUP_LINES` lines (header = 1), ascending.
+    pub lines: Vec<u64>,
+    /// Distinct ids of the rows' own records (trip/stop/route…), first `ARC033_GROUP_IDS`.
+    pub ids: Vec<String>,
+    /// Stop of the first row (stop_times only), to tell a stop name repeated as a headsign.
+    pub stop: Option<String>,
+    /// Only blanks follow the closing quote (`"100"␠␠␠`): fixed-width padding. Every value is
+    /// different but the fault is the same, so such rows are grouped by COLUMN, not by value.
+    pub trailing_space: bool,
+}
+
+/// `"…"` followed only by blanks: the value itself is fine, the padding breaks RFC 4180.
+fn arc033_trailing_space(cell: &str) -> bool {
+    let Some(end) = cell.rfind('"') else { return false };
+    let tail = &cell[end + 1..];
+    cell.starts_with('"') && end > 0 && !tail.is_empty() && tail.chars().all(|c| c == ' ' || c == '\t')
+}
+
+/// Distinct values kept per file (the card lists one row per value).
+pub(crate) const ARC033_MAX_GROUPS: usize = 100;
+/// Line numbers kept per value (technical details only).
+pub(crate) const ARC033_GROUP_LINES: usize = 10;
+/// Record ids kept per value; enough to name every route of a repeated stop name.
+pub(crate) const ARC033_GROUP_IDS: usize = 500;
+/// `row_groups` bound; past it K1 rows simply get no context.
+const ARC033_ROW_GROUPS: usize = 200_000;
+
+/// Longest cell kept per example; a longer one ends with `…` so the reader knows it was cut.
+/// Stream readers pass one character more so the cut can be detected here.
+pub(crate) const ARC033_VALUE_CHARS: usize = 80;
+
+/// Column that names the row's own record, so the planner can say WHICH trip/stop/route the
+/// broken row belongs to. `None` for files without one.
+pub(crate) fn arc033_id_index(headers: &[String], file: &str) -> Option<usize> {
+    let column = match file {
+        "stop_times.txt" | "trips.txt" | "frequencies.txt" => "trip_id",
+        "stops.txt" => "stop_id",
+        "routes.txt" => "route_id",
+        "calendar.txt" | "calendar_dates.txt" => "service_id",
+        "shapes.txt" => "shape_id",
+        "agency.txt" => "agency_id",
+        _ => return None,
+    };
+    headers.iter().position(|h| h == column)
+}
+
+fn arc033_clip(cell: &str) -> String {
+    let mut out: String = cell.chars().take(ARC033_VALUE_CHARS).collect();
+    if cell.chars().nth(ARC033_VALUE_CHARS).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+impl Rfc4180Acc {
+    /// Planner evidence for the ARC_033 summary.
+    /// `headers` turns each example's column index into its name.
+    pub fn details(&self, headers: &[String]) -> gtfs_core::NoticeDetails {
+        let mut d = std::collections::BTreeMap::new();
+        d.insert("affected_rows".to_string(), self.rows.to_string());
+        d.insert("issue".to_string(), rfc4180_issue_code(self.kind.unwrap_or(RFC4180_BARE_QUOTE)).to_string());
+        if let Some(example) = &self.example {
+            d.insert("example_value".to_string(), example.clone());
+        }
+        // Largest group first: the value that breaks the most rows is the first thing to fix.
+        let mut order: Vec<&Arc033Group> = self.groups.iter().collect();
+        order.sort_by(|a, b| b.rows.cmp(&a.rows).then(a.lines.first().cmp(&b.lines.first())));
+        for (i, g) in order.iter().enumerate() {
+            d.insert(format!("group_{i}_value"), g.value.clone());
+            if let Some(name) = headers.get(g.col) {
+                d.insert(format!("group_{i}_field"), name.clone());
+            }
+            d.insert(format!("group_{i}_rows"), g.rows.to_string());
+            d.insert(
+                format!("group_{i}_lines"),
+                g.lines.iter().map(u64::to_string).collect::<Vec<_>>().join(", "),
+            );
+            if !g.ids.is_empty() {
+                d.insert(format!("group_{i}_ids"), g.ids.join(","));
+            }
+            if let Some(stop) = &g.stop {
+                d.insert(format!("group_{i}_stop"), stop.clone());
+            }
+            if g.trailing_space {
+                d.insert(format!("group_{i}_issue"), "spaces_after_closing_quote".to_string());
+            }
+        }
+        if self.ungrouped_rows > 0 {
+            d.insert("ungrouped_rows".to_string(), self.ungrouped_rows.to_string());
+        }
+        d.into()
+    }
 }
 
 /// GTFS File Requirements uses two separate sentences, and both are in scope for this rule:
@@ -523,11 +730,10 @@ pub(crate) struct Rfc4180Acc {
 /// marks."* and *"In addition, each quotation mark in the field value must be preceded with
 /// a quotation mark."*
 const ARC033_REMEDIATION: &str =
-    "Tırnak veya virgül içeren alan değerlerini tırnak içine alın; değerin içindeki her \
-tırnağı ikiye katlayarak kaçırın (\"12\"\" Street\").";
+    "Quote any field value that contains a quotation mark or a comma, and double every quotation mark inside it (\"12\"\" Street\").";
 
-pub(crate) const RFC4180_BARE_QUOTE: &str = "tırnaksız alan tırnak işareti içeriyor";
-pub(crate) const RFC4180_AFTER_CLOSE: &str = "kapanış tırnağından sonra karakter var";
+pub(crate) const RFC4180_BARE_QUOTE: &str = "unquoted field contains a quote";
+pub(crate) const RFC4180_AFTER_CLOSE: &str = "characters after the closing quote";
 
 pub(crate) fn rfc4180_issue_code(kind: &str) -> &'static str {
     match kind {
@@ -537,12 +743,39 @@ pub(crate) fn rfc4180_issue_code(kind: &str) -> &'static str {
 }
 
 impl Rfc4180Acc {
-    pub(crate) fn observe(&mut self, line: u64, kind: &'static str, example: &str) {
+    pub(crate) fn observe(&mut self, line: u64, kind: &'static str, example: &str, col: usize) {
         if self.last_line != line || self.rows == 0 {
             self.last_line = line;
             self.rows += 1;
             if self.first_line.is_none() {
                 self.first_line = Some(line);
+            }
+            let trailing_space = kind == RFC4180_AFTER_CLOSE && arc033_trailing_space(example);
+            let value = arc033_clip(example);
+            // Padding rows share one group per column ("\0" cannot occur in a cell value).
+            let key = (col, if trailing_space { "\0trailing_space".to_string() } else { value.clone() });
+            let gi = match self.group_index.get(&key) {
+                Some(&gi) => Some(gi),
+                None if self.groups.len() < ARC033_MAX_GROUPS => {
+                    self.groups.push(Arc033Group { col, value, trailing_space, ..Default::default() });
+                    self.group_index.insert(key, self.groups.len() - 1);
+                    Some(self.groups.len() - 1)
+                }
+                None => None,
+            };
+            self.last_group = gi;
+            match gi {
+                Some(gi) => {
+                    let g = &mut self.groups[gi];
+                    g.rows += 1;
+                    if g.lines.len() < ARC033_GROUP_LINES {
+                        g.lines.push(line);
+                    }
+                    if self.row_groups.len() < ARC033_ROW_GROUPS {
+                        self.row_groups.push((line, gi));
+                    }
+                }
+                None => self.ungrouped_rows += 1,
             }
         }
         if self.kind.is_none() {
@@ -551,6 +784,48 @@ impl Rfc4180Acc {
         if self.example.is_none() {
             let e: String = example.chars().take(40).collect();
             self.example = Some(e);
+        }
+    }
+
+    /// Stream readers: the full row is known right after `observe`; attach its record id and
+    /// (stop_times) its stop to the row's group.
+    pub(crate) fn attach_row<T: AsRef<str>>(&mut self, line: u64, row: &[T], headers: &[String], file: &str) {
+        if self.last_line != line {
+            return;
+        }
+        let Some(gi) = self.last_group else { return };
+        let id = arc033_id_index(headers, file).and_then(|i| row.get(i)).map(|v| v.as_ref());
+        let stop = (file == "stop_times.txt")
+            .then(|| headers.iter().position(|h| h == "stop_id"))
+            .flatten()
+            .and_then(|i| row.get(i))
+            .map(|v| v.as_ref());
+        self.attach_group(gi, id, stop);
+    }
+
+    fn attach_group(&mut self, gi: usize, id: Option<&str>, stop: Option<&str>) {
+        let g = &mut self.groups[gi];
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            if g.ids.len() < ARC033_GROUP_IDS && !g.ids.iter().any(|x| x == id) {
+                g.ids.push(id.to_string());
+            }
+        }
+        if g.stop.is_none() {
+            g.stop = stop.filter(|s| !s.is_empty()).map(str::to_string);
+        }
+    }
+
+    /// K1: the tokenizer saw each broken row before it was complete; attach context from the
+    /// finished rows (`records[i]` is line `i + 2`).
+    pub(crate) fn attach_rows(&mut self, records: &[Vec<SmolStr>], headers: &[String], file: &str) {
+        let pending = std::mem::take(&mut self.row_groups);
+        let id_col = arc033_id_index(headers, file);
+        let stop_col = (file == "stop_times.txt").then(|| headers.iter().position(|h| h == "stop_id")).flatten();
+        for (line, gi) in pending {
+            let Some(row) = line.checked_sub(2).and_then(|i| records.get(i as usize)) else { continue };
+            let id = id_col.and_then(|c| row.get(c)).map(|v| v.as_str());
+            let stop = stop_col.and_then(|c| row.get(c)).map(|v| v.as_str());
+            self.attach_group(gi, id, stop);
         }
     }
 
@@ -568,6 +843,34 @@ impl Rfc4180Acc {
         if self.example.is_none() {
             self.example = other.example.clone();
         }
+        self.ungrouped_rows += other.ungrouped_rows;
+        for og in &other.groups {
+            let key = (og.col, if og.trailing_space { "\0trailing_space".to_string() } else { og.value.clone() });
+            match self.group_index.get(&key) {
+                Some(&gi) => {
+                    let g = &mut self.groups[gi];
+                    g.rows += og.rows;
+                    // Each chunk kept its own first lines, so the union holds the global first ones.
+                    g.lines.extend_from_slice(&og.lines);
+                    g.lines.sort_unstable();
+                    g.lines.dedup();
+                    g.lines.truncate(ARC033_GROUP_LINES);
+                    for id in &og.ids {
+                        if g.ids.len() < ARC033_GROUP_IDS && !g.ids.contains(id) {
+                            g.ids.push(id.clone());
+                        }
+                    }
+                    if g.stop.is_none() {
+                        g.stop = og.stop.clone();
+                    }
+                }
+                None if self.groups.len() < ARC033_MAX_GROUPS => {
+                    self.groups.push(og.clone());
+                    self.group_index.insert(key, self.groups.len() - 1);
+                }
+                None => self.ungrouped_rows += og.rows,
+            }
+        }
     }
 }
 
@@ -582,6 +885,28 @@ impl Rfc4180Acc {
 fn tokenize_csv(
     text: &str,
     max_data_rows: Option<usize>,
+) -> Result<(Vec<Vec<SmolStr>>, bool, Rfc4180Acc), String> {
+    let mut unlimited = usize::MAX;
+    let mut exceeded = false;
+    tokenize_csv_budgeted(text, max_data_rows, &mut unlimited, &mut exceeded)
+}
+
+/// Archive-wide cap on CSV cells K1 materialises for buffered (non-stream) files.
+/// A cell costs ≥24 B (`SmolStr`) even when empty, so a body of bare commas expands
+/// ~24× in memory; this bounds that amplification (security review 11-12, #3).
+/// 50M cells caps this at ~1.2 GiB of `SmolStr`. Measured 11-12: with 150M a 2.2 MB
+/// ZIP of bare commas still peaked at 3.2 GB RSS (3.9 GB without any budget). The
+/// large tables stop_times/shapes/trips/calendar_dates are streamed and not counted.
+pub(crate) const K1_MAX_BUFFERED_CELLS: usize = 50_000_000;
+
+/// `tokenize_csv` with a shared cell budget. When the budget runs out, tokenizing
+/// stops immediately (also inside one very wide row) and `*exceeded` is set; the
+/// caller must then discard the file instead of validating a truncated copy.
+fn tokenize_csv_budgeted(
+    text: &str,
+    max_data_rows: Option<usize>,
+    cell_budget: &mut usize,
+    exceeded: &mut bool,
 ) -> Result<(Vec<Vec<SmolStr>>, bool, Rfc4180Acc), String> {
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -603,6 +928,7 @@ fn tokenize_csv(
         loop {
             if bytes[pos] == b'"' {
                 // Quoted field — converting to SmolStr requires a temporary String.
+                let field_start = pos;
                 pos += 1;
                 let mut buf = String::new();
                 let mut closed = false;
@@ -627,13 +953,12 @@ fn tokenize_csv(
                     }
                 }
                 if !closed {
-                    return Err("Kapanmamış tırnak işareti (unclosed quote)".to_string());
+                    return Err("unclosed quote".to_string());
                 }
                 // RFC 4180: a delimiter must follow a closing quote. If it does not, a quote
                 // inside the field was NOT ESCAPED (`"Broadway"Ave`). Until now the tokenizer
                 // silently split the record here — and data was lost.
                 if pos < n && !matches!(bytes[pos], b',' | b'\n' | b'\r') {
-                    rfc.observe(line_no, RFC4180_AFTER_CLOSE, &buf);
                     // 🔴 The remaining text is appended to the SAME field; no NEW field is opened.
                     //
                     // The old behavior closed the field here and split a cell such as
@@ -643,7 +968,7 @@ fn tokenize_csv(
                     // finding that "route_id is required" for `RTS_031` — exactly the 7 rows
                     // counted by ARC_033.
                     //
-                    // The violation is still reported (by the `observe` above); what changes is
+                    // The violation is still reported (by the `observe` below); what changes is
                     // that the violation does NOT CORRUPT THE DATA. Python's `csv` module uses
                     // the same tolerance.
                     while pos < n && !matches!(bytes[pos], b',' | b'\n' | b'\r') {
@@ -657,6 +982,10 @@ fn tokenize_csv(
                             pos += ch.len_utf8();
                         }
                     }
+                    // Example = the cell AS WRITTEN, quotes included. `buf` stopped at the stray
+                    // quote and dropped the very part the planner must see (mdb-1271:
+                    // `"Gen.a.e.f."nila"-Różana"` was shown as `Gen.a.e.f.`).
+                    rfc.observe(line_no, RFC4180_AFTER_CLOSE, &text[field_start..pos], record.len());
                 }
                 record.push(SmolStr::new(&buf));
             } else {
@@ -674,7 +1003,7 @@ fn tokenize_csv(
                     pos += 1;
                 }
                 if bare_quote {
-                    rfc.observe(line_no, RFC4180_BARE_QUOTE, &text[start..pos]);
+                    rfc.observe(line_no, RFC4180_BARE_QUOTE, &text[start..pos], record.len());
                 }
                 record.push(SmolStr::new(&text[start..pos]));
             }
@@ -685,6 +1014,10 @@ fn tokenize_csv(
             match bytes[pos] {
                 b',' => {
                     pos += 1;
+                    if record.len() >= *cell_budget {
+                        *exceeded = true;
+                        break;
+                    }
                     if pos >= n {
                         // Trailing comma with no newline: push an empty field.
                         record.push(SmolStr::new(""));
@@ -707,7 +1040,13 @@ fn tokenize_csv(
             }
         }
 
+        if *exceeded || record.len() > *cell_budget {
+            *exceeded = true;
+            *cell_budget = 0;
+            break;
+        }
         if !(record.is_empty() || record.len() == 1 && record[0].is_empty()) {
+            *cell_budget -= record.len();
             col_hint = record.len();
             records.push(record);
             if let Some(max) = max_data_rows {
@@ -862,18 +1201,39 @@ pub(crate) struct Dq016Acc {
     pub rows: u64,
     pub cols: std::collections::BTreeSet<String>,
     pub samples: std::collections::BTreeMap<String, String>,
+    /// Planner context per sampled column: the sample's line and the record it belongs to (the
+    /// value of the file's key column on that row, raw), so the card can name and map it.
+    sample_records: std::collections::BTreeMap<String, (u64, String)>,
+    /// The key column (name, index), chosen once from the headers; `Some(None)` when none.
+    key: Option<Option<(String, usize)>>,
     pub first_line: Option<u64>,
     last_line: u64,
 }
+
+/// DQ_016 record column: the column naming the row's record, in this order (stop_times and
+/// frequencies by trip, trips by trip, stops by stop, routes by route…); otherwise the first
+/// `*_id` column.
+const DQ016_KEY_COLUMNS: [&str; 9] = [
+    "trip_id",
+    "stop_id",
+    "route_id",
+    "shape_id",
+    "service_id",
+    "agency_id",
+    "fare_id",
+    "pathway_id",
+    "level_id",
+];
 
 impl Dq016Acc {
     /// Processes one row. `values`/`headers` must have the same order.
     pub fn observe<'a>(
         &mut self,
         line: u64,
-        values: impl Iterator<Item = &'a str>,
+        values: impl Iterator<Item = &'a str> + Clone,
         headers: &[String],
     ) {
+        let record_values = values.clone();
         for (i, s) in values.enumerate() {
             if s == s.trim() {
                 continue;
@@ -889,9 +1249,21 @@ impl Dq016Acc {
                 }
             }
             self.cols.insert(name.to_string());
-            self.samples
-                .entry(name.to_string())
-                .or_insert_with(|| s.to_string());
+            if !self.samples.contains_key(name) {
+                self.samples.insert(name.to_string(), s.to_string());
+                // Once per column: the record this first sample sits on.
+                let key = self.key.get_or_insert_with(|| {
+                    DQ016_KEY_COLUMNS
+                        .iter()
+                        .find_map(|k| headers.iter().position(|h| h == k))
+                        .or_else(|| headers.iter().position(|h| h.ends_with("_id")))
+                        .map(|idx| (headers[idx].clone(), idx))
+                });
+                if let Some((_, idx)) = key {
+                    let record = record_values.clone().nth(*idx).unwrap_or("").to_string();
+                    self.sample_records.insert(name.to_string(), (line, record));
+                }
+            }
         }
     }
 
@@ -905,6 +1277,12 @@ impl Dq016Acc {
         self.cols.extend(other.cols);
         for (field, sample) in other.samples {
             self.samples.entry(field).or_insert(sample);
+        }
+        for (field, record) in other.sample_records {
+            self.sample_records.entry(field).or_insert(record);
+        }
+        if self.key.is_none() {
+            self.key = other.key;
         }
         self.first_line = match (self.first_line, other.first_line) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -926,7 +1304,7 @@ impl Dq016Acc {
         Some((
             format!("{} rows", self.rows),
             format!(
-                "'{file_name}' dosyasında {} satırda baştaki/sondaki boşluk var; etkilenen sütunlar: {cols}.",
+                "'{file_name}' has leading/trailing whitespace on {} rows; affected columns: {cols}.",
                 self.rows
             ),
             cols,
@@ -963,6 +1341,22 @@ impl Dq016Acc {
         ]
         .into_iter()
         .collect();
+        // Planner context: the same samples one per column (sorted), value kept raw so the card
+        // can show where the whitespace sits.
+        // Each sample also carries its line and the record it sits on (the key column's value).
+        for (i, (field, value)) in self.samples.iter().enumerate() {
+            details.insert(format!("sample_{i}_field"), field.clone());
+            details.insert(format!("sample_{i}_value"), value.clone());
+            if let Some((line, record)) = self.sample_records.get(field) {
+                details.insert(format!("sample_{i}_line"), line.to_string());
+                if !record.is_empty() {
+                    details.insert(format!("sample_{i}_record"), record.clone());
+                }
+            }
+        }
+        if let Some(Some((column, _))) = &self.key {
+            details.insert("record_field".to_string(), column.clone());
+        }
 
         // If the raw form cannot be read but the trimmed form can, whitespace alone hides a typed
         // value. Text fields (" Durak Adı ") are not numbers in either form, so they are omitted.
@@ -1022,7 +1416,7 @@ pub(crate) fn is_identity_column(col: &str) -> bool {
 }
 
 pub(crate) const DQ016_REMEDIATION: &str =
-    "Değerlerdeki gereksiz baştaki/sondaki boşlukları kaldırın; ayraç olarak ', ' değil ',' kullanın.";
+    "Trim leading and trailing whitespace from all field values.";
 
 /// In zip 9, `name()` returns a `Result`: a non-UTF-8 name is decoded as cp437 and errors only
 /// on an inaccessible branch. It is still not swallowed silently; it is reported as "ZIP could
@@ -1030,7 +1424,7 @@ pub(crate) const DQ016_REMEDIATION: &str =
 fn entry_name_error(index: usize, e: &zip::result::ZipError) -> FatalError {
     FatalError::new(
         FatalCode::ZipUnreadable,
-        format!("ZIP girdisinin adı çözülemedi (index {index}): {e}"),
+        format!("The name of ZIP entry {index} could not be decoded: {e}"),
     )
     .variant("entry_index")
     .param("index", index)
@@ -1052,9 +1446,10 @@ fn entry_name_error(index: usize, e: &zip::result::ZipError) -> FatalError {
 pub(crate) fn arc012_check(
     file_name: &str,
     line: u64,
-    row_len: usize,
-    header_count: usize,
-) -> Option<(String, &'static str, String, bool)> {
+    row: &[impl AsRef<str>],
+    headers: &[String],
+) -> Option<(String, &'static str, String, bool, Option<gtfs_core::NoticeDetails>)> {
+    let (row_len, header_count) = (row.len(), headers.len());
     if row_len == header_count {
         return None;
     }
@@ -1062,13 +1457,13 @@ pub(crate) fn arc012_check(
     let (msg, tip) = if short {
         let missing = header_count - row_len;
         (
-            format!("'{file_name}' {line}. satırda sondaki {missing} isteğe bağlı alan atlanmış ({row_len} sütun, başlık: {header_count})."),
-            "CSV'de sondaki boş alanlar atlanabilir; zorunlu alanlar boş bırakılmamalıdır.",
+            format!("'{file_name}' line {line} omits {missing} trailing optional fields ({row_len} columns, header: {header_count})."),
+            "Trailing empty fields may be omitted in CSV; required fields must not be left empty.",
         )
     } else {
         (
-            format!("'{file_name}' {line}. satırda fazla alan: {row_len} (beklenen {header_count}) — kaçmamış virgül veya format hatası."),
-            "Her satırın başlık sayısı kadar virgülle ayrılmış değer içerdiğinden emin olun.",
+            format!("'{file_name}' line {line} has extra fields: {row_len} (expected {header_count}) — an unescaped comma or a format error."),
+            "Ensure each row contains exactly as many comma-separated values as the header.",
         )
     };
     Some((
@@ -1076,7 +1471,76 @@ pub(crate) fn arc012_check(
         tip,
         format!("{row_len} columns (expected {header_count})"),
         short,
+        extra_fields_cause(row, headers),
     ))
+}
+
+/// Why a row has more fields than the header, when the row itself shows it (ARC_012 `details`):
+/// * `unquoted_comma` — "Bed, Bath & Beyond" without quotes: the extra fields start with the space of
+///   the prose and belong to one text column. A genuinely extra field has no such space.
+/// * `decimal_comma` — coordinates written `38,4186,27,1258`.
+/// * `trailing_comma` — the extra fields are empty, end the row and no other cause shows.
+fn extra_fields_cause(
+    row: &[impl AsRef<str>],
+    headers: &[String],
+) -> Option<gtfs_core::NoticeDetails> {
+    let extra = row.len().checked_sub(headers.len()).filter(|&n| n > 0)?;
+    let cell = |i: usize| row.get(i).map_or("", |v| v.as_ref());
+    let column = |i: usize| headers[i].trim();
+    let found = |cause: &str, i: usize, value: String| {
+        let mut d = gtfs_core::NoticeDetails::default();
+        d.insert("message_variant", cause);
+        d.insert("cause_column", column(i).to_string());
+        d.insert("cause_value", value.chars().take(120).collect::<String>());
+        Some(d)
+    };
+
+    let number =
+        |v: &str, max: i32| v.trim().parse::<i32>().is_ok_and(|n| (-max..=max).contains(&n));
+    let fraction = |v: &str| v.trim().len() > 2 && v.trim().bytes().all(|b| b.is_ascii_digit());
+    if extra == 2 {
+        let at = (1..headers.len())
+            .find(|&i| column(i - 1).ends_with("_lat") && column(i).ends_with("_lon"));
+        if let Some(i) = at.map(|lon| lon - 1) {
+            if number(cell(i), 90)
+                && fraction(cell(i + 1))
+                && number(cell(i + 2), 180)
+                && fraction(cell(i + 3))
+            {
+                return found("decimal_comma", i, format!("{},{}", cell(i), cell(i + 1)));
+            }
+        }
+    }
+
+    let spaced = |i: usize| cell(i).starts_with(' ') && !cell(i).trim().is_empty();
+    let mut places = (0..headers.len()).filter(|&i| {
+        ["_name", "_desc", "_headsign"].iter().any(|end| column(i).ends_with(end))
+            && (i + 1..=i + extra).all(spaced)
+            // A file that writes ", " between all its fields has no prose to show.
+            && !spaced(i)
+            && !spaced(i + extra + 1)
+    });
+    let Some(i) = places.next() else {
+        // Last: a row shifted by one of the causes above can end with its own empty fields.
+        if !(headers.len()..row.len()).all(|i| cell(i).trim().is_empty()) {
+            return None;
+        }
+        let mut d = gtfs_core::NoticeDetails::default();
+        d.insert("message_variant", "trailing_comma");
+        d.insert("cause_column", "");
+        d.insert("cause_value", "");
+        return Some(d);
+    };
+    if places.next().is_some() {
+        return None;
+    }
+    // The text around the first comma; a long description would otherwise be cut before it.
+    let before = cell(i);
+    let skipped = before.chars().count().saturating_sub(50);
+    let before: String = before.chars().skip(skipped).collect();
+    let after: Vec<&str> = (i + 1..=i + extra).map(cell).collect();
+    let cut = if skipped > 0 { "…" } else { "" };
+    found("unquoted_comma", i, format!("{cut}{before},{}", after.join(",")))
 }
 
 /// ARC_021: searches the row for an unprintable/problematic character and returns the first
@@ -1103,24 +1567,64 @@ pub(crate) fn arc034_is_header_repeat<S: AsRef<str>>(row: &[S], headers: &[Strin
             .all(|(v, h)| v.as_ref().trim() == h.trim())
 }
 
-pub(crate) fn arc021_bad_char<'a>(values: impl Iterator<Item = &'a str>) -> Option<u32> {
-    for val in values {
-        for ch in val.chars() {
-            if ch.is_alphanumeric() || ch.is_whitespace() {
-                continue;
-            }
-            let cp = ch as u32;
-            let is_bad = (cp < 32 && cp != 9)
-                || cp == 127
-                || (0xD800..=0xDFFF).contains(&cp)
-                || (0xE000..=0xF8FF).contains(&cp)
-                || (0xFFF0..=0xFFFF).contains(&cp);
-            if is_bad {
-                return Some(cp);
-            }
-        }
+fn arc021_is_bad(ch: char) -> bool {
+    if ch.is_alphanumeric() || ch.is_whitespace() {
+        return false;
     }
-    None
+    let cp = ch as u32;
+    (cp < 32 && cp != 9)
+        || cp == 127
+        || (0xD800..=0xDFFF).contains(&cp)
+        || (0xE000..=0xF8FF).contains(&cp)
+        || (0xFFF0..=0xFFFF).contains(&cp)
+}
+
+pub(crate) fn arc021_bad_char<'a>(values: impl Iterator<Item = &'a str>) -> Option<u32> {
+    values.flat_map(str::chars).find(|&ch| arc021_is_bad(ch)).map(|ch| ch as u32)
+}
+
+/// ARC_021 evidence: the column holding the first problematic character and the value around
+/// it (up to 20 characters each side), the character shown as `⟨U+XXXX⟩` since it is invisible.
+pub(crate) fn add_arc021_context<'a>(
+    notice: &mut Notice,
+    headers: &[String],
+    values: impl Iterator<Item = &'a str>,
+) {
+    add_char_context(notice, headers, values, arc021_is_bad);
+}
+
+/// ARC_030 evidence, same shape as ARC_021: the column and the value around the tab/line break.
+pub(crate) fn add_arc030_context<'a>(
+    notice: &mut Notice,
+    headers: &[String],
+    values: impl Iterator<Item = &'a str>,
+) {
+    add_char_context(notice, headers, values, |ch| matches!(ch, '\t' | '\n' | '\r'));
+}
+
+fn add_char_context<'a>(
+    notice: &mut Notice,
+    headers: &[String],
+    values: impl Iterator<Item = &'a str>,
+    is_bad: impl Fn(char) -> bool,
+) {
+    for (col, val) in values.enumerate() {
+        let chars: Vec<char> = val.chars().collect();
+        let Some(at) = chars.iter().position(|&ch| is_bad(ch)) else {
+            continue;
+        };
+        let start = at.saturating_sub(20);
+        let end = (at + 21).min(chars.len());
+        let mut excerpt: String = chars[start..at].iter().collect();
+        excerpt.push_str(&format!("⟨U+{:04X}⟩", chars[at] as u32));
+        excerpt.extend(&chars[at + 1..end]);
+        let details = notice.details.get_or_insert_with(Default::default);
+        if let Some(name) = headers.get(col) {
+            details.insert("field_name", name.trim().to_string());
+        }
+        details.insert("value_excerpt", excerpt);
+        return;
+    }
 }
 
 /// ARC_030: searches a field value for a tab, line feed, or carriage return and returns the first
@@ -1148,15 +1652,15 @@ pub(crate) fn arc030_bad_whitespace<'a>(values: impl Iterator<Item = &'a str>) -
 
 pub(crate) fn arc030_message(file_name: &str, cp: u32) -> String {
     let kind = match cp {
-        9 => "sekme (TAB)",
-        10 => "satır sonu (LF)",
-        _ => "satır başı (CR)",
+        9 => "tab (TAB)",
+        10 => "line feed (LF)",
+        _ => "carriage return (CR)",
     };
-    format!("'{file_name}' dosyasında bir alan değeri {kind} karakteri içeriyor (U+{cp:04X}).")
+    format!("'{file_name}' has a field value containing a {kind} character (U+{cp:04X}).")
 }
 
 pub(crate) const ARC030_REMEDIATION: &str =
-    "Alan değerlerindeki sekme ve satır sonu karakterlerini kaldırın; çok satırlı metni tek satıra indirin.";
+    "Remove tabs and line breaks from field values; collapse multi-line text onto a single line.";
 
 // ── ARC_032: HTML tag / comment / escape sequence ─────────────────────────────
 //
@@ -1293,6 +1797,8 @@ pub(crate) struct Arc032Acc {
     pub cols: std::collections::BTreeSet<String>,
     pub first_line: Option<u64>,
     pub example: Option<String>,
+    /// Column and whole value of `example` (planner evidence).
+    example_field: Option<(String, String)>,
     last_line: u64,
 }
 
@@ -1330,6 +1836,7 @@ impl Arc032Acc {
             self.cols.insert(name.to_string());
             if self.example.is_none() {
                 self.example = Some(found);
+                self.example_field = Some((name.to_string(), s.to_string()));
             }
         }
     }
@@ -1341,6 +1848,7 @@ impl Arc032Acc {
         self.cols.extend(other.cols);
         if self.example.is_none() {
             self.example = other.example;
+            self.example_field = other.example_field;
         }
         self.first_line = match (self.first_line, other.first_line) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1364,12 +1872,27 @@ impl Arc032Acc {
         Some((
             example.to_string(),
             format!(
-                "'{file_name}' dosyasında {} satırda HTML işareti var (ör. '{example}'); \
-                 etkilenen sütunlar: {cols}.",
+                "'{file_name}' has HTML markup on {} rows (e.g. '{example}'); affected columns: {cols}.",
                 self.rows
             ),
             cols,
         ))
+    }
+}
+
+impl Arc032Acc {
+    /// Planner evidence for the summary: affected rows and the first value with its column.
+    pub fn details(&self) -> gtfs_core::NoticeDetails {
+        let mut d = std::collections::BTreeMap::new();
+        d.insert("affected_rows".to_string(), self.rows.to_string());
+        if let Some(markup) = &self.example {
+            d.insert("example_markup".to_string(), markup.clone());
+        }
+        if let Some((field, value)) = &self.example_field {
+            d.insert("example_field".to_string(), field.clone());
+            d.insert("example_value".to_string(), value.clone());
+        }
+        d.into()
     }
 }
 
@@ -1496,8 +2019,7 @@ impl Arc037Acc {
         Some((
             value.clone(),
             format!(
-                "'{file_name}' dosyasında {} satırda ID alanı ASCII dışı karakter içeriyor \
-                 (ör. {col}='{value}'); etkilenen sütunlar: {cols}.",
+                "'{file_name}' has non-ASCII characters in an ID field on {} rows (e.g. {col}='{value}'); affected columns: {cols}.",
                 self.rows
             ),
             cols,
@@ -1505,23 +2027,37 @@ impl Arc037Acc {
     }
 }
 
+impl Arc037Acc {
+    /// Planner evidence for the summary: affected rows and the first ID value with its column.
+    pub fn details(&self) -> gtfs_core::NoticeDetails {
+        let mut d = std::collections::BTreeMap::new();
+        d.insert("affected_rows".to_string(), self.rows.to_string());
+        if let Some((field, value)) = &self.example {
+            d.insert("example_field".to_string(), field.clone());
+            d.insert("example_value".to_string(), value.clone());
+        }
+        d.into()
+    }
+}
+
 pub(crate) const ARC037_REMEDIATION: &str =
-    "ID değerlerinde yalnız yazdırılabilir ASCII karakterler kullanın; ID'ler yolculara \
-     gösterilmez, görünen ad için name/desc alanları vardır.";
+    "Use only printable ASCII characters in ID values; IDs are not shown to riders, the name and description fields carry the display text.";
 
 pub(crate) const ARC032_REMEDIATION: &str =
-    "HTML etiketlerini ve karakter kaçışlarını alan değerlerinden kaldırın; \
-     GTFS alanları düz metin taşır ve tüketiciler bu işaretleri olduğu gibi gösterir.";
+    "Remove HTML tags and character escapes from field values; GTFS fields carry plain text and consumers display this markup literally.";
 
 pub(crate) fn arc021_message(file_name: &str, cp: u32) -> String {
     // Do not say "non-ASCII": the rule deliberately exempts valid Unicode letters (ü, ö, 漢字…);
     // only control/DEL/surrogate/private-use characters are flagged. The message must not claim
     // more than the rule does (VBB German-text discussion, 2026-07-24).
-    format!("'{file_name}' dosyasında yazdırılamaz veya sorunlu karakter içeren değer var (U+{cp:04X}).")
+    format!("'{file_name}' has a value with a non-printable or problematic character (U+{cp:04X}).")
 }
 
 pub(crate) const ARC021_REMEDIATION: &str =
-    "Alan değerlerindeki kontrol/yazdırılamaz karakterleri kaldırın; geçerli Unicode harfler (ü, ö, 漢字 vb.) sorun değildir.";
+    "Remove control/non-printable characters from field values; valid Unicode letters (e.g. ü, ö, 漢字) are fine.";
+
+/// Unknown columns listed individually per file before ARC_017 switches to one summary notice.
+pub const ARC_017_MAX_PER_FILE: usize = 100;
 
 /// Column names defined in the GTFS specification (ARC_017).
 /// `translations.txt::table_name` carries a table name without its extension; the column list
@@ -1726,6 +2262,11 @@ fn known_columns(filename: &str) -> &'static [&'static str] {
             "feed_version",
             "feed_contact_email",
             "feed_contact_url",
+        ],
+        "licenses.txt" => &[
+            "licensed_table_name",
+            "license_spdx_id",
+            "custom_license_url",
         ],
         "translations.txt" => &[
             "table_name",
@@ -1952,7 +2493,7 @@ pub fn parse_with_limits(
                 FatalError::new(
                     FatalCode::ZipUnreadable,
                     format!(
-                        "ZIP arşivi açılamadı: {}. Kütüphane hatası: {e}",
+                        "The ZIP archive could not be opened: {}. Library error: {e}",
                         diagnosis.text
                     ),
                 )
@@ -1961,7 +2502,7 @@ pub fn parse_with_limits(
             ),
             None => FatalError::new(
                 FatalCode::ZipUnreadable,
-                format!("ZIP arşivi açılamadı: {e}"),
+                format!("The ZIP archive could not be opened (no diagnosis): {e}"),
             )
             .variant("archive"),
         }
@@ -1972,7 +2513,7 @@ pub fn parse_with_limits(
         return Err(FatalError::new(
             FatalCode::ResourceLimit,
             format!(
-                "ZIP merkezi dizini {} girdilik güvenlik sınırını aşıyor.",
+                "The ZIP central directory exceeds the {}-entry safety limit.",
                 MAX_ZIP_ENTRIES
             ),
         )
@@ -1986,6 +2527,9 @@ pub fn parse_with_limits(
     // independent of entry order. If calendar.txt is ABSENT, empty calendar_dates means "no
     // service is defined" → ARC_009 remains. A feed wrapped in one top-level folder uses that
     // folder as its root (see detect_wrapped_root).
+    // ARC_038: the central directory lists a name twice. The archive keeps one
+    // entry per name (the last copy's data), so the other copy is silently ignored.
+    let has_duplicate_names = archive.has_duplicate_names();
     let mut entry_names = Vec::with_capacity(archive.len());
     let mut metadata_bytes = 0usize;
     for (i, name) in archive.file_names().enumerate() {
@@ -1995,7 +2539,7 @@ pub fn parse_with_limits(
             return Err(FatalError::new(
                 FatalCode::ResourceLimit,
                 format!(
-                    "ZIP merkezi dizini {MAX_ZIP_METADATA_BYTES} bayt metadata sınırını aşıyor."
+                    "The ZIP central directory exceeds the {MAX_ZIP_METADATA_BYTES}-byte metadata limit."
                 ),
             )
             .variant("zip_metadata")
@@ -2101,12 +2645,13 @@ pub fn parse_with_limits(
 
     // #46: zip-bomb protection — total bytes decompressed across all entries (the whole traversal).
     let mut total_decompressed: u64 = 0;
+    let mut cell_budget: usize = K1_MAX_BUFFERED_CELLS;
     for i in 0..archive.len() {
         k1dbg!("[K1] by_index({i})...");
         let mut zf = archive.by_index(i).map_err(|e| {
             FatalError::new(
                 FatalCode::ZipUnreadable,
-                format!("ZIP dosyası okunamadı (index {i}): {e}"),
+                format!("ZIP entry {i} could not be read: {e}"),
             )
             .variant("entry_index")
             .param("index", i)
@@ -2140,8 +2685,8 @@ pub fn parse_with_limits(
                 EntityType::File, Some(entry_name.clone()),
                 Some(&entry_name), None, None,
                 Some(entry_name.clone()),
-                format!("'{entry_name}' alt dizinde bulunuyor — GTFS dosyaları ZIP kök dizininde düz olmalıdır."),
-                "Dosyayı ZIP'in kök dizinine taşıyın.",
+                format!("'{entry_name}' is in a subdirectory — GTFS files must be flat at the ZIP root."),
+                "Move the file to the root of the ZIP archive.",
             ));
         }
         if raw_name.ends_with(".txt") && zf.unix_mode().is_some_and(|mode| mode & 0o400 == 0) {
@@ -2154,8 +2699,8 @@ pub fn parse_with_limits(
                 None,
                 None,
                 zf.unix_mode().map(|m| format!("{m:o}")),
-                format!("'{raw_name}' ZIP girdisinde kullanıcı okuma izni bulunmuyor."),
-                "ZIP girdisinin Unix izinlerine user-read (0400) bitini ekleyin.",
+                format!("The ZIP entry '{raw_name}' has no user read permission."),
+                "Add the user-read (0400) bit to the ZIP entry's Unix permissions.",
             ));
         }
 
@@ -2171,8 +2716,8 @@ pub fn parse_with_limits(
                 EntityType::File, Some(raw_name.clone()),
                 Some(&raw_name), None, None,
                 Some(raw_name.clone()),
-                format!("'{raw_name}' GTFS ZIP içinde başka bir ZIP dosyası — GTFS bu formatı desteklemiyor."),
-                "İç içe ZIP dosyasını kaldırın; GTFS dosyaları tek bir ZIP içinde düz yapıda bulunmalıdır.",
+                format!("'{raw_name}' is another ZIP file inside the GTFS ZIP — GTFS does not support this format."),
+                "Remove the nested ZIP file; GTFS files must be directly inside a single flat ZIP archive.",
             ));
             continue;
         }
@@ -2194,6 +2739,7 @@ pub fn parse_with_limits(
                 &mut total_decompressed,
                 compressed_size,
             );
+            let mut loc011_topology_skipped = false;
             match guarded.read_to_end(&mut buf) {
                 Ok(_) => {
                     has_valid_locations_geojson = validate_locations_geojson(
@@ -2204,7 +2750,11 @@ pub fn parse_with_limits(
                         &mut geojson_location_ids,
                         &mut valid_geojson_location_ids,
                         &mut geojson_geometries,
+                        &mut loc011_topology_skipped,
                     );
+                    if loc011_topology_skipped {
+                        partial.skip_check("K1::LOC_011");
+                    }
                     if !has_valid_locations_geojson {
                         partial.mark_unavailable(raw_name.clone());
                     }
@@ -2221,8 +2771,8 @@ pub fn parse_with_limits(
                         None,
                         None,
                         Some(e.to_string()),
-                        format!("'{raw_name}' okunamadı: {e}"),
-                        "locations.geojson dosyasını geçerli UTF-8 JSON olarak yeniden üretin.",
+                        format!("'{raw_name}' could not be read: {e}."),
+                        "Regenerate locations.geojson as valid UTF-8 JSON.",
                     ));
                     partial.mark_unavailable(raw_name.clone());
                 }
@@ -2237,8 +2787,8 @@ pub fn parse_with_limits(
                 EntityType::File, Some(raw_name.clone()),
                 Some(&raw_name), None, None,
                 Some(raw_name.clone()),
-                format!("'{raw_name}' alt dizinde bulunuyor — GTFS dosyaları ZIP kök dizininde düz olmalıdır."),
-                "Dosyayı ZIP'in kök dizinine taşıyın.",
+                format!("'{raw_name}' is in a subdirectory — GTFS files must be flat at the ZIP root."),
+                "Move the file to the root of the ZIP archive.",
             ));
             continue;
         }
@@ -2265,8 +2815,8 @@ pub fn parse_with_limits(
                     None,
                     None,
                     Some(raw_name.clone()),
-                    format!("'{raw_name}' GTFS spesifikasyonunda tanımlı değil."),
-                    "GTFS dışı dosyaları ZIP'ten kaldırın.",
+                    format!("'{raw_name}' is not defined in the GTFS specification."),
+                    "Remove non-GTFS files from the ZIP.",
                 ));
             }
             continue;
@@ -2372,8 +2922,8 @@ pub fn parse_with_limits(
                         None,
                         None,
                         Some("CR not followed by LF".to_string()),
-                        format!("'{raw_name}' CRLF veya LF dışında satır sonu içeriyor."),
-                        "Satır sonlarını LF ya da CRLF olarak yeniden yazın.",
+                        format!("'{raw_name}' contains line endings other than CRLF or LF."),
+                        "Rewrite the line endings as LF or CRLF.",
                     ));
                 }
                 // The 8192-byte cut can split a multibyte UTF-8 character.
@@ -2394,8 +2944,8 @@ pub fn parse_with_limits(
                 None,
                 None,
                 Some("CR not followed by LF".to_string()),
-                format!("'{raw_name}' CRLF veya LF dışında satır sonu içeriyor."),
-                "Satır sonlarını LF ya da CRLF olarak yeniden yazın.",
+                format!("'{raw_name}' contains line endings other than CRLF or LF."),
+                "Rewrite the line endings as LF or CRLF.",
             ));
         }
 
@@ -2416,8 +2966,8 @@ pub fn parse_with_limits(
             None,
             None,
             Some(format!("{file_size_bytes} bytes")),
-            format!("'{raw_name}' boyutu: {file_size_bytes} bayt."),
-            "Bilgi amaçlı; düzeltme gerekmez.",
+            format!("'{raw_name}' size: {file_size_bytes} bytes."),
+            "Informational notice; no action required.",
         ));
 
         // ARC_007: unknown file — skip after recording its size.
@@ -2445,8 +2995,8 @@ pub fn parse_with_limits(
                 None,
                 None,
                 Some(raw_name.clone()),
-                format!("'{raw_name}' GTFS spesifikasyonunda tanımlı değil."),
-                "GTFS dışı dosyaları ZIP'ten kaldırın.",
+                format!("'{raw_name}' is not defined in the GTFS specification."),
+                "Remove non-GTFS files from the ZIP.",
             ));
             continue;
         }
@@ -2462,8 +3012,8 @@ pub fn parse_with_limits(
                 None,
                 None,
                 None,
-                format!("İsteğe bağlı dosya mevcut: '{raw_name}'."),
-                "Bilgi amaçlı; düzeltme gerekmez.",
+                format!("Optional file present: '{raw_name}'."),
+                "Informational notice; no action required.",
             ));
         }
 
@@ -2477,8 +3027,8 @@ pub fn parse_with_limits(
                 EntityType::File, Some(raw_name.clone()),
                 Some(&raw_name), None, None,
                 Some("UTF-8 BOM (EF BB BF)".to_string()),
-                format!("'{raw_name}' dosyasında UTF-8 BOM var — bazı parser'lar BOM'u ilk alan adının parçası olarak okur."),
-                "Dosyayı BOM olmadan UTF-8 olarak kaydedin (UTF-8 without BOM).",
+                format!("'{raw_name}' has a UTF-8 BOM — some parsers read the BOM as part of the first field name."),
+                "Re-save the file as UTF-8 without BOM.",
             ));
         }
 
@@ -2487,9 +3037,10 @@ pub fn parse_with_limits(
         // Invalid UTF-8 files are skipped for safe typed validation; no lossy record is produced.
         let text: &str = match std::str::from_utf8(bytes) {
             Ok(s) => s,
-            Err(_) => {
+            Err(utf8_err) => {
+                let bom_len = if has_bom { UTF8_BOM.len() } else { 0 };
                 // ARC_002: Critical UTF-8 violation.
-                notices.push(make_notice(
+                let mut arc002 = make_notice(
                     &mut counter,
                     "ARC_002",
                     EntityType::File,
@@ -2498,12 +3049,22 @@ pub fn parse_with_limits(
                     None,
                     None,
                     None,
-                    format!("'{raw_name}' UTF-8 kodlamasıyla okunamıyor."),
-                    "Dosyayı UTF-8 kodlamasıyla yeniden kaydedin.",
-                ));
+                    format!("'{raw_name}' cannot be read as UTF-8."),
+                    "Re-save the file with UTF-8 encoding.",
+                );
+                add_utf8_error_context(&mut arc002, bytes, utf8_err, bom_len);
+                let shift_jis = looks_like_shift_jis(bytes);
+                if shift_jis {
+                    add_shift_jis_cause(
+                        &mut arc002,
+                        format!("'{raw_name}' cannot be read as UTF-8; it looks like Shift_JIS, the encoding Japanese Excel saves CSV in."),
+                        "Re-save the file as UTF-8 (in Excel: CSV UTF-8).",
+                    );
+                }
+                notices.push(arc002);
                 partial.mark_unavailable(raw_name.clone());
                 if !is_required {
-                    notices.push(make_notice(
+                    let mut arc003 = make_notice(
                         &mut counter,
                         "ARC_003",
                         EntityType::File,
@@ -2512,9 +3073,18 @@ pub fn parse_with_limits(
                         None,
                         None,
                         None,
-                        format!("'{raw_name}' UTF-8 dışı olduğu için dosya atlandı."),
-                        "Tüm GTFS dosyalarını UTF-8 kodlamasıyla kaydedin.",
-                    ));
+                        format!("'{raw_name}' was skipped because it is not UTF-8."),
+                        "Save all GTFS files with UTF-8 encoding.",
+                    );
+                    add_utf8_error_context(&mut arc003, bytes, utf8_err, bom_len);
+                    if shift_jis {
+                        add_shift_jis_cause(
+                            &mut arc003,
+                            format!("'{raw_name}' was skipped because it is not UTF-8; it looks like Shift_JIS, the encoding Japanese Excel saves CSV in."),
+                            "Re-save the file as UTF-8 (in Excel: CSV UTF-8).",
+                        );
+                    }
+                    notices.push(arc003);
                 }
                 continue;
             }
@@ -2543,10 +3113,23 @@ pub fn parse_with_limits(
         // notices). `max_file_rows` is only the ARC_022 threshold; `buffered_entry_limit` remains
         // the byte limit.
         let _t = crate::timing::Timer::start(format!("K1::tokenize::{raw_name}"));
-        let (mut records, _, rfc4180) = match tokenize_csv(
+        let mut cells_exceeded = false;
+        let (mut records, _, mut rfc4180) = match tokenize_csv_budgeted(
             text,
             if stream_mode { Some(0) } else { None },
+            &mut cell_budget,
+            &mut cells_exceeded,
         ) {
+            Ok(_) if cells_exceeded => {
+                // Not validated at all: a truncated copy would invent dangling-reference
+                // findings (#185 lesson). The file is unavailable and the run PARTIAL.
+                partial.mark_root_error(format!(
+                    "'{raw_name}' exceeds the CSV cell budget ({K1_MAX_BUFFERED_CELLS} cells); \
+                     the file was not validated"
+                ));
+                partial.mark_unavailable(raw_name.clone());
+                continue;
+            }
             Ok(r) => r,
             Err(msg) => {
                 // ARC_013.
@@ -2555,8 +3138,8 @@ pub fn parse_with_limits(
                     EntityType::File, Some(raw_name.clone()),
                     Some(&raw_name), None, None,
                     Some("issue=unclosed_quote".to_string()),
-                    format!("'{raw_name}' CSV tokenization hatası: {msg}"),
-                    "CSV formatını kontrol edin; tırnak işaretlerinin doğru kapandığından emin olun.",
+                    format!("'{raw_name}' could not be tokenized as CSV: {msg}"),
+                    "Check the CSV format; ensure all quoted fields are properly closed.",
                 ));
                 partial.mark_unavailable(raw_name.clone());
                 continue;
@@ -2596,8 +3179,8 @@ pub fn parse_with_limits(
                         None,
                         None,
                         None,
-                        format!("'{raw_name}' dosyası boş veya yalnızca başlık satırı içeriyor."),
-                        "Dosyaya en az bir veri satırı ekleyin (veya gereksizse dosyayı kaldırın).",
+                        format!("'{raw_name}' is empty or contains only a header row."),
+                        "Add at least one data row to the file (or remove the file if it is not needed).",
                     ));
                 }
             }
@@ -2619,8 +3202,8 @@ pub fn parse_with_limits(
                     Some(1),
                     Some(hdr.as_str()),
                     Some(format!("{hdr:?}")),
-                    format!("'{raw_name}' başlığında '{hdr}' sütununda gereksiz boşluk var."),
-                    "CSV başlıklarındaki baştaki/sondaki boşlukları kaldırın.",
+                    format!("The header of '{raw_name}' has extra whitespace in column '{hdr}'."),
+                    "Remove leading and trailing whitespace from CSV header field names.",
                 ));
                 let _ = col_i;
             }
@@ -2641,8 +3224,8 @@ pub fn parse_with_limits(
                     Some(1),
                     None,
                     Some("\"\"".to_string()),
-                    format!("'{raw_name}' başlığında boş sütun adı var."),
-                    "Tüm sütun adlarının dolu olduğundan emin olun.",
+                    format!("The header of '{raw_name}' has an empty column name."),
+                    "Ensure all header column names are non-empty.",
                 ));
                 break; // Once per file is enough.
             }
@@ -2661,17 +3244,26 @@ pub fn parse_with_limits(
                     Some(1),
                     Some(hdr.as_str()),
                     Some(hdr.clone()),
-                    format!("'{raw_name}' dosyasında '{hdr}' sütunu tekrarlanıyor."),
-                    "Tekrar eden sütunu kaldırın.",
+                    format!("Column '{hdr}' repeats in '{raw_name}'."),
+                    "Remove the duplicate column from the header row.",
                 ));
             }
         }
 
-        // ARC_017: unknown column (jp_ prefix = GTFS-JP extension; skip).
+        // ARC_017: unknown column (jp_ prefix = GTFS-JP extension; skip). At most
+        // ARC_017_MAX_PER_FILE columns are listed one by one; the rest become one summary
+        // notice, so a header with 200,000 junk columns cannot inflate the report (2026-11
+        // security review: 119 MB of JSON). The corpus maximum is 81 per FEED, so real
+        // feeds never reach the cap.
         let known_cols = known_columns(&raw_name);
         if !known_cols.is_empty() {
+            let mut unknown = 0usize;
             for hdr in &headers {
                 if !known_cols.contains(&hdr.as_str()) && !hdr.starts_with("jp_") {
+                    unknown += 1;
+                    if unknown > ARC_017_MAX_PER_FILE {
+                        continue;
+                    }
                     notices.push(make_notice(
                         &mut counter,
                         "ARC_017",
@@ -2682,15 +3274,36 @@ pub fn parse_with_limits(
                         Some(hdr.as_str()),
                         Some(hdr.clone()),
                         format!(
-                            "'{raw_name}' dosyasında '{hdr}' GTFS spesifikasyonunda tanımlı değil."
+                            "In '{raw_name}', '{hdr}' is not defined in the GTFS specification."
                         ),
-                        "GTFS standardı dışındaki sütunları kaldırın.",
+                        "Remove columns not defined in the GTFS specification.",
                     ));
                 }
             }
+            if unknown > ARC_017_MAX_PER_FILE {
+                let omitted = unknown - ARC_017_MAX_PER_FILE;
+                let mut notice = make_notice(
+                    &mut counter,
+                    "ARC_017",
+                    EntityType::File,
+                    Some(raw_name.clone()),
+                    Some(&raw_name),
+                    Some(1),
+                    None,
+                    Some(omitted.to_string()),
+                    format!(
+                        "'{raw_name}' has {omitted} more unknown columns; only the first {ARC_017_MAX_PER_FILE} were reported one by one."
+                    ),
+                    "Remove columns not defined in the GTFS specification.",
+                );
+                let details = notice.details.get_or_insert_with(Default::default);
+                details.insert("message_variant", "truncated".to_string());
+                details.insert("omitted_columns", omitted.to_string());
+                details.insert("listed_columns", ARC_017_MAX_PER_FILE.to_string());
+                notices.push(notice);
+            }
         }
 
-        let header_count = headers.len();
         let req_flds = required_fields(&raw_name);
         // stop_times.stop_id is conditionally required (spec): "Required if stop_times.location_group_id
         // AND stop_times.location_id are NOT defined." If either appears in the header, the file
@@ -2715,8 +3328,8 @@ pub fn parse_with_limits(
                     Some(1),
                     Some(f),
                     Some(String::new()),
-                    format!("'{raw_name}' dosyasında zorunlu '{f}' sütunu başlıkta yok."),
-                    "Zorunlu sütunu başlığa ekleyin.",
+                    format!("The required column '{f}' is missing from the header of '{raw_name}'."),
+                    "Add the required column to the header.",
                 ));
             }
         }
@@ -2730,14 +3343,16 @@ pub fn parse_with_limits(
         let mut rows: Vec<Vec<SmolStr>> = Vec::new();
         let mut arc021_fired = false;
         let mut arc030_fired = false;
+        // ARC_033: attach each broken row's record (trip/stop/route…) from the finished rows.
+        rfc4180.attach_rows(&records, &headers, &raw_name);
         for (row_idx, row) in records.into_iter().enumerate() {
             let line_num = (row_idx + 2) as u64;
 
             // ARC_012: inconsistent column count.
             // row < header: trailing empty optional fields omitted — valid CSV practice → INFO.
             // row > header: extra fields — unescaped comma or format error → CRITICAL.
-            if let Some((msg, tip, observed, is_info)) =
-                arc012_check(&raw_name, line_num, row.len(), header_count)
+            if let Some((msg, tip, observed, is_info, cause)) =
+                arc012_check(&raw_name, line_num, &row, &headers)
             {
                 let mut n = make_notice(
                     &mut counter,
@@ -2751,6 +3366,7 @@ pub fn parse_with_limits(
                     msg,
                     tip,
                 );
+                n.details = cause;
                 if is_info {
                     n.severity = Severity::Bilgi;
                 }
@@ -2768,8 +3384,8 @@ pub fn parse_with_limits(
                     Some(line_num),
                     None,
                     None,
-                    format!("'{raw_name}' {line_num}. satırı tamamen boş."),
-                    "Boş satırları kaldırın.",
+                    format!("'{raw_name}' line {line_num} is completely empty."),
+                    "Remove empty rows from the file.",
                 ));
                 continue; // Do not store the empty row.
             }
@@ -2795,8 +3411,8 @@ pub fn parse_with_limits(
                     EntityType::File, Some(raw_name.clone()),
                     Some(&raw_name), Some(line_num), None,
                     None,
-                    format!("'{raw_name}' {line_num}. satırı başlık satırının tekrarı — veri olarak okunuyor."),
-                    "Dosyanın ortasındaki tekrar eden başlık satırını kaldırın; genellikle iki dosyanın uç uca eklenmesinden doğar.",
+                    format!("'{raw_name}' line {line_num} repeats the header row — it is read as data."),
+                    "Remove the repeated header row in the middle of the file; it usually comes from two files being concatenated.",
                 ));
                 continue; // Do not STORE the repeated header as data.
             }
@@ -2805,7 +3421,7 @@ pub fn parse_with_limits(
             if !arc021_fired {
                 if let Some(cp) = arc021_bad_char(row.iter().map(|v| v.as_str())) {
                     arc021_fired = true;
-                    notices.push(make_notice(
+                    let mut arc021 = make_notice(
                         &mut counter,
                         "ARC_021",
                         EntityType::File,
@@ -2816,7 +3432,9 @@ pub fn parse_with_limits(
                         Some(format!("U+{cp:04X}")),
                         arc021_message(&raw_name, cp),
                         ARC021_REMEDIATION,
-                    ));
+                    );
+                    add_arc021_context(&mut arc021, &headers, row.iter().map(|v| v.as_str()));
+                    notices.push(arc021);
                 }
             }
 
@@ -2824,7 +3442,7 @@ pub fn parse_with_limits(
             if !arc030_fired {
                 if let Some(cp) = arc030_bad_whitespace(row.iter().map(|v| v.as_str())) {
                     arc030_fired = true;
-                    notices.push(make_notice(
+                    let mut arc030 = make_notice(
                         &mut counter,
                         "ARC_030",
                         EntityType::File,
@@ -2835,7 +3453,9 @@ pub fn parse_with_limits(
                         Some(format!("U+{cp:04X}")),
                         arc030_message(&raw_name, cp),
                         ARC030_REMEDIATION,
-                    ));
+                    );
+                    add_arc030_context(&mut arc030, &headers, row.iter().map(|v| v.as_str()));
+                    notices.push(arc030);
                 }
             }
 
@@ -2870,7 +3490,7 @@ pub fn parse_with_limits(
 
         // ARC_032: ONE summary per FILE (same burst prevention as DQ_016).
         if let Some((observed, msg, cols)) = arc032.summary(&raw_name) {
-            notices.push(make_notice(
+            let mut summary = make_notice(
                 &mut counter,
                 "ARC_032",
                 EntityType::File,
@@ -2881,12 +3501,14 @@ pub fn parse_with_limits(
                 Some(observed),
                 msg,
                 ARC032_REMEDIATION,
-            ));
+            );
+            summary.details = Some(arc032.details());
+            notices.push(summary);
         }
 
         // ARC_037: non-ASCII character in an ID field — ONE summary per FILE (ARC_032 pattern).
         if let Some((observed, msg, cols)) = arc037.summary(&raw_name) {
-            notices.push(make_notice(
+            let mut summary = make_notice(
                 &mut counter,
                 "ARC_037",
                 EntityType::File,
@@ -2897,16 +3519,21 @@ pub fn parse_with_limits(
                 Some(observed),
                 msg,
                 ARC037_REMEDIATION,
-            ));
+            );
+            summary.details = Some(arc037.details());
+            notices.push(summary);
         }
 
         // ARC_033: RFC 4180 quote violation — ONE summary per FILE (ARC_032 pattern).
         // Emit here, NOT in K2: the decision is made by the tokenizer, and the parsed value seen
         // by K2 CANNOT SHOW the violation (see the `Rfc4180Acc` doc).
-        if rfc4180.rows > 0 {
+        // Stream files: K2 reads the body and reports it. The header-only tokenization above still
+        // reads the FIRST data row before its row limit applies, so a broken line 2 used to emit a
+        // 1-row summary here that replaced K2's full one. Only a broken header is K1's.
+        if rfc4180.rows > 0 && (!stream_mode || rfc4180.first_line == Some(1)) {
             let kind = rfc4180.kind.unwrap_or(RFC4180_BARE_QUOTE);
             let example = rfc4180.example.clone().unwrap_or_default();
-            notices.push(make_notice(
+            let mut summary = make_notice(
                 &mut counter,
                 "ARC_033",
                 EntityType::File,
@@ -2920,11 +3547,13 @@ pub fn parse_with_limits(
                     rfc4180_issue_code(kind)
                 )),
                 format!(
-                    "'{raw_name}' RFC 4180'e uymuyor: {kind} ({} satırda; ilk örnek: '{example}').",
+                    "'{raw_name}' does not follow RFC 4180: {kind} ({} rows; first example: '{example}').",
                     rfc4180.rows
                 ),
                 ARC033_REMEDIATION,
-            ));
+            );
+            summary.details = Some(rfc4180.details(&headers));
+            notices.push(summary);
         }
 
         // ARC_022: file row-count information threshold (K2 produces it in stream_mode — rows is
@@ -2942,11 +3571,11 @@ pub fn parse_with_limits(
                 None,
                 Some(format!("{}", rows.len())),
                 format!(
-                    "'{raw_name}' dosyasında {} satır var; {} satırlık bilgi eşiğini aşıyor. Dosyanın tamamı doğrulandı.",
+                    "'{raw_name}' has {} rows; it exceeds the {}-row information threshold. The whole file was validated.",
                     rows.len(),
                     max_rows
                 ),
-                "Bilgi amaçlıdır; düzeltme gerekmez. Çok büyük dosyalar tüketicilerde işlem süresini ve bellek kullanımını artırabilir.",
+                "Informational; no fix required. Very large files can increase processing time and memory use for consumers.",
             ));
         }
 
@@ -2972,8 +3601,8 @@ pub fn parse_with_limits(
                     None,
                     None,
                     None,
-                    format!("'{raw_name}' dosyasında başlık satırı var ama veri satırı yok."),
-                    "Dosyaya en az bir veri satırı ekleyin (veya gereksizse dosyayı kaldırın).",
+                    format!("'{raw_name}' has a header row but no data rows."),
+                    "Add at least one data row to the file (or remove the file if it is not needed).",
                 ));
             }
         }
@@ -3045,8 +3674,8 @@ pub fn parse_with_limits(
                 None,
                 None,
                 Some(f.to_string()),
-                format!("Zorunlu GTFS dosyası eksik: '{f}'."),
-                "Eksik dosyayı feed ZIP arşivine ekleyin.",
+                format!("Required GTFS file is missing: '{f}'."),
+                "Add the missing file to the feed ZIP archive.",
             ));
         }
     }
@@ -3071,8 +3700,8 @@ pub fn parse_with_limits(
             None,
             None,
             Some(f.to_string()),
-            format!("Zorunlu GTFS dosyası '{f}' hiç veri satırı içermiyor."),
-            "Dosyaya gerçek verileri ekleyin; boş bırakmak dosyayı eklememekle aynıdır.",
+            format!("Required GTFS file '{f}' contains no data rows."),
+            "Add the real records to the file; leaving it empty is equivalent to omitting it.",
         ));
     }
 
@@ -3085,11 +3714,22 @@ pub fn parse_with_limits(
             None, None, None,
             Some(inconsistent_stream_entries.to_string()),
             format!(
-                "ZIP arşivinde {inconsistent_stream_entries} girdinin akış başlığı merkez diziniyle çelişiyor; \
-                 arşivi akıştan okuyan araçlar dosyayı açamaz."
+                "{inconsistent_stream_entries} entries of the ZIP archive have a stream header that contradicts the central directory; tools that read the archive as a stream cannot open the file."
             ),
-            "Arşivi standart bir ZIP aracıyla yeniden paketleyin; \
-             data-descriptor bayrağı ile yerel başlıktaki boyutlar tutarlı olmalıdır.",
+            "Repack the archive with a standard ZIP tool; the data-descriptor flag and the sizes in the local header must be consistent.",
+        ));
+    }
+
+    // ARC_038: duplicate entry names. Which copy a tool reads is undefined, so the
+    // published data may differ between tools. One feed-level finding.
+    if has_duplicate_names {
+        notices.push(make_notice(
+            &mut counter, "ARC_038",
+            EntityType::Feed, None,
+            None, None, None,
+            None,
+            "The ZIP archive lists the same file name more than once; only one copy of each is read, and other tools may read a different copy.".to_string(),
+            "Repack the archive so that every file appears once.",
         ));
     }
 
@@ -3105,8 +3745,8 @@ pub fn parse_with_limits(
             None,
             None,
             None,
-            "calendar.txt ve calendar_dates.txt dosyalarının ikisi de eksik.".to_string(),
-            "En az birini (calendar.txt veya calendar_dates.txt) ZIP'e ekleyin.",
+            "Both calendar.txt and calendar_dates.txt are missing.".to_string(),
+            "Include at least one of calendar.txt or calendar_dates.txt in the ZIP.",
         ));
     }
 
@@ -3118,9 +3758,13 @@ pub fn parse_with_limits(
             EntityType::Feed, None,
             None, None, None,
             None,
-            "translations.txt var ama feed_info.txt eksik; spec bu durumda feed_info.txt'i zorunlu kılar.".to_string(),
-            "feed_info.txt ekleyin ve feed_lang alanını doldurun — çevirilerin hangi dile göre yorumlanacağı buradan okunur.",
+            "translations.txt is present but feed_info.txt is missing; the spec requires feed_info.txt in that case.".to_string(),
+            "Add feed_info.txt and fill in feed_lang — it says which language the translations are relative to.",
         ));
+    }
+
+    if let Some(licenses) = raw_files.get("licenses.txt") {
+        validate_licenses(licenses, &present_files, &mut notices, &mut counter);
     }
 
     Ok(K1Result {
@@ -3136,8 +3780,218 @@ pub fn parse_with_limits(
     })
 }
 
+fn validate_licenses(
+    file: &RawFile,
+    present_files: &HashSet<String>,
+    notices: &mut Vec<Notice>,
+    counter: &mut u32,
+) {
+    let column = |name| file.headers.iter().position(|header| header == name);
+    let table_col = column("licensed_table_name");
+    let spdx_col = column("license_spdx_id");
+    let url_col = column("custom_license_url");
+    let mut exact_keys: HashMap<&str, u64> = HashMap::new();
+    let mut comparable_keys: HashMap<String, (&str, u64)> = HashMap::new();
+    let mut has_feed_license = false;
+
+    for (index, row) in file.rows.iter().enumerate() {
+        let line = (index + 2) as u64;
+        let value = |column: Option<usize>| {
+            column
+                .and_then(|i| row.get(i))
+                .map(|v| v.as_str())
+                .unwrap_or("")
+        };
+        let table = value(table_col).trim();
+        let spdx = value(spdx_col);
+        let url = value(url_col);
+        let has_spdx = !spdx.trim().is_empty();
+        let has_url = !url.trim().is_empty();
+        if table.is_empty() {
+            has_feed_license = true;
+        }
+
+        let issue = match (has_spdx, has_url) {
+            (false, false) => Some((
+                "LIC_001",
+                "Neither license_spdx_id nor custom_license_url is set.",
+                "Fill in exactly one license field.",
+            )),
+            (true, true) => Some((
+                "LIC_002",
+                "Both license_spdx_id and custom_license_url are set.",
+                "Keep exactly one license field.",
+            )),
+            _ => None,
+        };
+        if let Some((id, message, remediation)) = issue {
+            notices.push(make_notice(
+                counter,
+                id,
+                EntityType::Row,
+                Some(table.to_string()),
+                Some(&file.name),
+                Some(line),
+                Some("license_spdx_id|custom_license_url"),
+                None,
+                message.to_string(),
+                remediation,
+            ));
+        }
+
+        let spdx_id = spdx.trim();
+        let is_expression = spdx_id.contains(['(', ')'])
+            || spdx_id.split_whitespace().any(|token| {
+                token.eq_ignore_ascii_case("AND")
+                    || token.eq_ignore_ascii_case("OR")
+                    || token.eq_ignore_ascii_case("WITH")
+            });
+        if has_spdx && !is_expression && !crate::spdx_ids::contains(spdx_id) {
+            notices.push(make_notice(
+                counter,
+                "LIC_007",
+                EntityType::Row,
+                Some(table.to_string()),
+                Some(&file.name),
+                Some(line),
+                Some("license_spdx_id"),
+                Some(spdx_id.to_string()),
+                format!(
+                    "License identifier is not in SPDX License List {}.",
+                    crate::spdx_ids::VERSION
+                ),
+                "Use an identifier from the pinned SPDX License List or provide custom_license_url.",
+            ));
+        }
+
+        if let Some(&first) = exact_keys.get(table) {
+            notices.push(make_notice(
+                counter,
+                "LIC_004",
+                EntityType::Row,
+                Some(table.to_string()),
+                Some(&file.name),
+                Some(line),
+                Some("licensed_table_name"),
+                Some(table.to_string()),
+                format!("licensed_table_name repeats the value on line {first}."),
+                "Use each licensed_table_name only once.",
+            ));
+        } else {
+            exact_keys.insert(table, line);
+            let comparable = if table.eq_ignore_ascii_case("locations")
+                || table.eq_ignore_ascii_case("locations.geojson")
+            {
+                "locations".to_string()
+            } else {
+                table.to_ascii_lowercase()
+            };
+            if let Some(&(first_value, first_line)) = comparable_keys.get(&comparable) {
+                notices.push(make_notice(counter, "LIC_008", EntityType::Row, Some(table.to_string()),
+                    Some(&file.name), Some(line), Some("licensed_table_name"), Some(table.to_string()),
+                    format!("licensed_table_name conflicts with '{first_value}' on line {first_line} when compared without case or the locations alias."),
+                    "Use one spelling for each licensed table and remove the duplicate row."));
+            } else {
+                comparable_keys.insert(comparable, (table, line));
+            }
+        }
+
+        if !table.is_empty() {
+            let known_filename = KNOWN_FILES
+                .iter()
+                .find(|name| {
+                    !name.ends_with("_jp.txt")
+                        && name
+                            .strip_suffix(".txt")
+                            .is_some_and(|stem| stem.eq_ignore_ascii_case(table))
+                })
+                .map(|name| (*name).to_string());
+            let filename = if table.eq_ignore_ascii_case("locations")
+                || table.eq_ignore_ascii_case("locations.geojson")
+            {
+                Some("locations.geojson".to_string())
+            } else {
+                known_filename
+            };
+            if let Some(filename) = filename {
+                if !present_files.contains(&filename) {
+                    notices.push(make_notice(
+                        counter,
+                        "LIC_005",
+                        EntityType::Row,
+                        Some(table.to_string()),
+                        Some(&file.name),
+                        Some(line),
+                        Some("licensed_table_name"),
+                        Some(table.to_string()),
+                        format!(
+                            "'{filename}' is named in licenses.txt but is absent from this feed."
+                        ),
+                        "Remove the unused table-specific license or include the table.",
+                    ));
+                }
+            } else {
+                let (message, remediation) = if table.to_ascii_lowercase().ends_with(".txt") {
+                    (
+                        format!("licensed_table_name '{table}' includes the .txt extension."),
+                        "Remove the .txt extension from licensed_table_name.",
+                    )
+                } else {
+                    (
+                        format!("'{table}' is not a known GTFS table name."),
+                        "Use a GTFS file name without its .txt extension.",
+                    )
+                };
+                notices.push(make_notice(
+                    counter,
+                    "LIC_003",
+                    EntityType::Row,
+                    Some(table.to_string()),
+                    Some(&file.name),
+                    Some(line),
+                    Some("licensed_table_name"),
+                    Some(table.to_string()),
+                    message,
+                    remediation,
+                ));
+            }
+        }
+
+        if has_url && !crate::k2::common::looks_like_url(url) {
+            notices.push(make_notice(
+                counter,
+                "LIC_009",
+                EntityType::Row,
+                Some(table.to_string()),
+                Some(&file.name),
+                Some(line),
+                Some("custom_license_url"),
+                Some(url.to_string()),
+                "custom_license_url is not a valid URL.".to_string(),
+                "Use a valid http/https URL for custom_license_url.",
+            ));
+        }
+    }
+
+    if !file.rows.is_empty() && !has_feed_license {
+        notices.push(make_notice(
+            counter,
+            "LIC_006",
+            EntityType::Feed,
+            None,
+            Some(&file.name),
+            None,
+            None,
+            None,
+            "licenses.txt has table-specific licenses but no feed-wide license.".to_string(),
+            "Add a row with an empty licensed_table_name to state the default license.",
+        ));
+    }
+}
+
 // ── locations.geojson validation ─────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn validate_locations_geojson(
     bytes: &[u8],
     fname: &str,
@@ -3146,11 +4000,38 @@ fn validate_locations_geojson(
     geojson_ids: &mut std::collections::HashSet<String>,
     valid_geojson_ids: &mut std::collections::HashSet<String>,
     geoms: &mut std::collections::HashMap<String, LocationGeometry>,
+    topology_skipped: &mut bool,
+) -> bool {
+    let mut topology_budget = TopologyBudget::new();
+    let valid = validate_locations_geojson_inner(
+        bytes,
+        fname,
+        notices,
+        counter,
+        geojson_ids,
+        valid_geojson_ids,
+        geoms,
+        &mut topology_budget,
+    );
+    *topology_skipped = topology_budget.skipped;
+    valid
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_locations_geojson_inner(
+    bytes: &[u8],
+    fname: &str,
+    notices: &mut Vec<Notice>,
+    counter: &mut u32,
+    geojson_ids: &mut std::collections::HashSet<String>,
+    valid_geojson_ids: &mut std::collections::HashSet<String>,
+    geoms: &mut std::collections::HashMap<String, LocationGeometry>,
+    topology_budget: &mut TopologyBudget,
 ) -> bool {
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(_) => {
-            notices.push(make_notice(
+        Err(utf8_err) => {
+            let mut arc002 = make_notice(
                 counter,
                 "ARC_002",
                 EntityType::File,
@@ -3159,9 +4040,11 @@ fn validate_locations_geojson(
                 None,
                 None,
                 None,
-                format!("'{fname}' UTF-8 kodlamasıyla okunamıyor."),
-                "Dosyayı UTF-8 kodlamasıyla yeniden kaydedin.",
-            ));
+                format!("'{fname}' cannot be read as UTF-8."),
+                "Re-save the file with UTF-8 encoding.",
+            );
+            add_utf8_error_context(&mut arc002, bytes, utf8_err, 0);
+            notices.push(arc002);
             return false;
         }
     };
@@ -3173,8 +4056,8 @@ fn validate_locations_geojson(
                 notices.push(make_notice(
                 counter, "LOC_012", EntityType::File, Some(fname.to_string()),
                 Some(fname), None, None, Some(e.to_string()),
-                format!("'{fname}' geçerli bir GeoJSON belgesi değil: {e}"),
-                "locations.geojson'ın geçerli bir GeoJSON FeatureCollection olduğundan emin olun.",
+                format!("'{fname}' is not a valid GeoJSON document: {e}"),
+                "Make sure locations.geojson is a valid GeoJSON FeatureCollection.",
             ));
                 return false;
             }
@@ -3192,10 +4075,10 @@ fn validate_locations_geojson(
             Some("type"),
             root_type.map(str::to_string),
             format!(
-                "'{fname}' kök tipi 'FeatureCollection' olmalıdır; bulundu: '{}'.",
-                root_type.unwrap_or("yok")
+                "The root type of '{fname}' must be 'FeatureCollection'; found: '{}'.",
+                root_type.unwrap_or("none")
             ),
-            "locations.geojson dosyasının kök tipi 'FeatureCollection' olmalıdır.",
+            "The root type of locations.geojson must be 'FeatureCollection'.",
         ));
         return false;
     }
@@ -3210,8 +4093,8 @@ fn validate_locations_geojson(
             None,
             Some("features"),
             None,
-            format!("'{fname}' için 'features' dizisi eksik veya geçersiz."),
-            "locations.geojson dosyasına geçerli bir 'features' dizisi ekleyin.",
+            format!("The 'features' array of '{fname}' is missing or invalid."),
+            "Add a valid 'features' array to locations.geojson.",
         ));
         return false;
     };
@@ -3227,12 +4110,13 @@ fn validate_locations_geojson(
             None,
             Some("features"),
             None,
-            format!("'{fname}' FeatureCollection'ı boş — hiç feature yok."),
-            "GTFS Flex için en az bir Polygon veya MultiPolygon feature ekleyin.",
+            format!("The FeatureCollection of '{fname}' is empty — it has no features."),
+            "Add at least one Polygon or MultiPolygon feature to locations.geojson.",
         ));
         return false;
     }
 
+    let first_feature_notice = notices.len();
     // LOC_007: duplicate feature 'id' values. The counter also ensures that the Flex exemption
     // relies only on genuinely unique string IDs.
     let mut id_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -3256,8 +4140,8 @@ fn validate_locations_geojson(
                     notices.push(make_notice(
                         counter, "LOC_007", EntityType::File, Some(fname.to_string()),
                         Some(fname), Some((i + 1) as u64), Some("id"), Some(id_str.clone()),
-                        format!("'{fname}' özellik {} ve {} aynı 'id' değerine sahip ({id_str}) — GTFS Flex referansı belirsizleşir.", first_idx + 1, i + 1),
-                        "Her feature'a benzersiz bir 'id' değeri verin.",
+                        format!("'{fname}' features {} and {} have the same 'id' value ({id_str}) — the GTFS Flex reference becomes ambiguous.", first_idx + 1, i + 1),
+                        "Assign a unique \"id\" to each feature in locations.geojson.",
                     ));
                 } else {
                     seen_ids.insert(id_str, i);
@@ -3289,9 +4173,9 @@ fn validate_locations_geojson(
                     Some("type"),
                     other.map(str::to_string),
                     format!(
-                        "'{fname}' özellik {feat_num} için 'type' eksik veya \"Feature\" değil."
+                        "'{fname}' feature {feat_num}: 'type' is missing or not \"Feature\"."
                     ),
-                    "Her feature nesnesine \"type\": \"Feature\" ekleyin.",
+                    "Add \"type\": \"Feature\" to every feature object.",
                 ));
             }
         }
@@ -3308,8 +4192,8 @@ fn validate_locations_geojson(
                 Some(feat_num),
                 Some("properties"),
                 None,
-                format!("'{fname}' özellik {feat_num} için 'properties' nesnesi eksik."),
-                "Her feature'a bir 'properties' nesnesi ekleyin (boş nesne de geçerlidir).",
+                format!("'{fname}' feature {feat_num}: the 'properties' object is missing."),
+                "Add a 'properties' object to every feature; an empty object is valid.",
             ));
         }
 
@@ -3318,8 +4202,8 @@ fn validate_locations_geojson(
             notices.push(make_notice(
                 counter, "LOC_003", EntityType::File, Some(fname.to_string()),
                 Some(fname), Some(feat_num), Some("id"), None,
-                format!("'{fname}' özellik {feat_num} için 'id' property eksik — stop_times çapraz referansı için zorunlu."),
-                "Her feature'a stop_times.txt'deki location_id değeriyle eşleşen benzersiz bir 'id' ekleyin.",
+                format!("'{fname}' feature {feat_num}: the 'id' property is missing — it is required for the stop_times cross reference."),
+                "Add a unique \"id\" property to each feature that matches the location_id referenced in stop_times.txt.",
             ));
         }
 
@@ -3341,8 +4225,8 @@ fn validate_locations_geojson(
             notices.push(make_notice(
                 counter, "LOC_002", EntityType::File, Some(fname.to_string()),
                 Some(fname), Some(feat_num), Some("geometry"), None,
-                format!("'{fname}' özellik {feat_num} için geometry null veya eksik — GTFS Flex gerektiriyor."),
-                "Her feature için geçerli bir Polygon veya MultiPolygon geometrisi tanımlayın.",
+                format!("'{fname}' feature {feat_num}: geometry is null or missing — GTFS Flex requires it."),
+                "Add a valid Polygon or MultiPolygon geometry to each feature in locations.geojson.",
             ));
             continue;
         }
@@ -3361,6 +4245,7 @@ fn validate_locations_geojson(
                         rings,
                         notices,
                         Some(&mut geom),
+                        topology_budget,
                     ),
                     None => {
                         missing_coordinates(counter, fname, feat_num, notices);
@@ -3384,6 +4269,7 @@ fn validate_locations_geojson(
                                 rings,
                                 notices,
                                 Some(&mut geom),
+                                topology_budget,
                             );
                         } else {
                             valid = false;
@@ -3396,8 +4282,8 @@ fn validate_locations_geojson(
                 notices.push(make_notice(
                     counter, "LOC_001", EntityType::File, Some(fname.to_string()),
                     Some(fname), Some(feat_num), Some("geometry.type"), Some(t.to_string()),
-                    format!("'{fname}' özellik {feat_num} geçersiz geometri tipi: '{t}'. GTFS Flex yalnızca Polygon ve MultiPolygon destekler."),
-                    "locations.geojson'da yalnızca Polygon ve MultiPolygon geometrileri kullanın.",
+                    format!("'{fname}' feature {feat_num} has an invalid geometry type: '{t}'. GTFS Flex supports only Polygon and MultiPolygon."),
+                    "Use only Polygon and MultiPolygon geometries in locations.geojson.",
                 ));
                 false
             }
@@ -3411,8 +4297,8 @@ fn validate_locations_geojson(
                     Some(feat_num),
                     Some("geometry.type"),
                     None,
-                    format!("'{fname}' özellik {feat_num} için geometri tipi eksik."),
-                    "Her feature için Polygon veya MultiPolygon geometrisi tanımlayın.",
+                    format!("'{fname}' feature {feat_num}: the geometry type is missing."),
+                    "Define a Polygon or MultiPolygon geometry for every feature.",
                 ));
                 false
             }
@@ -3426,6 +4312,42 @@ fn validate_locations_geojson(
             if valid_type && valid_properties && valid_geometry && valid_id == Some(id.as_str()) {
                 valid_geojson_ids.insert(id);
             }
+        }
+    }
+
+    // Planner context: the area's code and name, so the planner can find the feature in their
+    // tool; `line` is the feature's position. Only `details` keys are added.
+    for finding in &mut notices[first_feature_notice..] {
+        let Some(feature) = finding
+            .line
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| features.get(i))
+        else {
+            continue;
+        };
+        if !finding.rule_id.starts_with("LOC_") {
+            continue;
+        }
+        let id = feature.get("id").and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        let name = feature
+            .get("properties")
+            .and_then(|p| p.get("stop_name"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        if id.is_none() && name.is_none() {
+            continue;
+        }
+        let details = finding.details.get_or_insert_with(Default::default);
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            details.insert("feature_id".to_string(), id);
+        }
+        if let Some(name) = name {
+            details.insert("area_name".to_string(), name.to_string());
         }
     }
 
@@ -3445,8 +4367,8 @@ fn missing_coordinates(counter: &mut u32, fname: &str, feat_num: u64, notices: &
         Some(feat_num),
         Some("coordinates"),
         None,
-        format!("'{fname}' özellik {feat_num} için geometry 'coordinates' eksik veya dizi değil."),
-        "Geometriye geçerli bir 'coordinates' dizisi ekleyin.",
+        format!("'{fname}' feature {feat_num}: geometry 'coordinates' is missing or not an array."),
+        "Add a valid 'coordinates' array to the geometry.",
     ));
 }
 
@@ -3459,6 +4381,7 @@ fn check_polygon_rings(
     // Pa1fdaa0d: move the outer ring to K6. With `None`, do not collect geometry
     // (validation only) — for tests and legacy call paths.
     collect: Option<&mut LocationGeometry>,
+    topology_budget: &mut TopologyBudget,
 ) -> bool {
     let mut all_lats = Vec::new();
     let mut all_lons = Vec::new();
@@ -3494,8 +4417,8 @@ fn check_polygon_rings(
                     notices.push(make_notice(
                         counter, "LOC_004", EntityType::File, Some(fname.to_string()),
                         Some(fname), Some(feat_num), Some("coordinates"), None,
-                        format!("'{fname}' özellik {feat_num} Polygon ring'i kapalı değil — ilk nokta [{fl},{fa}] son nokta [{ll},{la}] ile eşleşmiyor."),
-                        "GeoJSON Polygon ring'inin ilk ve son koordinatı aynı olmalıdır.",
+                        format!("'{fname}' feature {feat_num}: the Polygon ring is not closed — the first point [{fl},{fa}] does not match the last point [{ll},{la}]."),
+                        "Close the Polygon ring by making the last coordinate equal to the first coordinate.",
                     ));
                     already_reported_closure = true;
                     structurally_valid = false;
@@ -3525,7 +4448,15 @@ fn check_polygon_rings(
 
     // LOC_011: OpenGIS 6.1.11 — rings must be SIMPLE and holes must remain INSIDE the outer ring.
     // LOC_004 checks closure only; these are the actual 6.1.11 requirements.
-    if let Some(outer) = all_rings.first() {
+    let vertex_count: u64 = all_rings.iter().map(|r| r.len() as u64).sum();
+    let topology_cost = vertex_count.saturating_mul(vertex_count);
+    let topology_affordable = topology_cost <= topology_budget.remaining;
+    if topology_affordable {
+        topology_budget.remaining -= topology_cost;
+    } else {
+        topology_budget.skipped = true;
+    }
+    if let Some(outer) = all_rings.first().filter(|_| topology_affordable) {
         // ── OpenGIS SFS 6.1.11 polygon-validity requirements ────────────────────
         // (1) rings are simple · (3) no two rings CROSS (they may touch at one point)
         // (4) no cut lines/spikes/punctures · (5) connected interior · holes INSIDE the shell.
@@ -3540,7 +4471,7 @@ fn check_polygon_rings(
         if !ring_is_simple(outer) {
             bad = Some(Loc011Failure::new(
                 "issue=outer_ring_self_intersection",
-                "dış ring kendini kesiyor",
+                "the outer ring crosses itself",
             ));
         } else if has_spike(outer) {
             bad = Some(Loc011Failure::new(
@@ -3550,7 +4481,7 @@ fn check_polygon_rings(
         } else if ring_touches_itself(outer) {
             bad = Some(Loc011Failure::new(
                 "issue=outer_ring_self_touch",
-                "dış ring kendine dokunuyor — iç kısım bölünüyor",
+                "the outer ring touches itself — the interior is split",
             ));
         }
         for (i, hole) in all_rings.iter().enumerate().skip(1) {
@@ -3560,7 +4491,7 @@ fn check_polygon_rings(
             if !ring_is_simple(hole) {
                 bad = Some(Loc011Failure::new(
                     format!("issue=hole_self_intersection; ring={i}"),
-                    format!("{i}. delik kendini kesiyor"),
+                    format!("hole {i} crosses itself"),
                 ));
             } else if has_spike(hole) {
                 bad = Some(Loc011Failure::new(
@@ -3570,13 +4501,13 @@ fn check_polygon_rings(
             } else if ring_touches_itself(hole) {
                 bad = Some(Loc011Failure::new(
                     format!("issue=hole_self_touch; ring={i}"),
-                    format!("{i}. delik kendine dokunuyor — iç kısım bölünüyor"),
+                    format!("hole {i} touches itself — the interior is split"),
                 ));
             } else if rings_cross(outer, hole) {
                 // 6.1.11 (3): rings must not cross. This was not measured before.
                 bad = Some(Loc011Failure::new(
                     format!("issue=hole_crosses_outer_ring; ring={i}"),
-                    format!("{i}. delik dış ring'i kesiyor"),
+                    format!("hole {i} crosses the outer ring"),
                 ));
             } else if hole.iter().any(|&p| !point_in_ring(p, outer)) {
                 // Previously only the FIRST point was sampled → a hole partly outside the ring
@@ -3597,7 +4528,7 @@ fn check_polygon_rings(
                 if rings_cross(&all_rings[i], &all_rings[j]) {
                     bad = Some(Loc011Failure::new(
                         format!("issue=holes_cross; rings={i},{j}"),
-                        format!("{i}. ve {j}. delikler birbirini kesiyor"),
+                        format!("holes {i} and {j} cross each other"),
                     ));
                     break 'outer;
                 }
@@ -3610,7 +4541,7 @@ fn check_polygon_rings(
                 {
                     bad = Some(Loc011Failure::new(
                         format!("issue=nested_holes; rings={i},{j}"),
-                        format!("{i}. ve {j}. delikler iç içe"),
+                        format!("holes {i} and {j} are nested"),
                     ));
                     break 'outer;
                 }
@@ -3627,8 +4558,8 @@ fn check_polygon_rings(
             notices.push(make_notice(
                 counter, "LOC_011", EntityType::File, Some(fname.to_string()),
                 Some(fname), Some(feat_num), Some("coordinates"), Some(failure.observed),
-                format!("'{fname}' özellik {feat_num} poligonu OpenGIS Simple Features 6.1.11'e göre geçersiz: {}.", failure.explanation),
-                "Poligon halkalarını kendini kesmeyecek şekilde düzeltin; delikleri dış ring'in içinde tutun.",
+                format!("'{fname}' feature {feat_num}: the polygon is invalid under OpenGIS Simple Features 6.1.11: {}.", failure.explanation),
+                "Fix the polygon rings so they do not self-intersect, and keep holes inside the outer ring.",
             ));
         }
     }
@@ -3649,8 +4580,8 @@ fn check_polygon_rings(
             notices.push(make_notice(
                 counter, "LOC_006", EntityType::File, Some(fname.to_string()),
                 Some(fname), Some(feat_num), Some("coordinates"), Some(format!("{area_km2:.0}km²")),
-                format!("'{fname}' özellik {feat_num} Polygon alanı çok büyük (~{area_km2:.0}km²) — GTFS Flex bölgesi için gerçekçi değil."),
-                "Bölge geometrisini gerçek hizmet alanını kapsayacak şekilde küçültün.",
+                format!("'{fname}' feature {feat_num}: the Polygon area is very large (~{area_km2:.0}km²) — not realistic for a GTFS Flex zone."),
+                "Reduce the polygon extent to a realistic service zone; large polygons are likely coordinate errors.",
             ));
         }
     }
@@ -3886,9 +4817,9 @@ impl Loc011Failure {
 fn interior_disconnection(rings: &[Vec<(f64, f64)>]) -> Option<Loc011Failure> {
     let label = |i: usize| {
         if i == 0 {
-            "dış ring".to_string()
+            "the outer ring".to_string()
         } else {
-            format!("{i}. delik")
+            format!("hole #{i}")
         }
     };
     let mut parent: Vec<usize> = (0..rings.len()).collect();
@@ -3915,7 +4846,7 @@ fn interior_disconnection(rings: &[Vec<(f64, f64)>]) -> Option<Loc011Failure> {
                 return Some(Loc011Failure::new(
                     format!("issue=multiple_ring_contacts; rings={i},{j}; contacts={contacts}"),
                     format!(
-                        "{} ile {} birden fazla noktada ({contacts}) dokunuyor — iç kısım bölünüyor",
+                        "{} and {} touch at more than one point ({contacts}) — the interior is split",
                         label(i),
                         label(j)
                     ),
@@ -3926,7 +4857,7 @@ fn interior_disconnection(rings: &[Vec<(f64, f64)>]) -> Option<Loc011Failure> {
                 return Some(Loc011Failure::new(
                     format!("issue=ring_contact_cycle; rings={i},{j}"),
                     format!(
-                        "ring temasları çevrim oluşturuyor ({} ile {} teması zinciri kapatıyor) — iç kısım bölünüyor",
+                        "ring contacts form a cycle (the contact of {} and {} closes the chain) — the interior is split",
                         label(i), label(j)
                     ),
                 ));
@@ -4039,6 +4970,75 @@ fn signed_ring_area_km2(pts: &[(f64, f64)]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// Security review 11-12 #3: the cell budget stops inside one huge row of bare
+    /// commas and across files, and is never silently a truncated success.
+    #[test]
+    fn tokenizer_cell_budget_stops_amplification() {
+        // The row ends in an unclosed quote: reaching it would return Err. Ok(..) proves
+        // tokenizing stopped INSIDE the row, before the row could grow without bound.
+        let wide = format!("{}\"unclosed", ",".repeat(1_000));
+        let mut budget = 100usize;
+        let mut exceeded = false;
+        let (records, _, _) = tokenize_csv_budgeted(&wide, None, &mut budget, &mut exceeded)
+            .expect("must stop inside the row before the unclosed quote");
+        assert!(exceeded && records.is_empty() && budget == 0);
+
+        let mut budget = 10usize;
+        let mut exceeded = false;
+        let (records, _, _) =
+            tokenize_csv_budgeted("a,b\n1,2\n", None, &mut budget, &mut exceeded).unwrap();
+        assert!(!exceeded);
+        assert_eq!((records.len(), budget), (2, 6));
+        let (_, _, _) =
+            tokenize_csv_budgeted("a,b,c,d\n1,2,3,4\n", None, &mut budget, &mut exceeded).unwrap();
+        assert!(exceeded, "budget is shared across files");
+    }
+
+    /// Security review 11-12 #2: a polygon too large for the LOC_011 pair budget must be
+    /// skipped without consuming budget, while a small bow-tie is still reported.
+    #[test]
+    fn loc011_topology_respects_pair_budget() {
+        fn ring(points: &[(f64, f64)]) -> serde_json::Value {
+            let coords: Vec<serde_json::Value> = points
+                .iter()
+                .map(|&(x, y)| serde_json::json!([x, y]))
+                .collect();
+            serde_json::json!([coords])
+        }
+        // Zig-zag self-crossing ring: 20k vertices → 4e8 pairs > budget.
+        let n = 20_000usize;
+        let mut big: Vec<(f64, f64)> = (0..n)
+            .map(|i| (i as f64 * 1e-5, if i % 2 == 0 { 0.0 } else { 1e-3 }))
+            .collect();
+        big.push((n as f64 * 1e-5, -1e-3));
+        big.push((0.0, 1e-3));
+        big.push(big[0]);
+        let bowtie = [(0.0, 0.0), (1e-3, 1e-3), (1e-3, 0.0), (0.0, 1e-3), (0.0, 0.0)];
+        let mut budget = TopologyBudget::new();
+        let mut notices = Vec::new();
+        let mut counter = 0u32;
+        let big_rings = ring(&big);
+        let big_rings = big_rings.as_array().unwrap();
+        check_polygon_rings(
+            &mut counter, "locations.geojson", 1, big_rings, &mut notices, None, &mut budget,
+        );
+        assert_eq!(
+            budget.remaining, LOC011_PAIR_BUDGET,
+            "unaffordable polygon must not consume budget"
+        );
+        assert!(budget.skipped, "skip must be recorded for PARTIAL");
+        assert!(!notices.iter().any(|n| n.rule_id == "LOC_011"));
+        let small = ring(&bowtie);
+        let small = small.as_array().unwrap();
+        check_polygon_rings(
+            &mut counter, "locations.geojson", 2, small, &mut notices, None, &mut budget,
+        );
+        assert!(
+            notices.iter().any(|n| n.rule_id == "LOC_011"),
+            "small bow-tie must still be checked"
+        );
+    }
+
     use super::*;
     // After Notice creation moved to notice_factory, get_rule is used only here
     // (all_notices_have_valid_rule_ids).
@@ -4090,7 +5090,7 @@ mod tests {
             .expect("sağlam arşivde de teşhis dönmeli")
             .text;
         assert!(
-            clean.contains("tüm yerel başlıklar yerinde"),
+            clean.contains("all local headers are in place"),
             "sağlam arşiv yanlış katmanı suçluyor: {clean}"
         );
 
@@ -4110,7 +5110,7 @@ mod tests {
         assert_eq!(diagnosis.kind, "local_header");
         let detail = diagnosis.text;
         assert!(
-            detail.contains("yerel başlığı") && detail.contains("merkez dizin sağlam"),
+            detail.contains("the local header of") && detail.contains("central directory are intact"),
             "yerel başlık bozukluğu doğru anlatılmalı: {detail}"
         );
     }
@@ -4506,6 +5506,153 @@ mod tests {
     }
 
     #[test]
+    fn arc_030_032_033_037_carry_planner_evidence() {
+        let stops = "stop_id,stop_name,stop_lat,stop_lon\nS1,Merkez\tDurak,41.0,29.0\nS2,<b>Okul</b>,41.1,29.1\nŞ3,Çarşı,41.2,29.2\nS4,Ba\"d,41.3,29.3\n";
+        let zip = zip_with_files(&[
+            ("agency.txt",     b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt",      stops.as_bytes()),
+            ("routes.txt",     b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt",      b"route_id,service_id,trip_id,trip_headsign\nR1,SVC1,T1,Liman &amp; Merkez\nR1,SVC1,T2,Liman\tSon\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt",   b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+        ]);
+        let crate::ValidateResult::Ok(result) =
+            crate::validate_bytes(&zip, &crate::ValidatorConfig::default(), 20_240_601)
+        else {
+            panic!("feed fatal")
+        };
+        let details = |rule: &str, file: &str| {
+            result
+                .notices
+                .iter()
+                .find(|n| n.rule_id == rule && n.file.as_deref() == Some(file))
+                .and_then(|n| n.details.clone())
+                .unwrap_or_else(|| panic!("{rule} {file} details yok"))
+        };
+        let get = |d: &gtfs_core::NoticeDetails, k: &str| d.get(k).cloned();
+        let d = details("ARC_030", "stops.txt");
+        assert_eq!(get(&d, "field_name").as_deref(), Some("stop_name"));
+        assert_eq!(get(&d, "value_excerpt").as_deref(), Some("Merkez⟨U+0009⟩Durak"));
+        let d = details("ARC_030", "trips.txt");
+        assert_eq!(get(&d, "value_excerpt").as_deref(), Some("Liman⟨U+0009⟩Son"));
+        let d = details("ARC_032", "stops.txt");
+        assert_eq!(get(&d, "affected_rows").as_deref(), Some("1"));
+        assert_eq!(get(&d, "example_field").as_deref(), Some("stop_name"));
+        assert_eq!(get(&d, "example_value").as_deref(), Some("<b>Okul</b>"));
+        let d = details("ARC_032", "trips.txt");
+        assert_eq!(get(&d, "example_value").as_deref(), Some("Liman &amp; Merkez"));
+        let d = details("ARC_037", "stops.txt");
+        assert_eq!(get(&d, "example_field").as_deref(), Some("stop_id"));
+        assert_eq!(get(&d, "example_value").as_deref(), Some("Ş3"));
+        let d = details("ARC_033", "stops.txt");
+        assert_eq!(get(&d, "affected_rows").as_deref(), Some("1"));
+        assert!(get(&d, "issue").is_some());
+    }
+
+    #[test]
+    fn arc_021_names_the_column_and_shows_the_character() {
+        // U+0007 (bell) in a stop name (K1 path) and U+E000 (private use) in a headsign (K2 stream).
+        let zip = zip_with_files(&[
+            ("agency.txt",     b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt",      "stop_id,stop_name,stop_lat,stop_lon\nS1,Merkez\u{7}Durak,41.0,29.0\n".as_bytes()),
+            ("routes.txt",     b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt",      "route_id,service_id,trip_id,trip_headsign\nR1,SVC1,T1,Liman\u{E000}\n".as_bytes()),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt",   b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+        ]);
+        let result = crate::validate_bytes(&zip, &crate::ValidatorConfig::default(), 20_240_601);
+        let crate::ValidateResult::Ok(result) = result else { panic!("feed fatal") };
+        let details = |file: &str| {
+            result
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "ARC_021" && n.file.as_deref() == Some(file))
+                .and_then(|n| n.details.clone())
+                .unwrap_or_else(|| panic!("ARC_021 {file} details yok"))
+        };
+        let stops = details("stops.txt");
+        assert_eq!(stops.get("field_name").map(String::as_str), Some("stop_name"));
+        assert_eq!(stops.get("value_excerpt").map(String::as_str), Some("Merkez⟨U+0007⟩Durak"));
+        let trips = details("trips.txt");
+        assert_eq!(trips.get("field_name").map(String::as_str), Some("trip_headsign"));
+        assert_eq!(trips.get("value_excerpt").map(String::as_str), Some("Liman⟨U+E000⟩"));
+    }
+
+    #[test]
+    fn arc_002_and_003_locate_the_first_invalid_byte() {
+        // BOM + header + one good row + a Latin-1 "ü" (0xFC) on line 3.
+        let stops: &[u8] = b"\xEF\xBB\xBFstop_id,stop_name,stop_lat,stop_lon\nS1,Merkez,41.0,29.0\nS2,K\xFCt\xFCphane,41.1,29.1\n";
+        let fares: &[u8] = b"fare_id,price,currency_type,payment_method,transfers\nF1,2.5,EUR,0,\xE7\n";
+        let zip = zip_with_files(&[
+            ("agency.txt",     b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt",      stops),
+            ("routes.txt",     b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt",      b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt",   b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+            ("fare_attributes.txt", fares),
+        ]);
+        let result = parse(&zip).expect("UTF-8 hatası PARTIAL olmalı");
+        let details = |rule: &str, file: &str| {
+            result
+                .notices
+                .iter()
+                .find(|n| n.rule_id == rule && n.file.as_deref() == Some(file))
+                .and_then(|n| n.details.clone())
+                .unwrap_or_else(|| panic!("{rule} {file} details yok"))
+        };
+        let stops = details("ARC_002", "stops.txt");
+        assert_eq!(stops.get("invalid_line").map(String::as_str), Some("3"));
+        assert_eq!(stops.get("text_before").map(String::as_str), Some("S2,K"));
+        assert_eq!(stops.get("invalid_bytes").map(String::as_str), Some("FC"));
+        // Counted from the file start, BOM included: 3 + 47 + 19 + 4.
+        let offset = 3 + "stop_id,stop_name,stop_lat,stop_lon\n".len() + "S1,Merkez,41.0,29.0\n".len() + "S2,K".len();
+        assert_eq!(stops.get("invalid_byte_offset").cloned(), Some(offset.to_string()));
+        for rule in ["ARC_002", "ARC_003"] {
+            let fares = details(rule, "fare_attributes.txt");
+            assert_eq!(fares.get("invalid_line").map(String::as_str), Some("2"));
+            assert_eq!(fares.get("text_before").map(String::as_str), Some("F1,2.5,EUR,0,"));
+            assert_eq!(fares.get("invalid_bytes").map(String::as_str), Some("E7"));
+        }
+    }
+
+    #[test]
+    fn shift_jis_is_recognized_and_latin_text_is_not() {
+        // cp932 for "東京駅前,しやくしょ,ｶﾀｶﾅ".
+        let sjis: &[u8] = b"stop_id,stop_name\nS1,\x93\x8c\x8b\x9e\x89w\x91O,\x82\xb5\x82\xe2\x82\xad\x82\xb5\x82\xe5,\xb6\xc0\xb6\xc5\n";
+        assert!(looks_like_shift_jis(sjis));
+        // Latin-1 "Kütahya Çarşı", Windows-1252 quotes, a lone bad byte: not Shift_JIS.
+        assert!(!looks_like_shift_jis(b"K\xfctahya \xc7ar\xfe\xfd \xd6demi\xfe"));
+        assert!(!looks_like_shift_jis(b"\x93Main\x94 Street \x96 caf\xe9"));
+        assert!(!looks_like_shift_jis(b"S1,\xFF\xFE invalid\n"));
+        // Too little evidence: one pair.
+        assert!(!looks_like_shift_jis(b"S1,\x93\x8c\n"));
+    }
+
+    #[test]
+    fn arc_002_names_shift_jis_as_the_cause() {
+        let sjis: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\nS1,\x93\x8c\x8b\x9e\x89w\x91O,35.0,139.0\nS2,\x82\xb5\x82\xe2\x82\xad\x82\xb5\x82\xe5,35.1,139.1\n";
+        let zip = zip_with_files(&[
+            ("agency.txt",     b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,Asia/Tokyo\n"),
+            ("stops.txt",      sjis),
+            ("routes.txt",     b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt",      b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt",   b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+        ]);
+        let result = parse(&zip).expect("partial");
+        let n = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "ARC_002")
+            .expect("ARC_002");
+        assert!(n.message.contains("Shift_JIS"), "{}", n.message);
+        let d = n.details.as_ref().expect("details");
+        assert_eq!(d.get("message_variant").map(String::as_str), Some("shift_jis"));
+        assert_eq!(d.get("likely_encoding").map(String::as_str), Some("Shift_JIS"));
+    }
+
+    #[test]
     fn utf8_failure_on_required_file_is_partial_without_typed_records() {
         // Invalid UTF-8 bytes in stops.txt
         let bad_bytes: &[u8] = b"stop_id,stop_name\nS1,\xFF\xFE invalid\n";
@@ -4589,6 +5736,115 @@ mod tests {
                 "ARC_007 notice bekleniyor: {f}"
             );
         }
+    }
+
+    #[test]
+    fn licenses_file_uses_known_optional_file_checks() {
+        let base: &[(&str, &[u8])] = &[
+            ("agency.txt", b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt", b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\n"),
+            ("routes.txt", b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt", b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt", b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+        ];
+
+        for (content, empty) in [
+            (b"".as_slice(), true),
+            (b"licensed_table_name,license_spdx_id,custom_license_url\n".as_slice(), true),
+            (b"licensed_table_name,license_spdx_id,custom_license_url,extra\n,CC0-1.0,,x\n".as_slice(), false),
+        ] {
+            let mut files = base.to_vec();
+            files.push(("licenses.txt", content));
+            let result = parse(&zip_with_files(&files)).unwrap();
+            assert!(!result.notices.iter().any(|n| {
+                n.rule_id == "ARC_007" && n.file.as_deref() == Some("licenses.txt")
+            }));
+            assert_eq!(
+                result.notices.iter().any(|n| {
+                    n.rule_id == "ARC_009" && n.file.as_deref() == Some("licenses.txt")
+                }),
+                empty
+            );
+            assert!(!result.notices.iter().any(|n| {
+                n.rule_id == "ARC_025" && n.file.as_deref() == Some("licenses.txt")
+            }));
+            if !empty {
+                assert!(result.files.contains_key("licenses.txt"));
+                assert!(result.notices.iter().any(|n| {
+                    n.rule_id == "ARC_017"
+                        && n.file.as_deref() == Some("licenses.txt")
+                        && n.field.as_deref() == Some("extra")
+                }));
+                assert!(!result.notices.iter().any(|n| {
+                    n.rule_id == "ARC_017"
+                        && n.file.as_deref() == Some("licenses.txt")
+                        && n.field.as_deref() == Some("custom_license_url")
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn licenses_rules_distinguish_spec_interop_and_quality_findings() {
+        let files: &[(&str, &[u8])] = &[
+            ("agency.txt", b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt", b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\n"),
+            ("routes.txt", b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt", b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt", b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+            ("licenses.txt", b"licensed_table_name,license_spdx_id,custom_license_url\nstop_times,,\nroutes,MIT,https://example.com\nstops.txt,MIT,\nroutes,MIT,\nshapes,MIT,\nRoutes,MIT,\nagency,,invalid\n"),
+        ];
+        let result = parse(&zip_with_files(files)).unwrap();
+        for id in ["LIC_001", "LIC_002", "LIC_003", "LIC_004", "LIC_005", "LIC_006", "LIC_008", "LIC_009"] {
+            assert!(result.notices.iter().any(|n| n.rule_id == id), "{id} should fire");
+        }
+        let extension = result.notices.iter().find(|n| n.rule_id == "LIC_003").unwrap();
+        assert!(extension.remediation.contains("Remove the .txt extension"));
+
+        let valid: Vec<(&str, &[u8])> = files.iter().map(|&(name, data)| {
+            if name == "licenses.txt" {
+                (name, b"licensed_table_name,license_spdx_id,custom_license_url\n,CC0-1.0,\nroutes,,https://example.com/license\n".as_slice())
+            } else {
+                (name, data)
+            }
+        }).collect();
+        let result = parse(&zip_with_files(&valid)).unwrap();
+        assert!(!result.notices.iter().any(|n| n.rule_id.starts_with("LIC_")));
+    }
+
+    #[test]
+    fn licenses_blank_key_and_locations_alias_are_checked_separately() {
+        let zip = zip_with_files(&[
+            ("agency.txt", b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt", b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\n"),
+            ("routes.txt", b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\n"),
+            ("trips.txt", b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt", b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+            ("licenses.txt", b"licensed_table_name,license_spdx_id,custom_license_url\n,MIT,\n,CC0-1.0,\n ,Apache-2.0,\nlocations,MIT,\nlocations.geojson,CC0-1.0,\nShapes,MIT,\n routes,MIT,\n"),
+        ]);
+        let result = parse(&zip).unwrap();
+        assert_eq!(result.notices.iter().filter(|n| n.rule_id == "LIC_004").count(), 2);
+        assert_eq!(result.notices.iter().filter(|n| n.rule_id == "LIC_008").count(), 1);
+        assert!(!result.notices.iter().any(|n| n.rule_id == "LIC_003"));
+    }
+
+    #[test]
+    fn licenses_unknown_simple_spdx_id_uses_pinned_list() {
+        let zip = zip_with_files(&[(
+            "licenses.txt",
+            b"licensed_table_name,license_spdx_id,custom_license_url\n,Not-A-Real-SPDX-ID,\nroutes,MIT,\nstops,AGPL-1.0,\ntrips,MIT OR Not-A-Real-SPDX-ID,\nshapes,(Not-A-Real-SPDX-ID),\nagency,MIT WITH Not-A-Real-SPDX-ID,\nstop_times,MIT AND Not-A-Real-SPDX-ID,\nfrequencies,mit,\ncalendar,cc-by-4.0,\n",
+        )]);
+        let result = parse(&zip).unwrap();
+        let findings: Vec<_> = result.notices.iter().filter(|n| n.rule_id == "LIC_007").collect();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, Some(2));
+        assert_eq!(findings[0].observed_value.as_deref(), Some("Not-A-Real-SPDX-ID"));
+        assert_eq!(findings[0].severity, Severity::Bilgi);
+        assert_eq!(findings[0].rule_class, gtfs_core::RuleClass::Quality);
+        assert!(findings[0].message.contains("3.29.0"));
     }
 
     #[test]
@@ -4851,6 +6107,63 @@ mod tests {
         assert!(
             routes_root.contains_key("cross_file_analysis"),
             "dosyalar arası analizin güvenilmezliği beyan edilmeli: {routes_root:?}"
+        );
+        // Planner context: the sample's line and the record (raw key) it sits on.
+        assert_eq!(
+            routes_root.get("record_field").map(String::as_str),
+            Some("route_id")
+        );
+        assert_eq!(
+            routes_root.get("sample_0_field").map(String::as_str),
+            Some("route_id")
+        );
+        assert_eq!(
+            routes_root.get("sample_0_line").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            routes_root.get("sample_0_record").map(String::as_str),
+            Some("R1  ")
+        );
+    }
+
+    #[test]
+    fn dq016_samples_name_the_record_and_line_they_sit_on() {
+        // A stop name with spaces on the second stop: the sample names stop S2 on line 3.
+        let zip = zip_with_files(&[
+            ("agency.txt",     b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://x.com,UTC\n"),
+            ("stops.txt",      b"stop_name,stop_id,stop_lat,stop_lon\nStop1,S1,41.0,29.0\n Liman ,S2,41.1,29.1\nPark ,S3,41.2,29.2\n"),
+            ("routes.txt",     b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,101,Main,3\n"),
+            ("trips.txt",      b"route_id,service_id,trip_id\nR1,SVC1,T1\n"),
+            ("stop_times.txt", b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n"),
+            ("calendar.txt",   b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20240101,20241231\n"),
+        ]);
+        let k1 = parse(&zip).unwrap();
+        let stops_root = k1
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "DQ_016" && n.file.as_deref() == Some("stops.txt"))
+            .and_then(|n| n.details.clone())
+            .expect("stops.txt için DQ_016 kökü bekleniyor");
+        assert_eq!(
+            stops_root.get("affected_rows").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            stops_root.get("record_field").map(String::as_str),
+            Some("stop_id")
+        );
+        assert_eq!(
+            stops_root.get("sample_0_field").map(String::as_str),
+            Some("stop_name")
+        );
+        assert_eq!(
+            stops_root.get("sample_0_line").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            stops_root.get("sample_0_record").map(String::as_str),
+            Some("S2")
         );
     }
 
@@ -5311,7 +6624,7 @@ mod tests {
         );
         assert_eq!(hits[0].field.as_deref(), Some("stop_name"));
         assert!(
-            hits[0].message.contains("2 satırda"),
+            hits[0].message.contains("on 2 rows"),
             "satır sayısı: {}",
             hits[0].message
         );

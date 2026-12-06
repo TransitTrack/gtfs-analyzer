@@ -130,6 +130,7 @@ export function renderUpload(root: HTMLElement): void {
     </div>`;
 
   attachUploadListeners(root);
+  consumeQueryUrl(root);
 }
 
 // ── File rows ─────────────────────────────────────────────────────────────────
@@ -260,6 +261,52 @@ function parseConfigDelta(delta: string): ConfigOverrides {
     }
     return result;
   } catch { return {}; }
+}
+
+// ?url=<https zip>: auto-load a feed from the query string ONCE per page load
+// (re-rendering the upload page must not re-download). Same guards as the URL box
+// (https-only, no credentials, CORS fallback) because it goes through handleUrl.
+// The download starts only after the user confirms.
+let queryUrlConsumed = false;
+function consumeQueryUrl(root: HTMLElement): void {
+  if (queryUrlConsumed || typeof location === 'undefined') return;
+  queryUrlConsumed = true;
+  const v = new URLSearchParams(location.search).get('url')?.trim();
+  if (!v) return;
+  const input = root.querySelector<HTMLInputElement>('#url-input');
+  if (input) input.value = v;
+  const errorEl = root.querySelector<HTMLElement>('#upload-error');
+  if (!errorEl) return;
+  // A shared link must not start a (possibly large) download on its own: ask first.
+  // On cancel the URL stays in the box, so "Load from URL" still works.
+  confirmQueryUrl(v, () => { void handleUrl(v, root, errorEl); });
+}
+
+function confirmQueryUrl(url: string, onOk: () => void): void {
+  const overlay = document.createElement('div');
+  overlay.className = 'mm-overlay';
+  overlay.innerHTML = `
+    <div class="mm-box" role="dialog" aria-modal="true" aria-labelledby="url-confirm-title">
+      <div class="mm-header"><span class="mm-title" id="url-confirm-title">${escHtml(t('upload.url_confirm_title'))}</span></div>
+      <div class="pm-body">
+        <p>${escHtml(t('upload.url_confirm_body'))}</p>
+        <p><code style="word-break:break-all">${escHtml(url)}</code></p>
+        <div style="display:flex;gap:.5rem;justify-content:flex-end;margin-top:1rem">
+          <button type="button" class="btn btn-secondary btn-sm" data-act="cancel">${escHtml(t('upload.url_confirm_cancel'))}</button>
+          <button type="button" class="btn btn-primary btn-sm" data-act="ok">${escHtml(t('upload.url_confirm_ok'))}</button>
+        </div>
+      </div>
+    </div>`;
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+  overlay.addEventListener('click', e => {
+    const act = (e.target as HTMLElement).closest<HTMLElement>('[data-act]')?.dataset['act'];
+    if (e.target === overlay || act === 'cancel') close();
+    else if (act === 'ok') { close(); onOk(); }
+  });
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(overlay);
+  overlay.querySelector<HTMLButtonElement>('[data-act="ok"]')?.focus();
 }
 
 // ── Olay dinleyicileri ───────────────────────────────────────────────────────
@@ -425,7 +472,8 @@ async function handleUrl(rawUrl: string, root: HTMLElement, errorEl: HTMLElement
   const check = validateFeedUrl(rawUrl);
   if (!check.ok) {
     const key = check.reason === 'https' ? 'upload.url_https'
-      : check.reason === 'credentials' ? 'upload.url_credentials' : 'upload.url_invalid';
+      : check.reason === 'credentials' ? 'upload.url_credentials'
+      : check.reason === 'private' ? 'upload.url_private' : 'upload.url_invalid';
     showError(errorEl, { code: 'InvalidInput', message: t(key) });
     return;
   }
@@ -451,6 +499,14 @@ async function handleUrl(rawUrl: string, root: HTMLElement, errorEl: HTMLElement
     } else {
       showUrlBlocked(errorEl, url); // shared CORS/network message + real clickable-link fallback
     }
+    return;
+  }
+  // 2b) The request followed redirects: the FINAL address must pass the same checks as the
+  // typed one (https, no credentials, not local/private) before any of its body is read.
+  if (resp.redirected && !validateFeedUrl(resp.url).ok) {
+    clearLoading(root);
+    void resp.body?.cancel();
+    showError(errorEl, { code: 'InvalidInput', message: t('upload.url_redirect_blocked') });
     return;
   }
   // 3) Read HTTP errors when CORS allows the response.

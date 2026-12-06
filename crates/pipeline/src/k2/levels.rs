@@ -1,7 +1,8 @@
 use gtfs_core::EntityType;
 
 use super::common::{
-    build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_f64, RowMap,
+    add_row_fields, build_row_map, get_raw_field, get_trimmed_field, make_k2_notice, parse_f64,
+    RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -14,14 +15,19 @@ pub struct LevelRecord {
     pub line: u64,
 }
 
+/// Planner context for level findings: the row as written.
+pub const LEVEL_FIELDS: &[&str] = &["level_id", "level_index", "level_name"];
+
 pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
     let mut records = Vec::new();
     let mut counter = 0;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
         let level_id = get_raw_field(&row_map, "level_id")
             .unwrap_or("")
             .to_string();
@@ -38,8 +44,8 @@ pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Noti
                 Some("level_id"),
                 Some(String::new()),
                 None,
-                "level_id zorunludur.".to_string(),
-                "Her kata benzersiz bir level_id verin.",
+                "level_id is required.".to_string(),
+                "Give every level a unique level_id.",
             ));
         }
         let entity_id = (!level_id.is_empty()).then_some(level_id.clone());
@@ -59,8 +65,8 @@ pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Noti
                         Some("level_index"),
                         Some(String::new()),
                         None,
-                        "level_index zorunludur.".to_string(),
-                        "level_index alanını sayısal bir değerle doldurun.",
+                        "level_index is required.".to_string(),
+                        "Fill in the level_index field with a numeric value.",
                     ));
                 }
                 v
@@ -78,7 +84,7 @@ pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Noti
                     get_trimmed_field(&row_map, "level_index").map(str::to_string),
                     None,
                     err,
-                    "level_index için geçerli bir sayısal değer girin.",
+                    "Enter a valid numeric value for level_index.",
                 ));
                 None
             }
@@ -99,8 +105,8 @@ pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Noti
                 Some("level_name"),
                 Some(String::new()),
                 None,
-                "level_name önerilen ancak eksik.".to_string(),
-                "Okunabilir bir level_name ekleyin.",
+                "level_name is recommended but missing.".to_string(),
+                "Add a readable level_name.",
             ));
         }
 
@@ -119,15 +125,16 @@ pub fn validate_levels(file: &RawFile) -> (Vec<LevelRecord>, Vec<gtfs_core::Noti
                     Some(name.len().to_string()),
                     Some("≤ 255 karakter".to_string()),
                     format!(
-                        "'{}' katmanının level_name değeri {} karakter — 255 sınırını aşıyor.",
+                        "Level '{}' has a level_name of {} characters — it exceeds the 255 limit.",
                         level_id,
                         name.len()
                     ),
-                    "level_name'i 255 karakterin altına kısaltın.",
+                    "Keep level_name under 255 characters.",
                 ));
             }
         }
 
+        add_row_fields(&row_map, LEVEL_FIELDS, &mut notices[first_notice..]);
         records.push(LevelRecord {
             level_id,
             level_index,

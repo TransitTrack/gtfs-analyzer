@@ -31,6 +31,10 @@ pub struct TripInternTable {
     pub jp_patterns: Vec<SmolStr>,
     /// GTFS-JP translation coverage only; sparse so ordinary trips pay no per-row cost.
     pub jp_descriptions: FxHashMap<SmolStr, SmolStr>,
+    /// JPN_035 input: rows whose jp_trip_desc_symbol is set while jp_trip_desc is empty.
+    /// Count plus the first five (trip_id, symbol, line); emitted only by the K4 JP gate.
+    pub jp_symbol_without_desc_count: u32,
+    pub jp_symbol_without_desc_examples: Vec<(SmolStr, SmolStr, u64)>,
 }
 
 impl TripInternTable {
@@ -49,6 +53,8 @@ impl TripInternTable {
             jp_offices: empty(),
             jp_patterns: empty(),
             jp_descriptions: FxHashMap::default(),
+            jp_symbol_without_desc_count: 0,
+            jp_symbol_without_desc_examples: Vec::new(),
         }
     }
 
@@ -193,6 +199,7 @@ struct Cols {
     jp_office_id: Option<usize>,
     jp_pattern_id: Option<usize>,
     jp_trip_desc: Option<usize>,
+    jp_trip_desc_symbol: Option<usize>,
 }
 
 impl Cols {
@@ -215,6 +222,23 @@ impl Cols {
             jp_office_id: pos("jp_office_id"),
             jp_pattern_id: pos("jp_pattern_id"),
             jp_trip_desc: pos("jp_trip_desc"),
+            jp_trip_desc_symbol: pos("jp_trip_desc_symbol"),
+        }
+    }
+}
+
+/// Planner context for a trips.txt row finding without its own identity (TRP_031/TRP_035):
+/// the row's other columns that name the trip (raw, trimmed; only when non-empty).
+fn row_context(
+    n: &mut gtfs_core::Notice,
+    row: &[std::borrow::Cow<'_, str>],
+    cols: &[(&str, Option<usize>)],
+) {
+    let details = n.details.get_or_insert_with(Default::default);
+    for (key, col) in cols {
+        let value = get_col_raw(row, *col).trim();
+        if !value.is_empty() {
+            details.insert(*key, value.to_string());
         }
     }
 }
@@ -278,7 +302,6 @@ pub fn validate_trips_with_limits(
     let mut jp_pattern_map: FxHashMap<String, u32> = FxHashMap::default();
 
         // Row processor — called by both the stream (raw_text) and rows fallback paths.
-    let header_count = file.headers.len();
     let mut process = |row: &[Cow<'_, str>], line: u64| {
         // ARC_012: row field count does not match the header.
         //
@@ -291,8 +314,8 @@ pub fn validate_trips_with_limits(
         // Evidence `mdb-2013`: all 15,170 rows were malformed; MD reported 38,893
         // `invalid_row_length`, while we reported 23,723 — exactly the trips.txt share.
         // ⚠️ The rule is Kritik·Spec, so it is visible to the R1 publication gate.
-        if let Some((msg, tip, observed, is_info)) =
-            crate::k1_parse::arc012_check(&file.name, line, row.len(), header_count)
+        if let Some((msg, tip, observed, is_info, cause)) =
+            crate::k1_parse::arc012_check(&file.name, line, row, &file.headers)
         {
             let mut n = make_k2_notice(
                 &mut counter,
@@ -308,6 +331,7 @@ pub fn validate_trips_with_limits(
                 msg,
                 tip,
             );
+            n.details = cause;
             if is_info {
                 n.severity = gtfs_core::Severity::Bilgi;
             }
@@ -321,8 +345,8 @@ pub fn validate_trips_with_limits(
             notices.push(make_k2_notice(
                 &mut counter, "ARC_034", EntityType::File, Some(file.name.clone()),
                 None, &file.name, Some(line), None, None, None,
-                format!("'{}' {line}. satırı başlık satırının tekrarı — veri olarak okunuyor.", file.name),
-                "Dosyanın ortasındaki tekrar eden başlık satırını kaldırın; genellikle iki dosyanın uç uca eklenmesinden doğar.",
+                format!("'{}' line {line} repeats the header row — it is read as data.", file.name),
+                "Remove the repeated header row in the middle of the file; it usually comes from two files being concatenated.",
             ));
             return;
         }
@@ -341,8 +365,8 @@ pub fn validate_trips_with_limits(
                 None,
                 None,
                 None,
-                format!("'{}' {line}. satırı tamamen boş.", file.name),
-                "Boş satırları kaldırın.",
+                format!("'{}' line {line} is completely empty.", file.name),
+                "Remove empty rows from the file.",
             ));
             return;
         }
@@ -350,7 +374,7 @@ pub fn validate_trips_with_limits(
         if !arc021_fired {
             if let Some(cp) = crate::k1_parse::arc021_bad_char(row.iter().map(|v| v.as_ref())) {
                 arc021_fired = true;
-                notices.push(make_k2_notice(
+                let mut arc021 = make_k2_notice(
                     &mut counter,
                     "ARC_021",
                     EntityType::File,
@@ -363,7 +387,9 @@ pub fn validate_trips_with_limits(
                     None,
                     crate::k1_parse::arc021_message(&file.name, cp),
                     crate::k1_parse::ARC021_REMEDIATION,
-                ));
+                );
+                crate::k1_parse::add_arc021_context(&mut arc021, &file.headers, row.iter().map(|v| v.as_ref()));
+                notices.push(arc021);
             }
         }
         // ARC_030: tab/newline in a field value — once per file
@@ -371,7 +397,7 @@ pub fn validate_trips_with_limits(
             if let Some(cp) = crate::k1_parse::arc030_bad_whitespace(row.iter().map(|v| v.as_ref()))
             {
                 arc030_fired = true;
-                notices.push(make_k2_notice(
+                let mut arc030 = make_k2_notice(
                     &mut counter,
                     "ARC_030",
                     EntityType::File,
@@ -384,7 +410,9 @@ pub fn validate_trips_with_limits(
                     None,
                     crate::k1_parse::arc030_message(&file.name, cp),
                     crate::k1_parse::ARC030_REMEDIATION,
-                ));
+                );
+                crate::k1_parse::add_arc030_context(&mut arc030, &file.headers, row.iter().map(|v| v.as_ref()));
+                notices.push(arc030);
             }
         }
         dq016.observe(line, row.iter().map(|value| value.as_ref()), &file.headers);
@@ -406,13 +434,25 @@ pub fn validate_trips_with_limits(
                 Some("trip_id"),
                 Some(String::new()),
                 None,
-                "trip_id zorunludur.".to_string(),
-                "Her sefere benzersiz bir trip_id atayın.",
+                "trip_id is required.".to_string(),
+                "Assign a unique trip_id to each trip.",
             );
             // A row without an identity cannot say which trip is its root: if scope_key remains
             // None, `blocks` suppresses ALL STM_001/FRQ_001/XFL_002/OPR_006/OPR_007 findings in
             // the feed. A duplicate trip_id variant (K3) remains the broad root.
             n.blocks.clear();
+            // Planner context: the row's route, calendar and headsign name the code-less trip.
+            let details = n.details.get_or_insert_with(Default::default);
+            for (key, col) in [
+                ("route_id", cols.route_id),
+                ("service_id", cols.service_id),
+                ("trip_headsign", cols.trip_headsign),
+            ] {
+                let value = get_col_raw(row, col).trim();
+                if !value.is_empty() {
+                    details.insert(key, value.to_string());
+                }
+            }
             notices.push(n);
         }
 
@@ -429,7 +469,7 @@ pub fn validate_trips_with_limits(
 
         // TRP_031: route_id required — intern_idx 0 means it is empty
         if route_idx == 0 && has_route_id_col {
-            notices.push(make_k2_notice(
+            let mut n = make_k2_notice(
                 &mut counter,
                 "TRP_031",
                 EntityType::Trip,
@@ -440,16 +480,26 @@ pub fn validate_trips_with_limits(
                 Some("route_id"),
                 Some(String::new()),
                 None,
-                "route_id zorunludur.".to_string(),
-                "Her sefere geçerli bir route_id atayın.",
-            ));
+                "route_id is required.".to_string(),
+                "Assign a valid route_id to every trip.",
+            );
+            row_context(
+                &mut n,
+                row,
+                &[
+                    ("trip_id", cols.trip_id),
+                    ("service_id", cols.service_id),
+                    ("trip_headsign", cols.trip_headsign),
+                ],
+            );
+            notices.push(n);
         }
 
         // TRP_035: service_id is required. TRP_003 ("service_id not found") measures only FK
         // resolution and treats an empty value as "no reference", letting it pass — found during
         // anchor-granularity triage (24 rows / 5 feeds in the corpus).
         if service_idx == 0 && has_service_id_col {
-            notices.push(make_k2_notice(
+            let mut n = make_k2_notice(
                 &mut counter,
                 "TRP_035",
                 EntityType::Trip,
@@ -459,10 +509,20 @@ pub fn validate_trips_with_limits(
                 Some(line),
                 Some("service_id"),
                 Some(String::new()),
-                Some("(dolu)".to_string()),
-                "service_id zorunludur; boş bırakılan sefer hiçbir takvime bağlanmaz.".to_string(),
-                "Her sefere calendar.txt veya calendar_dates.txt'te tanımlı bir service_id atayın.",
-            ));
+                Some("(non-empty)".to_string()),
+                "service_id is required; a trip left empty is attached to no calendar.".to_string(),
+                "Assign every trip a service_id defined in calendar.txt or calendar_dates.txt.",
+            );
+            row_context(
+                &mut n,
+                row,
+                &[
+                    ("trip_id", cols.trip_id),
+                    ("route_id", cols.route_id),
+                    ("trip_headsign", cols.trip_headsign),
+                ],
+            );
+            notices.push(n);
         }
 
         let shape_idx = intern_idx(
@@ -480,7 +540,7 @@ pub fn validate_trips_with_limits(
         // threshold early in multibyte alphabets (Turkish, Japanese).
         let short_name_chars = short_name_raw.chars().count();
         if !short_name_raw.is_empty() && short_name_chars > 20 {
-            notices.push(make_k2_notice(
+            let mut n = make_k2_notice(
                 &mut counter,
                 "TRP_014",
                 EntityType::Trip,
@@ -492,11 +552,16 @@ pub fn validate_trips_with_limits(
                 Some(short_name_chars.to_string()),
                 Some("≤20".to_string()),
                 format!(
-                    "trip_short_name {} karakter; 20'yi aşmamalıdır.",
+                    "trip_short_name is {} characters; it should not exceed 20.",
                     short_name_chars
                 ),
-                "trip_short_name'i kısaltın.",
-            ));
+                "Shorten trip_short_name.",
+            );
+            // Planner context: the trip number as written.
+            n.details
+                .get_or_insert_with(Default::default)
+                .insert("trip_short_name", short_name_raw.to_string());
+            notices.push(n);
         }
 
         let headsign_idx = intern_idx(headsign_raw, &mut interns.headsigns, &mut headsign_map);
@@ -521,6 +586,17 @@ pub fn validate_trips_with_limits(
             &mut jp_pattern_map,
         );
         let jp_desc_raw = get_col_raw(row, cols.jp_trip_desc);
+        let jp_symbol = get_col_raw(row, cols.jp_trip_desc_symbol).trim();
+        if !jp_symbol.is_empty() && jp_desc_raw.trim().is_empty() {
+            interns.jp_symbol_without_desc_count += 1;
+            if interns.jp_symbol_without_desc_examples.len() < 5 {
+                interns.jp_symbol_without_desc_examples.push((
+                    trip_id.clone(),
+                    SmolStr::new(jp_symbol),
+                    line,
+                ));
+            }
+        }
         if !jp_desc_raw.is_empty() {
             interns
                 .jp_descriptions
@@ -544,8 +620,8 @@ pub fn validate_trips_with_limits(
                             Some("direction_id"),
                             Some(val.to_string()),
                             Some("0 or 1".to_string()),
-                            format!("direction_id {val} geçersiz; 0 veya 1 olmalıdır."),
-                            "direction_id değerini 0 (gidiş) veya 1 (dönüş) olarak ayarlayın.",
+                            format!("direction_id {val} is invalid; it must be 0 or 1."),
+                            "Set direction_id to 0 (outbound) or 1 (inbound).",
                         ));
                     }
                 }
@@ -563,8 +639,8 @@ pub fn validate_trips_with_limits(
                     Some("direction_id"),
                     Some(dir_raw.to_string()),
                     Some("0 or 1".to_string()),
-                    format!("direction_id '{dir_raw}' geçersiz; 0 veya 1 olmalıdır."),
-                    "direction_id değerini 0 (gidiş) veya 1 (dönüş) olarak ayarlayın.",
+                    format!("direction_id '{dir_raw}' is invalid; it must be 0 or 1."),
+                    "Set direction_id to 0 (outbound) or 1 (inbound).",
                 ));
                 None
             }
@@ -580,8 +656,8 @@ pub fn validate_trips_with_limits(
                             &mut counter, "TRP_006", EntityType::Trip, entity_id.clone(),
                             None, &file.name, Some(line), Some("wheelchair_accessible"),
                             Some(val.to_string()), Some("0, 1 or 2".to_string()),
-                            "wheelchair_accessible 0, 1 veya 2 olmalıdır.".to_string(),
-                            "wheelchair_accessible değerini 0 (bilgi yok), 1 (erişilebilir) veya 2 (erişilemez) olarak ayarlayın.",
+                            "wheelchair_accessible must be 0, 1 or 2.".to_string(),
+                            "Set wheelchair_accessible to 0 (no info), 1 (accessible) or 2 (not accessible).",
                         ));
                     }
                 }
@@ -595,8 +671,8 @@ pub fn validate_trips_with_limits(
                     &mut counter, "TRP_006", EntityType::Trip, entity_id.clone(),
                     None, &file.name, Some(line), Some("wheelchair_accessible"),
                     Some(wc_raw.to_string()), Some("0, 1 or 2".to_string()),
-                    format!("wheelchair_accessible '{}' sayı olarak okunamıyor.", wc_raw),
-                    "wheelchair_accessible değerini 0 (bilgi yok), 1 (erişilebilir) veya 2 (erişilemez) olarak ayarlayın.",
+                    super::common::K2Message::parse_failure(format!("wheelchair_accessible '{}' cannot be read as a number.", wc_raw)),
+                    "Set wheelchair_accessible to 0 (no info), 1 (accessible) or 2 (not accessible).",
                 ));
                 None
             }
@@ -612,8 +688,8 @@ pub fn validate_trips_with_limits(
                             &mut counter, "TRP_007", EntityType::Trip, entity_id.clone(),
                             None, &file.name, Some(line), Some("bikes_allowed"),
                             Some(val.to_string()), Some("0, 1 or 2".to_string()),
-                            "bikes_allowed 0, 1 veya 2 olmalıdır.".to_string(),
-                            "bikes_allowed değerini 0 (bilgi yok), 1 (izinli) veya 2 (izinsiz) olarak ayarlayın.",
+                            "bikes_allowed must be 0, 1 or 2.".to_string(),
+                            "Set bikes_allowed to 0 (no info), 1 (allowed) or 2 (not allowed).",
                         ));
                     }
                 }
@@ -627,8 +703,8 @@ pub fn validate_trips_with_limits(
                     &mut counter, "TRP_007", EntityType::Trip, entity_id.clone(),
                     None, &file.name, Some(line), Some("bikes_allowed"),
                     Some(ba_raw.to_string()), Some("0, 1 or 2".to_string()),
-                    format!("bikes_allowed '{}' sayı olarak okunamıyor.", ba_raw),
-                    "bikes_allowed değerini 0 (bilgi yok), 1 (izinli) veya 2 (izinsiz) olarak ayarlayın.",
+                    super::common::K2Message::parse_failure(format!("bikes_allowed '{}' cannot be read as a number.", ba_raw)),
+                    "Set bikes_allowed to 0 (no info), 1 (allowed) or 2 (not allowed).",
                 ));
                 None
             }
@@ -658,8 +734,8 @@ pub fn validate_trips_with_limits(
                             &mut counter, "TRP_032", EntityType::Trip, entity_id.clone(),
                             None, &file.name, Some(line), Some("cars_allowed"),
                             Some(val.to_string()), Some("0, 1 or 2".to_string()),
-                            "cars_allowed 0, 1 veya 2 olmalıdır.".to_string(),
-                            "cars_allowed değerini 0 (bilgi yok), 1 (araç izinli) veya 2 (araç izinsiz) olarak ayarlayın.",
+                            "cars_allowed must be 0, 1 or 2.".to_string(),
+                            "Set cars_allowed to 0 (no info), 1 (allowed) or 2 (not allowed).",
                         ));
                     }
                 }
@@ -670,8 +746,8 @@ pub fn validate_trips_with_limits(
                     &mut counter, "TRP_032", EntityType::Trip, entity_id.clone(),
                     None, &file.name, Some(line), Some("cars_allowed"),
                     Some(ca_raw.to_string()), Some("0, 1 or 2".to_string()),
-                    format!("cars_allowed '{}' sayı olarak okunamıyor.", ca_raw),
-                    "cars_allowed değerini 0 (bilgi yok), 1 (araç izinli) veya 2 (araç izinsiz) olarak ayarlayın.",
+                    super::common::K2Message::parse_failure(format!("cars_allowed '{}' cannot be read as a number.", ca_raw)),
+                    "Set cars_allowed to 0 (no info), 1 (allowed) or 2 (not allowed).",
                 ));
                 None
             }
@@ -693,9 +769,9 @@ pub fn validate_trips_with_limits(
                         Some(line),
                         Some(field),
                         Some(raw.to_string()),
-                        Some("ondalık sayı".to_string()),
-                        format!("{field} '{raw}' ondalık sayı olarak okunamıyor."),
-                        "safe_duration alanlarını ondalık sayı olarak girin.",
+                        Some("decimal number".to_string()),
+                        super::common::K2Message::parse_failure(format!("{field} '{raw}' cannot be read as a decimal number.")),
+                        "Enter the safe_duration fields as decimal numbers.",
                     ));
                     None
                 }
@@ -752,8 +828,8 @@ pub fn validate_trips_with_limits(
                     None,
                     None,
                     None,
-                    format!("'{}' ZIP yeniden açılamadı: {e}.", file.name),
-                    "ZIP arşivini kontrol edin.",
+                    format!("'{}' ZIP could not be reopened: {e}.", file.name),
+                    "Check the ZIP archive.",
                 ));
             }
             Ok(mut archive) => {
@@ -770,8 +846,8 @@ pub fn validate_trips_with_limits(
                             None,
                             None,
                             None,
-                            format!("'{}' ZIP girdisi bulunamadı: {e}.", file.name),
-                            "ZIP arşivini kontrol edin.",
+                            format!("'{}' ZIP entry not found: {e}.", file.name),
+                            "Check the ZIP archive.",
                         ));
                     }
                     Ok(entry) => {
@@ -779,8 +855,13 @@ pub fn validate_trips_with_limits(
                             .as_ref()
                             .map(|budget| budget.limit())
                             .unwrap_or(super::stop_times::stream_byte_limit(max_data_rows));
-                        let mut csv_reader =
-                            ZipCsvReader::with_limits(entry, stream_limit, max_data_rows);
+                        let compressed_size = entry.compressed_size();
+                        let mut guard_total = 0u64;
+                        let mut csv_reader = ZipCsvReader::with_limits(
+                            super::stop_times::guard_entry(entry, compressed_size, &mut guard_total),
+                            stream_limit,
+                            max_data_rows,
+                        );
                         let mut raw_fields: Vec<Vec<u8>> = Vec::with_capacity(16);
                         let mut zip_line: u64 = 2;
                         let mut header_skipped = false;
@@ -802,13 +883,20 @@ pub fn validate_trips_with_limits(
                             let cow_row: Vec<Cow<'_, str>> =
                                 strings.iter().map(|s| Cow::Borrowed(s.as_str())).collect();
                             zip_unclosed |= csv_reader.unclosed;
-                            if let Some((k, ex)) = csv_reader.rfc.take() {
-                                rfc_acc.observe(zip_line, k, &ex);
+                            if let Some((k, ex, col)) = csv_reader.rfc.take() {
+                                rfc_acc.observe(zip_line, k, &ex, col);
+                                rfc_acc.attach_row(zip_line, &cow_row, &file.headers, &file.name);
                             }
                             process(&cow_row, zip_line);
                             zip_line += 1;
                         }
                         if let Some(budget) = stream_budget.as_mut() {
+                            if csv_reader.incomplete() {
+                                budget.mark_incomplete(&file.name);
+                            }
+                            if let Some(record) = csv_reader.first_invalid_utf8() {
+                                budget.mark_invalid_utf8(&file.name, record);
+                            }
                             budget.consume(csv_reader.bytes_read());
                         }
                     }
@@ -828,8 +916,9 @@ pub fn validate_trips_with_limits(
                 header_skipped = true;
                 continue;
             }
-            if let Some((k, ex)) = scan.rfc.take() {
-                rfc_acc.observe((data_idx + 2) as u64, k, &ex);
+            if let Some((k, ex, col)) = scan.rfc.take() {
+                rfc_acc.observe((data_idx + 2) as u64, k, &ex, col);
+                rfc_acc.attach_row((data_idx + 2) as u64, &buf, &file.headers, &file.name);
             }
             process(&buf, (data_idx + 2) as u64);
             data_idx += 1;
@@ -847,7 +936,7 @@ pub fn validate_trips_with_limits(
     // ARC_032: HTML marker — ONE summary per FILE (same as K1). It did not run for streamed
     // files until 2026-10-13 (trip_headsign/stop_headsign were not checked).
     if let Some((observed, msg, cols)) = arc032.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_032",
             EntityType::File,
@@ -860,12 +949,14 @@ pub fn validate_trips_with_limits(
             None,
             msg,
             crate::k1_parse::ARC032_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc032.details());
+        notices.push(summary);
     }
 
     // ARC_037: non-ASCII character in an ID field — ONE summary per FILE (same as K1).
     if let Some((observed, msg, cols)) = arc037.summary(&file.name) {
-        notices.push(make_k2_notice(
+        let mut summary = make_k2_notice(
             &mut counter,
             "ARC_037",
             EntityType::File,
@@ -878,7 +969,9 @@ pub fn validate_trips_with_limits(
             None,
             msg,
             crate::k1_parse::ARC037_REMEDIATION,
-        ));
+        );
+        summary.details = Some(arc037.details());
+        notices.push(summary);
     }
     if let Some((observed, msg, cols)) = dq016.summary(&file.name) {
         let mut n = make_k2_notice(
@@ -902,20 +995,31 @@ pub fn validate_trips_with_limits(
     // TRP_021: one summary notice after the loop
     if trp021_missing_count > 0 {
         let total = trp021_missing_count + bikes_allowed_set_count as usize;
+        // Planner context: counts and the first trips without bicycle information.
+        let trp021_details = |n: &mut gtfs_core::Notice| {
+            let details = n.details.get_or_insert_with(Default::default);
+            details.insert("missing_trips", trp021_missing_count.to_string());
+            details.insert("trip_count", total.to_string());
+            if !trp021_missing_examples.is_empty() {
+                details.insert("example_trips", trp021_missing_examples.join(","));
+            }
+        };
         if bikes_allowed_set_count == 0 {
-            notices.push(make_k2_notice(
+            let mut n = make_k2_notice(
                 &mut counter, "TRP_021", EntityType::Trip, None,
                 None, &file.name, None, Some("bikes_allowed"),
                 Some(format!("{trp021_missing_count}/{total}")), Some("1|2".to_string()),
-                format!("Bu feed'de hiçbir seferde bisiklet bilgisi yok: bikes_allowed boş veya 0 ({trp021_missing_count} sefer)."),
-                "bikes_allowed değerini 1 (bisiklet izinli) veya 2 (bisiklet izinsiz) olarak ayarlayın; 0 ve boş 'bilgi yok' demektir.",
-            ));
+                format!("No trip in this feed has bike information: bikes_allowed is empty or 0 ({trp021_missing_count} trips)."),
+                "Set bikes_allowed to 1 (bikes allowed) or 2 (bikes not allowed); 0 and empty mean no information.",
+            );
+            trp021_details(&mut n);
+            notices.push(n);
         } else {
             let examples = if trp021_missing_examples.is_empty() {
                 String::new()
             } else {
                 format!(
-                    " Örnek seferler: {}{}.",
+                    " Example trips: {}{}.",
                     trp021_missing_examples.join(", "),
                     if trp021_missing_count > trp021_missing_examples.len() {
                         ", …"
@@ -924,14 +1028,16 @@ pub fn validate_trips_with_limits(
                     }
                 )
             };
-            notices.push(make_k2_notice(
+            let mut n = make_k2_notice(
                 &mut counter, "TRP_021", EntityType::Trip, None,
                 None, &file.name, trp021_first_line, Some("bikes_allowed"),
                 Some(format!("{trp021_missing_count}/{total}")), Some("1|2".to_string()),
-                format!("{total} seferin {trp021_missing_count} tanesinde bisiklet bilgisi yok: bikes_allowed boş veya 0 ({:.0}%).{examples}",
+                format!("{trp021_missing_count} of {total} trips have no bike information: bikes_allowed is empty or 0 ({:.0}%).{examples}",
                     trp021_missing_count as f64 / total as f64 * 100.0),
-                "Tüm seferlerin bikes_allowed alanını 1 (bisiklet izinli) veya 2 (bisiklet izinsiz) olarak doldurun; 0 ve boş 'bilgi yok' demektir.",
-            ));
+                "Fill in bikes_allowed on every trip with 1 (bikes allowed) or 2 (bikes not allowed); 0 and empty mean no information.",
+            );
+            trp021_details(&mut n);
+            notices.push(n);
         }
     }
 
@@ -944,7 +1050,7 @@ pub fn validate_trips_with_limits(
     }
 
     // ARC_033: ONE summary per FILE (lesson from #75: no duplicate validation).
-    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &mut counter) {
+    if let Some(n) = super::common::arc033_summary(&rfc_acc, &file.name, &file.headers, &mut counter) {
         notices.push(n);
     }
 
@@ -965,10 +1071,10 @@ pub fn validate_trips_with_limits(
             Some(file.name.clone()),
             None,
             format!(
-                "Zorunlu GTFS dosyası '{}' hiç veri satırı içermiyor.",
+                "Required GTFS file '{}' contains no data rows.",
                 file.name
             ),
-            "Dosyaya gerçek verileri ekleyin; boş bırakmak dosyayı eklememekle aynıdır.",
+            "Add the real records to the file; leaving it empty is equivalent to omitting it.",
         ));
     }
 

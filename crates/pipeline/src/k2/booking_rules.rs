@@ -2,7 +2,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_raw_field, get_trimmed_field, looks_like_phone, looks_like_url,
-    make_k2_notice, parse_gtfs_time, RowMap,
+    make_k2_notice, parse_gtfs_time, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -63,14 +63,25 @@ fn opt_int_checked(
                 Some(line),
                 Some(field),
                 Some(raw.to_string()),
-                Some("tam sayı".to_string()),
-                format!("{field} '{raw}' tam sayı olarak okunamıyor."),
-                "Bu alanı tam sayı olarak girin.",
+                Some("integer".to_string()),
+                super::common::K2Message::parse_failure(format!("{field} '{raw}' cannot be read as an integer.")),
+                "Enter the prior_notice numeric fields as whole numbers.",
             ));
             None
         }
     }
 }
+
+/// Planner context for booking rule findings (K3/K4): the row as written.
+pub const BOOKING_RULE_FIELDS: &[&str] = &[
+    "booking_type",
+    "prior_notice_duration_min",
+    "prior_notice_duration_max",
+    "prior_notice_last_day",
+    "prior_notice_last_time",
+    "prior_notice_start_day",
+    "prior_notice_start_time",
+];
 
 pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gtfs_core::Notice>) {
     let mut notices = Vec::new();
@@ -79,9 +90,11 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
     // BKR_019: booking_rule_id is the primary key (spec "Primary key (booking_rule_id)").
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
+        let first_notice = notices.len();
 
         let id = get_raw_field(&row_map, "booking_rule_id")
             .unwrap_or("")
@@ -103,8 +116,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     Some("booking_rule_id"),
                     Some(String::new()),
                     None,
-                    "booking_rule_id zorunludur.".to_string(),
-                    "Her rezervasyon kuralına benzersiz bir booking_rule_id verin.",
+                    "booking_rule_id is required.".to_string(),
+                    "Give every booking rule a unique booking_rule_id.",
                 ));
             }
         } else if !seen_ids.insert(id.clone()) {
@@ -120,9 +133,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 Some(id.clone()),
                 None,
                 format!(
-                    "booking_rule_id '{id}' yineleniyor; bu alan dosyanın birincil anahtarıdır."
+                    "booking_rule_id '{id}' is repeated; this field is the file's primary key."
                 ),
-                "Her satıra benzersiz bir booking_rule_id verin.",
+                "Give every row a unique booking_rule_id.",
             ));
         }
 
@@ -138,9 +151,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
         // (BKR_001/004/005/007/008/009/012/014) silently become inactive — hence `blocks` lists them.
         if booking_type.is_none() && get_trimmed_field(&row_map, "booking_type").is_some() {
             let (observed, message) = if btype_str.is_empty() {
-                (String::new(), "booking_type zorunludur.".to_string())
+                (String::new(), "booking_type is required.".to_string())
             } else {
-                (btype_str.clone(), format!("booking_type '{btype_str}' geçerli bir değer değil (0, 1 veya 2 olmalıdır)."))
+                (btype_str.clone(), format!("booking_type '{btype_str}' is not a valid value (must be 0, 1 or 2)."))
             };
             notices.push(make_k2_notice(
                 &mut ctr,
@@ -154,7 +167,7 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 Some(observed),
                 Some("0-2".to_string()),
                 message,
-                "booking_type alanını 0 (anlık), 1 (aynı gün) veya 2 (önceki gün) yapın.",
+                "Set booking_type to 0 (real time), 1 (same day) or 2 (prior day).",
             ));
         }
 
@@ -183,9 +196,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_025", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some(field),
                     Some(raw.to_string()), Some("HH:MM:SS".to_string()),
-                    format!("{field} '{}' geçerli bir GTFS saati değil.",
+                    format!("{field} '{}' is not a valid GTFS time.",
                             get_trimmed_field(&row_map, field).unwrap_or("")),
-                    "Saati HH:MM:SS biçiminde yazın; gece yarısını aşan servisler için 24'ten büyük saat kullanın (örn. 25:10:00).",
+                    "Write the time as HH:MM:SS; for service past midnight use an hour above 24, such as 25:10:00.",
                 ));
             }
         }
@@ -244,9 +257,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 notices.push(make_k2_notice(
                     &mut ctr, "BKR_004", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_duration_min"),
-                    Some(btype_str.clone()), Some("(boş)".to_string()),
-                    "booking_type=0 (anlık rezervasyon) iken prior_notice alanları dolu olmamalı.".to_string(),
-                    "Anlık rezervasyon için prior_notice alanlarını kaldırın ya da booking_type değerini düzeltin.",
+                    Some(btype_str.clone()), Some("(empty)".to_string()),
+                    "prior_notice fields must be empty when booking_type=0 (real-time booking).".to_string(),
+                    "Remove prior_notice fields for instant booking or correct the booking_type value.",
                 ));
             }
 
@@ -256,9 +269,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_005", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_duration_max"),
                     get_trimmed_field(&row_map, "prior_notice_duration_max").map(str::to_string),
-                    Some("(boş)".to_string()),
-                    "booking_type=2 iken prior_notice_duration_max yasaktır.".to_string(),
-                    "prior_notice_duration_max yalnızca booking_type=1 (aynı gün) ile kullanılabilir.",
+                    Some("(empty)".to_string()),
+                    "prior_notice_duration_max is forbidden when booking_type=2.".to_string(),
+                    "prior_notice_duration_max can only be used with booking_type=1 (same-day).",
                 ));
             }
 
@@ -271,9 +284,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_012", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_duration_min"),
                     get_trimmed_field(&row_map, "prior_notice_duration_min").map(str::to_string),
-                    Some("(boş)".to_string()),
-                    "booking_type=2 iken prior_notice_duration_min yasaktır.".to_string(),
-                    "prior_notice_duration_min yalnızca booking_type=1 (aynı gün) ile kullanılabilir.",
+                    Some("(empty)".to_string()),
+                    "prior_notice_duration_min is forbidden when booking_type=2.".to_string(),
+                    "prior_notice_duration_min can only be used with booking_type=1 (same-day).",
                 ));
             }
 
@@ -285,8 +298,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_014", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_service_id"),
                     Some(btype_str.clone()), Some("2".to_string()),
-                    format!("booking_type={btype} iken prior_notice_service_id yasaktır; bu alan yalnızca booking_type=2 ile kullanılır."),
-                    "prior_notice_service_id alanını kaldırın ya da booking_type değerini 2 (önceki gün rezervasyonu) yapın.",
+                    format!("prior_notice_service_id is forbidden when booking_type={btype}; this field is used only with booking_type=2."),
+                    "Remove prior_notice_service_id or set booking_type to 2 (prior-day booking).",
                 ));
             }
 
@@ -303,8 +316,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     Some("prior_notice_duration_min"),
                     None,
                     Some("integer > 0".to_string()),
-                    "booking_type=1 iken prior_notice_duration_min zorunludur.".to_string(),
-                    "Aynı gün rezervasyon için minimum önceden bildirim süresini (dakika) girin.",
+                    "prior_notice_duration_min is required when booking_type=1.".to_string(),
+                    "Enter the minimum advance notice (minutes) for same-day booking.",
                 ));
             }
 
@@ -315,8 +328,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_001", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_last_day"),
                     Some(btype_str.clone()), Some("2".to_string()),
-                    format!("booking_type={btype} iken prior_notice_last_day yasaktır; bu alan yalnızca booking_type=2 ile kullanılır."),
-                    "prior_notice_last_day alanını yalnızca booking_type=2 ile kullanın ya da booking_type değerini düzeltin.",
+                    format!("prior_notice_last_day is forbidden when booking_type={btype}; this field is used only with booking_type=2."),
+                    "Use prior_notice_last_day only with booking_type=2, or correct booking_type.",
                 ));
             }
             // BKR_001: prior_notice_start_day is forbidden ONLY for booking_type=0, or for booking_type=1
@@ -328,14 +341,14 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 let neden = if btype == 0 {
                     "booking_type=0"
                 } else {
-                    "booking_type=1 ve prior_notice_duration_max tanımlı"
+                    "booking_type=1 with prior_notice_duration_max set"
                 };
                 notices.push(make_k2_notice(
                     &mut ctr, "BKR_001", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_start_day"),
-                    Some(btype_str.clone()), Some("(boş)".to_string()),
-                    format!("{neden} iken prior_notice_start_day yasaktır."),
-                    "prior_notice_start_day alanını kaldırın ya da booking_type / prior_notice_duration_max değerlerini düzeltin.",
+                    Some(btype_str.clone()), Some("(empty)".to_string()),
+                    format!("prior_notice_start_day is forbidden when {neden}."),
+                    "Remove prior_notice_start_day, or correct booking_type / prior_notice_duration_max.",
                 ));
             }
 
@@ -352,8 +365,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     Some("prior_notice_last_day"),
                     None,
                     Some("integer ≥ 0".to_string()),
-                    "booking_type=2 iken prior_notice_last_day zorunludur.".to_string(),
-                    "Önceki gün rezervasyonu için son bildirim gününü girin.",
+                    "prior_notice_last_day is required when booking_type=2.".to_string(),
+                    "Enter the last notice day for prior-day booking.",
                 ));
             }
 
@@ -370,8 +383,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     Some("prior_notice_last_time"),
                     None,
                     Some("HH:MM:SS".to_string()),
-                    "booking_type=2 iken prior_notice_last_time zorunludur.".to_string(),
-                    "Son bildirim günü için saat bilgisini girin (HH:MM:SS).",
+                    "prior_notice_last_time is required when booking_type=2.".to_string(),
+                    "Enter the time of the last notice day (HH:MM:SS).",
                 ));
             }
         }
@@ -391,8 +404,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                         Some("prior_notice_duration_min"),
                         Some(v.to_string()),
                         Some("> 0".to_string()),
-                        "prior_notice_duration_min sıfır veya negatif olamaz.".to_string(),
-                        "Minimum bildirim süresini pozitif bir dakika değeri olarak girin.",
+                        "prior_notice_duration_min cannot be zero or negative.".to_string(),
+                        "Enter the minimum notice period as a positive number of minutes.",
                     ));
                 }
                 None => {
@@ -408,8 +421,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                         get_trimmed_field(&row_map, "prior_notice_duration_min")
                             .map(str::to_string),
                         Some("integer > 0".to_string()),
-                        "prior_notice_duration_min sayısal bir değer değil.".to_string(),
-                        "Geçerli bir tam sayı (dakika) girin.",
+                        "prior_notice_duration_min is not a numeric value.".to_string(),
+                        "Enter a valid integer (minutes).",
                     ));
                 }
                 _ => {}
@@ -424,9 +437,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 &mut ctr, "BKR_024", EntityType::Row, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some("prior_notice_start_day"),
                 get_trimmed_field(&row_map, "prior_notice_start_day").map(str::to_string),
-                Some("(boş)".to_string()),
-                "booking_type=1 ve prior_notice_duration_max tanımlıyken prior_notice_start_day yasaktır.".to_string(),
-                "prior_notice_start_day alanını boşaltın ya da prior_notice_duration_max'i kaldırın.",
+                Some("(empty)".to_string()),
+                "prior_notice_start_day is forbidden when booking_type=1 and prior_notice_duration_max is set.".to_string(),
+                "Clear prior_notice_start_day, or remove prior_notice_duration_max.",
             ));
         }
 
@@ -436,8 +449,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 &mut ctr, "BKR_003", EntityType::Row, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some("prior_notice_start_time"),
                 get_trimmed_field(&row_map, "prior_notice_start_time").map(str::to_string), None,
-                "prior_notice_start_time yalnızca prior_notice_start_day ile birlikte kullanılabilir.".to_string(),
-                "prior_notice_start_day ekleyin ya da prior_notice_start_time kaldırın.",
+                "prior_notice_start_time can only be used together with prior_notice_start_day.".to_string(),
+                "Add prior_notice_start_day or remove prior_notice_start_time.",
             ));
         }
 
@@ -450,8 +463,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 &mut ctr, "BKR_013", EntityType::Row, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some("prior_notice_last_time"),
                 get_trimmed_field(&row_map, "prior_notice_last_time").map(str::to_string), None,
-                "prior_notice_last_time yalnızca prior_notice_last_day ile birlikte kullanılabilir.".to_string(),
-                "prior_notice_last_day ekleyin ya da prior_notice_last_time kaldırın.",
+                "prior_notice_last_time can only be used together with prior_notice_last_day.".to_string(),
+                "Add prior_notice_last_day or remove prior_notice_last_time.",
             ));
         }
 
@@ -468,9 +481,9 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 Some("prior_notice_start_time"),
                 None,
                 Some("HH:MM:SS".to_string()),
-                "prior_notice_start_day belirtilmişse prior_notice_start_time zorunludur."
+                "prior_notice_start_time is required when prior_notice_start_day is set."
                     .to_string(),
-                "Erken rezervasyon penceresi başlangıç saatini girin (HH:MM:SS).",
+                "Enter the start time of the early booking window (HH:MM:SS).",
             ));
         }
 
@@ -481,8 +494,8 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                     &mut ctr, "BKR_011", EntityType::Row, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("prior_notice_last_day"),
                     Some(format!("last_day={ld}, start_day={sd}")), None,
-                    format!("prior_notice_last_day ({ld}) > prior_notice_start_day ({sd}): rezervasyon penceresi geçersiz."),
-                    "prior_notice_start_day değerini prior_notice_last_day değerinden büyük ya da eşit yapın.",
+                    super::common::K2Message::parse_failure(format!("prior_notice_last_day ({ld}) > prior_notice_start_day ({sd}): the booking window is invalid.")),
+                    "Set prior_notice_start_day to be greater than or equal to prior_notice_last_day.",
                 ));
             }
         }
@@ -494,14 +507,14 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
             (
                 "booking_url",
                 "BKR_020",
-                "booking_url geçerli bir URL değil.",
-                "booking_url için geçerli bir http/https URL'si kullanın.",
+                "booking_url is not a valid URL.",
+                "Use a valid http/https URL for booking_url.",
             ),
             (
                 "info_url",
                 "BKR_021",
-                "info_url geçerli bir URL değil.",
-                "info_url için geçerli bir http/https URL'si kullanın.",
+                "info_url is not a valid URL.",
+                "Use a valid http/https URL for info_url.",
             ),
         ] {
             if let Some(url) = opt_str(&row_map, field) {
@@ -528,12 +541,33 @@ pub fn validate_booking_rules(file: &RawFile) -> (Vec<BookingRuleRecord>, Vec<gt
                 notices.push(make_k2_notice(
                     &mut ctr, "BKR_022", EntityType::Row, Some(id.clone()), Some(&row_map),
                     &file.name, Some(line), Some("phone_number"), Some(phone.clone()), None,
-                    format!("phone_number '{phone}' geçerli bir telefon numarası formatında değil."),
-                    "Çevrilebilir bir telefon numarası kullanın; numaranın dışında açıklayıcı metin bulunmasın.",
+                    format!("phone_number '{phone}' is not in a valid phone number format."),
+                    "Use a dialable phone number with no other descriptive text.",
                 ));
             }
         }
 
+        // Planner context: how the rule is set (type and notice fields as written), so the card can
+        // say what to change. Only `details` keys are added.
+        for finding in &mut notices[first_notice..] {
+            let details = finding.details.get_or_insert_with(Default::default);
+            for key in [
+                "booking_type",
+                "prior_notice_duration_min",
+                "prior_notice_duration_max",
+                "prior_notice_last_day",
+                "prior_notice_last_time",
+                "prior_notice_start_day",
+                "prior_notice_start_time",
+                "prior_notice_service_id",
+            ] {
+                if let Some(value) = get_trimmed_field(&row_map, key).filter(|v| !v.is_empty()) {
+                    if !details.contains_key(key) {
+                        details.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
+        }
         records.push(BookingRuleRecord {
             booking_rule_id: id,
             booking_type,
@@ -570,6 +604,29 @@ mod tests {
             raw_text: None,
             zip_entry_name: None,
         }
+    }
+
+    #[test]
+    fn booking_findings_carry_how_the_rule_is_set() {
+        let file = make_file(
+            vec![
+                "booking_rule_id",
+                "booking_type",
+                "prior_notice_duration_max",
+            ],
+            vec![vec!["R1", "1", "120"]],
+        );
+        let (_, notices) = validate_booking_rules(&file);
+        let d = notices
+            .iter()
+            .find(|n| n.rule_id == "BKR_007")
+            .and_then(|n| n.details.as_ref())
+            .expect("BKR_007 details");
+        assert_eq!(d.get("booking_type").map(String::as_str), Some("1"));
+        assert_eq!(
+            d.get("prior_notice_duration_max").map(String::as_str),
+            Some("120")
+        );
     }
 
     #[test]

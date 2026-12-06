@@ -990,6 +990,30 @@ fn rts022_preserves_one_character_containment_guard() {
 }
 
 #[test]
+fn rts022_flags_one_character_prefix_like_mobilitydata() {
+    // A one-character short name that opens the long name, followed by a space, '-', '(' or
+    // ')', is a repetition (mdb-1039 "1 - Benidorm Intermodal", mdb-2149 "P - Pink Route").
+    // The same letter inside the name, or glued to the next word, is not.
+    for (routes, expected, label) in [
+        (&b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,1,1 - Benidorm Intermodal,3\n"[..], true, "1 - "),
+        (&b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,P,P (Pink Route),3\n"[..], true, "P ("),
+        (&b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,4,4-Wilsonville Rd,3\n"[..], true, "4-"),
+        (&b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,A,Bus to a park,3\n"[..], false, "inside"),
+        (&b"route_id,agency_id,route_short_name,route_long_name,route_type\nR1,1,A,Airport Express,3\n"[..], false, "glued"),
+    ] {
+        let routes: &'static [u8] = Box::leak(routes.to_vec().into_boxed_slice());
+        match run(&rts022_route_name_feed(routes)) {
+            ValidateResult::Ok(vr) => assert_eq!(
+                vr.notices.iter().any(|n| n.rule_id == "RTS_022"),
+                expected,
+                "{label}"
+            ),
+            other => panic!("ValidateResult::Ok beklendi, alınan: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn rts022_keeps_multicharacter_containment() {
     static ROUTES: &[u8] = b"route_id,agency_id,route_short_name,route_long_name,route_type\n\
           R1,1,5A,5A Hatt\xC4\xB1,3\n";
@@ -3042,15 +3066,25 @@ fn stm015_016_cover_arrival_only_departure_left_to_stm034() {
 
 #[test]
 fn stm015_016_carry_edge_stop_and_neighbour_time() {
-    // The planner card shows a missing time using the neighboring stop's time: the second
-    // stop for the first stop, and the penultimate stop for the last stop.
+    // The planner cards show each edge stop and its two adjacent actual rows. The existing
+    // nearest-timed-neighbor keys remain unchanged for compatibility.
     static EDGE_STOP_TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
-          T1,,08:00:00,S1,1\nT1,,08:10:00,S2,2\n";
+          T1,,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,,08:20:00,S3,3\n";
     let mut files = base_files();
     files[4] = ("stop_times.txt", EDGE_STOP_TIMES);
 
     match run(&files) {
         ValidateResult::Ok(vr) => {
+            assert_eq!(
+                vr.notices.iter().filter(|n| n.rule_id == "STM_015").count(),
+                1,
+                "details enrichment must not change the STM_015 notice count"
+            );
+            assert_eq!(
+                vr.notices.iter().filter(|n| n.rule_id == "STM_016").count(),
+                1,
+                "details enrichment must not change the STM_016 notice count"
+            );
             let detail = |rule: &str, key: &str| {
                 vr.notices
                     .iter()
@@ -3062,11 +3096,69 @@ fn stm015_016_carry_edge_stop_and_neighbour_time() {
             assert_eq!(detail("STM_015", "departure").as_deref(), Some("08:00:00"));
             assert_eq!(detail("STM_015", "next_stop_id").as_deref(), Some("S2"));
             assert_eq!(detail("STM_015", "next_time").as_deref(), Some("08:10:00"));
-            assert_eq!(detail("STM_016", "stop_id").as_deref(), Some("S2"));
-            assert_eq!(detail("STM_016", "prev_stop_id").as_deref(), Some("S1"));
-            assert_eq!(detail("STM_016", "prev_time").as_deref(), Some("08:00:00"));
-            assert_eq!(detail("STM_015", "stop_count").as_deref(), Some("2"));
-            assert_eq!(detail("STM_015", "timed_stops").as_deref(), Some("2"));
+            assert_eq!(detail("STM_015", "stop_sequence").as_deref(), Some("1"));
+            assert_eq!(
+                detail("STM_015", "following_stop_id").as_deref(),
+                Some("S2")
+            );
+            assert_eq!(
+                detail("STM_015", "following_stop_sequence").as_deref(),
+                Some("2")
+            );
+            assert_eq!(
+                detail("STM_015", "following_arrival").as_deref(),
+                Some("08:10:00")
+            );
+            assert_eq!(
+                detail("STM_015", "following_departure").as_deref(),
+                Some("08:10:00")
+            );
+            assert_eq!(
+                detail("STM_015", "following2_stop_id").as_deref(),
+                Some("S3")
+            );
+            assert_eq!(
+                detail("STM_015", "following2_stop_sequence").as_deref(),
+                Some("3")
+            );
+            assert_eq!(
+                detail("STM_015", "following2_departure").as_deref(),
+                Some("08:20:00")
+            );
+            assert_eq!(detail("STM_016", "stop_id").as_deref(), Some("S3"));
+            assert_eq!(detail("STM_016", "prev_stop_id").as_deref(), Some("S2"));
+            assert_eq!(detail("STM_016", "prev_time").as_deref(), Some("08:10:00"));
+            assert_eq!(detail("STM_016", "stop_sequence").as_deref(), Some("3"));
+            assert_eq!(
+                detail("STM_016", "preceding_stop_id").as_deref(),
+                Some("S2")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding_stop_sequence").as_deref(),
+                Some("2")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding_arrival").as_deref(),
+                Some("08:10:00")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding_departure").as_deref(),
+                Some("08:10:00")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding2_stop_id").as_deref(),
+                Some("S1")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding2_stop_sequence").as_deref(),
+                Some("1")
+            );
+            assert_eq!(
+                detail("STM_016", "preceding2_departure").as_deref(),
+                Some("08:00:00")
+            );
+            assert_eq!(detail("STM_015", "stop_count").as_deref(), Some("3"));
+            assert_eq!(detail("STM_015", "timed_stops").as_deref(), Some("3"));
         }
         other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
     }
@@ -3144,6 +3236,36 @@ fn trip_level_time_rules_carry_the_stops_to_fix() {
     let d = details_of(&files, "STM_021");
     assert_eq!(get(&d, "stop_a").as_deref(), Some("S1"));
     assert_eq!(get(&d, "stop_b").as_deref(), Some("S2"));
+
+    // With neighbours: the card lists the previous stop, the two stops at the same place and
+    // the next stop, each with its position in the trip.
+    static SAME_PLACE4: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S0,Stop0,40.99,28.99\nS1,Stop1,41.0,29.0\nS2,Stop2,41.0,29.0\nS3,Stop3,41.01,29.01\n";
+    static FOUR_STOPS: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,07:55:00,07:55:00,S0,4\nT1,08:00:00,08:00:00,S1,5\n\
+          T1,08:01:00,08:01:00,S2,6\nT1,08:05:00,08:05:00,S3,7\n";
+    files[1] = ("stops.txt", SAME_PLACE4);
+    files[4] = ("stop_times.txt", FOUR_STOPS);
+    let d = details_of(&files, "STM_021");
+    for (key, value) in [
+        ("stop_a", "S1"),
+        ("stop_b", "S2"),
+        ("stop_a_sequence", "5"),
+        ("stop_a_departure", "08:00:00"),
+        ("stop_b_sequence", "6"),
+        ("stop_b_arrival", "08:01:00"),
+        ("prev_stop_id", "S0"),
+        ("prev_stop_sequence", "4"),
+        ("next_stop_id", "S3"),
+        ("next_stop_sequence", "7"),
+    ] {
+        assert_eq!(get(&d, key).as_deref(), Some(value), "{key}");
+    }
+    assert_eq!(
+        get(&d, "stop_a_stop_sequence"),
+        None,
+        "pair uses the STM_020 key names"
+    );
 }
 
 #[test]
@@ -3758,6 +3880,16 @@ fn trf022_flags_one_to_n_continuation_with_overlapping_calendars() {
                 !has(&vr, "TRF_023"),
                 "n-to-1 çelişkisi yok, TRF_023 çıkmamalı"
             );
+            // Planner context: the two continuations, their calendars and a shared day.
+            let d = vr
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "TRF_022")
+                .and_then(|n| n.details.as_ref())
+                .expect("TRF_022 details");
+            for key in ["trip_a", "service_a", "trip_b", "service_b", "conflict_day"] {
+                assert!(d.contains_key(key), "TRF_022 details.{key} eksik: {d:?}");
+            }
         }
         other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
     }
@@ -4635,6 +4767,145 @@ fn arc033_flags_characters_after_a_closing_quote() {
 }
 
 #[test]
+fn arc033_example_shows_the_whole_cell_as_written() {
+    // mdb-1271: `"Gen.a.e.f."nila"-Różana"` was reported as `Gen.a.e.f.` — the example stopped
+    // at the stray quote and hid exactly the part the planner must fix.
+    let feed = arc033_feed(
+        "stop_id,stop_name,stop_lat,stop_lon\nS1,\"Gen.a.e.f.\"nila\"-Różana\",41.0,29.0\nS2,Stop2,41.1,29.1\n",
+    );
+    match run(&feed) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let example = n.details.as_ref().and_then(|d| d.get("example_value")).cloned();
+            assert_eq!(example.as_deref(), Some("\"Gen.a.e.f.\"nila\"-Różana\""));
+            // The row names its own stop, so the planner can say WHICH stop is broken.
+            let d = n.details.as_ref().expect("details");
+            assert_eq!(d.get("group_0_value").map(String::as_str), Some("\"Gen.a.e.f.\"nila\"-Różana\""));
+            // A broken stop_name in stops.txt names its own stop.
+            assert_eq!(d.get("group_0_stop").map(String::as_str), Some("S1"));
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
+fn arc033_groups_rows_by_value() {
+    // A planner fixes a VALUE once: 15 rows of one broken name are one group (all counted, first
+    // 10 lines kept), 2 rows of another are a second group; the largest group comes first.
+    let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+    for i in 1..=17 {
+        let name = if i <= 2 { "Main\" St" } else { "12\" Street" };
+        stops.push_str(&format!("S{i},{name},41.0,29.0\n"));
+    }
+    match run(&arc033_feed(&stops)) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let d = n.details.as_ref().expect("details");
+            let get = |k: &str| d.get(k).map(String::as_str);
+            assert_eq!(get("affected_rows"), Some("17"));
+            assert_eq!(get("group_0_value"), Some("12\" Street"));
+            assert_eq!(get("group_0_rows"), Some("15"));
+            assert_eq!(get("group_0_field"), Some("stop_name"));
+            assert_eq!(get("group_0_lines"), Some("4, 5, 6, 7, 8, 9, 10, 11, 12, 13"), "ilk 10 satır");
+            assert_eq!(get("group_0_ids").map(|v| v.split(',').count()), Some(15), "durakların hepsi");
+            assert_eq!(get("group_1_value"), Some("Main\" St"));
+            assert_eq!(get("group_1_rows"), Some("2"));
+            assert!(get("group_2_value").is_none());
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+    // Past 100 distinct values the rest is counted, not grouped.
+    let mut big = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+    for i in 1..=150 {
+        big.push_str(&format!("S{i},{i}\" Street,41.0,29.0\n"));
+    }
+    match run(&arc033_feed(&big)) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let d = n.details.as_ref().expect("details");
+            assert_eq!(d.get("affected_rows").map(String::as_str), Some("150"));
+            assert!(d.get("group_99_value").is_some());
+            assert!(d.get("group_100_value").is_none(), "en çok 100 değer");
+            assert_eq!(d.get("ungrouped_rows").map(String::as_str), Some("50"));
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
+fn arc033_groups_padding_after_the_closing_quote_by_column() {
+    // mdb-213: `"100"␠␠␠` — every value differs, the fault (blanks after the closing quote) is
+    // the same, so all rows form ONE group per column instead of one group per value.
+    let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+    for i in 1..=4 {
+        stops.push_str(&format!("S{i},\"Stop{i}\"   ,41.0,29.0\n"));
+    }
+    stops.push_str("S5,\"Main \"X\"\",41.0,29.0\n");
+    match run(&arc033_feed(&stops)) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let d = n.details.as_ref().expect("details");
+            let get = |k: &str| d.get(k).map(String::as_str);
+            assert_eq!(get("affected_rows"), Some("5"));
+            assert_eq!(get("group_0_rows"), Some("4"), "dolgulu satırlar tek grup");
+            assert_eq!(get("group_0_issue"), Some("spaces_after_closing_quote"));
+            assert_eq!(get("group_0_value"), Some("\"Stop1\"   "));
+            assert_eq!(get("group_1_rows"), Some("1"));
+            assert!(get("group_1_issue").is_none(), "içteki tırnak ayrı tür");
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
+fn arc033_headsign_that_is_a_stop_name_names_the_stop_and_routes() {
+    // mdb-1151: the export writes each stop's name into stop_headsign and leaves its quotes
+    // unescaped; the planner must fix that ONE stop name, so the group names the stop and routes.
+    let mut files = base_files();
+    let stops: &'static [u8] = b"stop_id,stop_name,stop_lat,stop_lon\nS1,Hotel Sowa,41.0,29.0\nS2,Stop2,41.1,29.1\n";
+    let st: &'static [u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+        T1,08:00:00,08:00:00,S1,1,\"Hotel \"Sowa\"\"\nT1,08:10:00,08:10:00,S2,2,\"Sto\"p2\"\n";
+    for slot in files.iter_mut() {
+        match slot.0 {
+            "stops.txt" => slot.1 = stops,
+            "stop_times.txt" => slot.1 = st,
+            _ => {}
+        }
+    }
+    match run(&files) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let d = n.details.as_ref().expect("details");
+            let value_of = |stop: &str| (0..2).find(|i| d.get(&format!("group_{i}_stop")).map(String::as_str) == Some(stop));
+            let i = value_of("S1").expect("Hotel Sowa durağı adıyla eşleşmeli");
+            assert_eq!(d.get(&format!("group_{i}_routes")).map(String::as_str), Some("R1"));
+            assert_eq!(d.get(&format!("group_{i}_trip")).map(String::as_str), Some("T1"));
+            assert!(d.get(&format!("group_{i}_ids")).is_none(), "sefer listesi çıktıya yazılmaz");
+            // `"Sto"p2"` is "Stop2" once the quotes are set aside: it names S2 too. Both rows
+            // count — line 2 used to be swallowed by K1's header-only pass (1-row summary).
+            assert!(value_of("S2").is_some(), "tırnaklar dışında aynı ad eşleşir");
+            assert_eq!(d.get("affected_rows").map(String::as_str), Some("2"));
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
+fn arc033_marks_a_cut_cell() {
+    let long = format!("\"{}\"x", "a".repeat(100));
+    let stops = format!("stop_id,stop_name,stop_lat,stop_lon\nS1,{long},41.0,29.0\n");
+    match run(&arc033_feed(&stops)) {
+        ValidateResult::Ok(vr) => {
+            let n = vr.notices.iter().find(|n| n.rule_id == "ARC_033").expect("ARC_033 bekleniyor");
+            let v = n.details.as_ref().and_then(|d| d.get("group_0_value")).cloned().unwrap_or_default();
+            assert_eq!(v.chars().count(), 81, "80 karakter + …: {v}");
+            assert!(v.ends_with('…'), "kesilen hücre … ile bitmeli: {v}");
+        }
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
 fn arc033_silent_on_correctly_escaped_quotes() {
     // 🔴 FALSE-POSITIVE GUARD. When parsed, this row produces the value `12" Street` —
     // the SAME value as the violating form. If the rule inspected the value, it would fire here
@@ -4714,8 +4985,15 @@ fn arc033_covers_streamed_files_too() {
         ValidateResult::Ok(vr) => assert!(
             vr.notices
                 .iter()
-                .any(|n| n.rule_id == "ARC_033" && n.entity_id.as_deref() == Some("trips.txt")),
-            "akış modundaki trips.txt için de ARC_033 çıkmalı"
+                .any(|n| {
+                let d = n.details.as_ref();
+                n.rule_id == "ARC_033"
+                    && n.entity_id.as_deref() == Some("trips.txt")
+                    // The stream reader must keep the whole cell, quote included, and its column.
+                    && d.and_then(|d| d.get("group_0_value")).map(String::as_str) == Some("5\" Line")
+                    && d.and_then(|d| d.get("group_0_field")).map(String::as_str) == Some("trip_headsign")
+            }),
+            "akış modundaki trips.txt için de ARC_033 çıkmalı, hücre tam ve sütun adıyla"
         ),
         other => panic!("Ok beklendi: {other:?}"),
     }
@@ -4809,13 +5087,18 @@ fn id85_padded_stop_id_does_not_satisfy_a_reference_to_the_bare_id() {
         "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
          T1,08:00:00,08:00:00,A,1\nT1,08:10:00,08:10:00,S2,2\n",
     );
-    match run(&files) {
-        ValidateResult::Ok(vr) => assert!(
-            vr.notices.iter().any(|n| n.rule_id == "STM_002"),
-            "`A` referansı `\" A \"` durağıyla karşılanmamalı → STM_002 (stop_id stops.txt'te yok)"
-        ),
-        other => panic!("Ok beklendi: {other:?}"),
-    }
+    // The raw join still breaks (identity is not trimmed), so STM_002 is born — but since the
+    // trimmed join holds, it is a whitespace derivative: declared under the stops.txt DQ_016
+    // root instead of being reported as a Critical undefined stop (same as TRP_003, 2026-09-18).
+    let (notices, declared) = join_run(&files);
+    assert!(
+        !notices.iter().any(|n| n.rule_id == "STM_002"),
+        "STM_002 is a derivative of the padded stop_id, not a separate finding"
+    );
+    assert!(
+        declared.get("stops.txt").is_some_and(|r| r.contains("STM_002")),
+        "`A` referansı `\" A \"` ile ham eşleşmez; STM_002 stops.txt DQ_016 altında beyan edilmeli: {declared:?}"
+    );
 }
 
 #[test]
@@ -5477,6 +5760,31 @@ fn whitespace_join_service_id_padding_in_calendar_is_declared_at_calendar() {
 /// " T1"` → the trip record appears missing (`XFL_002`) and its shape "has no trips" (`SHP_019`);
 /// `trips.shape_id = " SH2"` → `SH2` appears unused (`SHP_018`).
 /// Truly unused `S3` and truly unrecorded `T3` remain visible.
+/// A stop_id padded in stops.txt (`" S1"`) or in stop_times.txt (`" S2"`) breaks the raw join
+/// while the trimmed join holds: the Critical `STM_002` is a derivative of `DQ_016` and is
+/// declared under the file carrying the whitespace. A genuinely undefined `S9` stays visible.
+#[test]
+fn whitespace_join_stop_id_padding_does_not_report_undefined_stops() {
+    let mut files = base_files();
+    files[1] = (
+        "stops.txt",
+        b"stop_id,stop_name,stop_lat,stop_lon\n S1,Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\n",
+    );
+    files[4] = (
+        "stop_times.txt",
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00, S2,2\nT1,08:20:00,08:20:00,S9,3\n",
+    );
+    let (notices, declared) = join_run(&files);
+    assert_eq!(entities(&notices, "STM_002"), vec!["S9"], "yalnız gerçekten tanımsız S9");
+    for file in ["stops.txt", "stop_times.txt"] {
+        assert!(
+            declared.get(file).is_some_and(|r| r.contains("STM_002")),
+            "{file}: {declared:?}"
+        );
+    }
+}
+
 #[test]
 fn whitespace_join_stop_trip_and_shape_padding_is_declared_where_it_sits() {
     let mut files = base_files();
@@ -5757,6 +6065,18 @@ fn whitespace112_pathway_semantics_survive_when_trimmed_value_is_invalid() {
                 1,
                 "trim sonrası geçerli ama birlikte yasak pathway değerleri korunmalı"
             );
+            // Planner context (shared step, also on the PTH_007 summary): ends and row values.
+            let d = vr
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "PTH_007")
+                .and_then(|n| n.details.as_ref())
+                .expect("PTH_007 details");
+            assert_eq!(d.get("from_stop_id").map(String::as_str), Some("S1"));
+            assert_eq!(d.get("to_stop_id").map(String::as_str), Some("S2"));
+            assert_eq!(d.get("traversal_time").map(String::as_str), Some("0"));
+            assert_eq!(d.get("pathway_mode").map(String::as_str), Some("3"));
+            assert!(d.contains_key("affected_rows"), "toplama anahtarı korunmalı");
         }
         other => panic!("ValidateResult::Ok beklendi, alınan: {other:?}"),
     }
@@ -6058,7 +6378,7 @@ fn url92_whitespace_only_url_is_missing_not_invalid() {
                 .map(|n| n.message.clone())
                 .unwrap_or_default();
             assert!(
-                msg.contains("zorunludur"),
+                msg.contains("is required"),
                 "boşluk-yalnız değer EKSİK alan olarak bildirilmeli, gelen: {msg}"
             );
         }
@@ -6088,6 +6408,24 @@ fn shp005_detects_decrease_smaller_than_old_epsilon() {
             has(&vr, "SHP_005"),
             "1e-6'dan küçük azalma SHP_005 üretmeli (#94)"
         ),
+        other => panic!("Ok beklendi: {other:?}"),
+    }
+}
+
+#[test]
+fn shp005_counts_shapes_not_decreasing_points() {
+    // S1 decreases three times, S2 once: the summary says 2 shapes.
+    match run(&shp005_feed(
+        "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+        S1,41.0,29.0,1,9\nS1,41.1,29.1,2,8\nS1,41.2,29.2,3,7\nS1,41.3,29.3,4,6\n\
+        S2,41.0,29.0,1,5\nS2,41.1,29.1,2,4\n",
+    )) {
+        ValidateResult::Ok(vr) => {
+            let n: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == "SHP_005").collect();
+            assert_eq!(n.len(), 1);
+            assert_eq!(n[0].observed_value.as_deref(), Some("2"), "{}", n[0].message);
+            assert!(n[0].message.contains(" 2 shapes"), "{}", n[0].message);
+        }
         other => panic!("Ok beklendi: {other:?}"),
     }
 }
@@ -6434,4 +6772,3306 @@ fn cal_014_reports_future_only_service_like_mobilitydata() {
     let d = n.details.as_ref().unwrap();
     assert_eq!(d.get("days_before").map(String::as_str), Some("0"));
     assert_eq!(d.get("days_after").map(String::as_str), Some("91"));
+}
+
+#[test]
+fn invalid_timepoint_summary_carries_row_examples_and_values() {
+    // STM_022 stays one feed summary; it now carries up to 50 row examples (one per trip
+    // before a second row from the same trip) with the stop and its times, plus the
+    // distribution of the invalid values that were written.
+    static TRIPS2: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\n";
+    static TIMEPOINTS: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n\
+          T1,08:00:00,08:00:00,S1,1,2\nT1,08:10:00,08:10:00,S2,2,2\n\
+          T2,09:00:00,09:00:00,S1,1,abc\nT2,09:10:00,09:10:00,S2,2,1\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", TRIPS2);
+    files[4] = ("stop_times.txt", TIMEPOINTS);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let stm022: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_022")
+        .collect();
+    assert_eq!(stm022.len(), 1, "STM_022 tek feed özeti olmalı");
+    assert_eq!(stm022[0].observed_value.as_deref(), Some("3"));
+    let d = stm022[0].details.as_ref().expect("STM_022 özet ayrıntısı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("affected_rows"), Some("3"));
+    // Round robin: T1's first row, T2's row, then T1's second row.
+    assert_eq!(get("example_0_trip"), Some("T1"));
+    assert_eq!(get("example_0_stop_id"), Some("S1"));
+    assert_eq!(get("example_0_stop_sequence"), Some("1"));
+    assert_eq!(get("example_0_arrival"), Some("08:00:00"));
+    assert_eq!(get("example_0_observed"), Some("2"));
+    assert_eq!(get("example_1_trip"), Some("T2"));
+    assert_eq!(get("example_1_observed"), Some("abc"));
+    assert_eq!(get("example_2_trip"), Some("T1"));
+    assert_eq!(get("example_2_stop_id"), Some("S2"));
+    assert_eq!(get("example_3_trip"), None);
+    assert_eq!(get("value_0"), Some("2"));
+    assert_eq!(get("value_0_count"), Some("2"));
+    assert_eq!(get("value_1"), Some("abc"));
+    assert_eq!(get("value_1_count"), Some("1"));
+}
+
+#[test]
+fn invalid_timepoint_summary_caps_examples_at_fifty() {
+    let mut trips = String::from("route_id,service_id,trip_id\n");
+    let mut times =
+        String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n");
+    for i in 0..60 {
+        trips.push_str(&format!("R1,SVC1,T{i:02}\n"));
+        times.push_str(&format!(
+            "T{i:02},08:00:00,08:00:00,S1,1,7\nT{i:02},08:10:00,08:10:00,S2,2,1\n"
+        ));
+    }
+    let trips: &'static [u8] = Box::leak(trips.into_bytes().into_boxed_slice());
+    let times: &'static [u8] = Box::leak(times.into_bytes().into_boxed_slice());
+    let mut files = base_files();
+    files[3] = ("trips.txt", trips);
+    files[4] = ("stop_times.txt", times);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let n = vr
+        .notices
+        .iter()
+        .find(|n| n.rule_id == "STM_022")
+        .expect("STM_022");
+    let d = n.details.as_ref().expect("ayrıntı");
+    assert_eq!(d.get("affected_rows").map(String::as_str), Some("60"));
+    assert!(d.get("example_49_trip").is_some());
+    assert!(d.get("example_50_trip").is_none(), "en fazla 50 örnek");
+}
+
+#[test]
+fn unit_mismatch_on_one_shape_is_a_trip_finding_with_the_drawn_length() {
+    // shapes.txt in metres, stop_times in kilometres: ratio 0.001. The finding carries the drawn
+    // shape length in metres so the planner card can show which side uses the other unit.
+    static TRIPS1: &[u8] = b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\n";
+    static SHAPES1: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SH1,41.0,29.0,1,0\nSH1,41.1,29.1,2,13900\n";
+    static TIMES1: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,1,0\nT1,08:10:00,08:10:00,S2,2,13.9\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", TRIPS1);
+    files[4] = ("stop_times.txt", TIMES1);
+    files.push(("shapes.txt", SHAPES1));
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_024")
+        .collect();
+    assert_eq!(found.len(), 1);
+    let n = found[0];
+    assert_eq!(n.entity_type, gtfs_core::EntityType::Trip);
+    assert_eq!(n.entity_id.as_deref(), Some("T1"));
+    assert_eq!(n.observed_value.as_deref(), Some("13.90"));
+    assert_eq!(n.expected_value.as_deref(), Some("13900.00"));
+    let d = n.details.as_ref().expect("STM_024 ayrıntısı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("shape_id"), Some("SH1"));
+    assert_eq!(get("stop_times_max"), Some("13.90"));
+    assert_eq!(get("shape_max"), Some("13900.00"));
+    assert_eq!(get("stop_id"), Some("S2"));
+    assert_eq!(get("stop_sequence"), Some("2"));
+    assert_eq!(get("affected_trips"), Some("1"));
+    let length: f64 = get("shape_length_m")
+        .expect("çizim uzunluğu")
+        .parse()
+        .unwrap();
+    assert!((13_000.0..15_000.0).contains(&length), "{length}");
+}
+
+#[test]
+fn unit_mismatch_on_several_shapes_is_one_feed_summary_with_shape_examples() {
+    // Two flagged shapes used by three trips. Before, Row-level dedup (no line) silently kept one
+    // trip finding; now the feed gets one summary that names every shape.
+    static TRIPS3: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\nR1,SVC1,T2,SH2\nR1,SVC1,T3,SH1\n";
+    static SHAPES2: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SH1,41.0,29.0,1,0\nSH1,41.1,29.1,2,13900\n\
+          SH2,41.1,29.1,1,0\nSH2,41.0,29.0,2,13900\n";
+    static TIMES3: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,1,0\nT1,08:10:00,08:10:00,S2,2,13.9\n\
+          T2,09:00:00,09:00:00,S2,1,0\nT2,09:10:00,09:10:00,S1,2,13.9\n\
+          T3,10:00:00,10:00:00,S1,1,0\nT3,10:10:00,10:10:00,S2,2,13.9\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", TRIPS3);
+    files[4] = ("stop_times.txt", TIMES3);
+    files.push(("shapes.txt", SHAPES2));
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_024")
+        .collect();
+    assert_eq!(found.len(), 1, "birden çok shape tek feed özeti olmalı");
+    let n = found[0];
+    assert_eq!(n.entity_type, gtfs_core::EntityType::Feed);
+    assert_eq!(n.observed_value.as_deref(), Some("2"));
+    let d = n.details.as_ref().expect("özet ayrıntısı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("message_variant"), Some("feed_summary"));
+    assert_eq!(get("affected_shapes"), Some("2"));
+    assert_eq!(get("affected_trips"), Some("3"));
+    assert_eq!(get("example_0_shape_id"), Some("SH1"));
+    assert_eq!(get("example_0_trip"), Some("T1"));
+    assert_eq!(get("example_1_shape_id"), Some("SH2"));
+    assert_eq!(get("example_1_trip"), Some("T2"));
+    assert_eq!(get("example_1_stop_id"), Some("S1"));
+    assert!(get("example_1_shape_length_m").is_some());
+    assert_eq!(get("example_2_trip"), None);
+}
+
+#[test]
+fn unit_mismatch_compares_distances_at_the_stops_places() {
+    // A 20 km line with a point every km; the trip runs km 2 to km 8 only.
+    let found = |shapes: usize, stop_unit: f64, loop_line: bool| {
+        let mut shp = String::from(
+            "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n",
+        );
+        let mut trips = String::from("route_id,service_id,trip_id,shape_id\n");
+        let mut times = String::from(
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n",
+        );
+        for s in 0..shapes {
+            for i in 0..=20 {
+                // The loop goes 10 km out and comes back over the same road.
+                let at = if loop_line && i > 10 { 20 - i } else { i };
+                shp += &format!("H{s},{:.6},29.0,{i},{}\n", 41.0 + at as f64 * 0.0089932, i * 1000);
+            }
+            trips += &format!("R1,SVC1,T{s},H{s}\n");
+            for (n, km) in [2, 5, 8].into_iter().enumerate() {
+                let dist = km as f64 * 1000.0 * stop_unit;
+                times += &format!("T{s},08:{0:02}:00,08:{0:02}:00,K{km},{n},{dist}\n", n * 10);
+            }
+        }
+        let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+        for km in [2, 5, 8] {
+            stops += &format!("K{km},Stop {km},{:.6},29.0\n", 41.0 + km as f64 * 0.0089932);
+        }
+        let mut files = base_files();
+        files[1] = ("stops.txt", stops.as_bytes());
+        files[3] = ("trips.txt", trips.as_bytes());
+        files[4] = ("stop_times.txt", times.as_bytes());
+        files.push(("shapes.txt", shp.as_bytes()));
+        let ValidateResult::Ok(vr) = run(&files) else {
+            panic!("ValidateResult::Ok expected");
+        };
+        vr.notices.iter().filter(|n| n.rule_id == "STM_024").count()
+    };
+    assert_eq!(found(1, 1.0, false), 0, "a part of the line, same unit");
+    assert_eq!(found(1, 1.0, true), 0, "a line that passes each stop twice, same unit");
+    assert_eq!(found(1, 0.621371, false), 1, "miles for kilometres");
+    assert_eq!(found(1, 1000.0, false), 1, "millimetres for metres");
+    assert_eq!(found(1, 1.093613, false), 0, "yards on one shape are too close to call");
+    assert_eq!(found(6, 1.093613, false), 1, "yards on the whole feed");
+    assert_eq!(found(6, 1.0, false), 0);
+}
+
+#[test]
+fn unit_mismatch_on_a_short_line_and_its_trip_count() {
+    // A 300 m line in km, the trip's distances in miles: each stop is under 100 m from the place its
+    // own distance names, and the unit is still wrong. T2 runs the shape without distances.
+    let mut files = base_files();
+    files[1] = (
+        "stops.txt",
+        b"stop_id,stop_name,stop_lat,stop_lon\nA,A,41.0,29.0\nB,B,41.001349,29.0\nC,C,41.002698,29.0\n",
+    );
+    files[3] = (
+        "trips.txt",
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,H\nR1,SVC1,T2,H\n",
+    );
+    files[4] = (
+        "stop_times.txt",
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,A,1,0\nT1,08:02:00,08:02:00,B,2,0.0932\nT1,08:04:00,08:04:00,C,3,0.1864\n\
+          T2,09:00:00,09:00:00,A,1,\nT2,09:02:00,09:02:00,B,2,\nT2,09:04:00,09:04:00,C,3,\n",
+    );
+    files.push((
+        "shapes.txt",
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          H,41.0,29.0,1,0\nH,41.001349,29.0,2,0.15\nH,41.002698,29.0,3,0.3\n",
+    ));
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok expected");
+    };
+    let found: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == "STM_024").collect();
+    assert_eq!(found.len(), 1);
+    let d = found[0].details.as_ref().unwrap();
+    assert_eq!(d.get("affected_trips").map(String::as_str), Some("1"));
+}
+
+#[test]
+fn unit_mismatch_is_found_when_only_a_later_trip_of_each_shape_has_it() {
+    // Six 4 km lines in metres. On each, the first trip agrees and the second writes yards.
+    let mut shp =
+        String::from("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n");
+    let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+    let mut trips = String::from("route_id,service_id,trip_id,shape_id\n");
+    let mut times = String::from(
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n",
+    );
+    for s in 0..6 {
+        for km in 0..=4 {
+            let lat = 41.0 + km as f64 * 0.0089932;
+            shp += &format!("H{s},{lat:.6},{},{km},{}\n", 29 + s, km * 1000);
+            stops += &format!("K{s}_{km},Stop,{lat:.6},{}\n", 29 + s);
+        }
+        for (name, unit) in [("a", 1.0), ("b", 1.093613)] {
+            trips += &format!("R1,SVC1,T{s}{name},H{s}\n");
+            for km in 0..=4 {
+                let (at, dist) = (km * 5, km as f64 * 1000.0 * unit);
+                times += &format!("T{s}{name},08:{at:02}:00,08:{at:02}:00,K{s}_{km},{km},{dist}\n");
+            }
+        }
+    }
+    let mut files = base_files();
+    files[1] = ("stops.txt", stops.as_bytes());
+    files[3] = ("trips.txt", trips.as_bytes());
+    files[4] = ("stop_times.txt", times.as_bytes());
+    files.push(("shapes.txt", shp.as_bytes()));
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok expected");
+    };
+    let found: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == "STM_024").collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].observed_value.as_deref(), Some("6"));
+}
+
+#[test]
+fn extra_fields_name_their_cause_only_when_the_row_shows_it() {
+    let cause = |stops: &str| {
+        let mut files = base_files();
+        files[1] = ("stops.txt", stops.as_bytes());
+        let ValidateResult::Ok(vr) = run(&files) else {
+            panic!("ValidateResult::Ok expected");
+        };
+        let n = vr.notices.iter().find(|n| n.rule_id == "ARC_012").expect("ARC_012");
+        let get = |k: &str| n.details.as_ref().and_then(|d| d.get(k)).map(|v| v.to_string());
+        (get("message_variant"), get("cause_column"), get("cause_value"))
+    };
+    let some = |a: &str, b: &str, c: &str| (Some(a.into()), Some(b.into()), Some(c.into()));
+    const H: &str = "stop_id,stop_name,stop_lat,stop_lon\n";
+    // ntd-60097 and tld-4310.
+    assert_eq!(
+        cause(&format!("{H}S1,Bed, Bath & Beyond,41.0,29.0\nS2,B,41.1,29.1\n")),
+        some("unquoted_comma", "stop_name", "Bed, Bath & Beyond")
+    );
+    assert_eq!(
+        cause(&format!("{H}S1,Konak,38,4186111,27,1258333\nS2,B,41.1,29.1\n")),
+        some("decimal_comma", "stop_lat", "38,4186111")
+    );
+    // A long text is shown around its comma (ntd-20223).
+    let long = "x".repeat(200);
+    let (_, _, value) = cause(&format!("{H}S1,{long} cars, trucks,41.0,29.0\nS2,B,41.1,29.1\n"));
+    assert!(value.unwrap().ends_with("x cars, trucks"));
+    // mdb-2013 ends every row with a comma.
+    assert_eq!(cause(&format!("{H}S1,A,41.0,29.0,\nS2,B,41.1,29.1,\n")), some("trailing_comma", "", ""));
+    // The shifted row ends with its own empty fields, which are not extra commas.
+    const D: &str = "stop_id,stop_lat,stop_lon,stop_name,stop_desc\n";
+    assert_eq!(
+        cause(&format!("{D}S1,41.0,29.0,Otogar, Merkez,\nS2,41.1,29.1,B,\n")),
+        some("unquoted_comma", "stop_name", "Otogar, Merkez")
+    );
+    assert_eq!(
+        cause(&format!("{D}S1,38,4186111,27,1258333,,\nS2,41.1,29.1,B,\n")),
+        some("decimal_comma", "stop_lat", "38,4186111")
+    );
+    // An extra field and a file that puts a space after every comma.
+    // i32::MIN has no absolute value.
+    for row in ["S1,A,Z1,41.0,29.0", "S1, A, B, 41.0, 29.0", "S1,A,-2147483648,000,123,456"] {
+        assert_eq!(cause(&format!("{H}{row}\nS2,B,41.1,29.1\n")), (None, None, None), "{row}");
+    }
+}
+
+#[test]
+fn same_place_stop_pair_is_one_finding_across_trips_and_directions() {
+    // mdb-853 (FlixBus): one stop pair at one coordinate gave 18 findings, one per monthly trip
+    // copy and direction. The record to fix is the pair, so A→B and B→A on any number of trips
+    // give one finding that lists the trips.
+    static STOPS5: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S0,Start,40.9,28.9\nS1,Ferry,41.0,29.0\nS2,Terminal,41.0,29.0\nS3,End,41.1,29.1\n\
+          S4,Other1,42.0,30.0\nS5,Other2,42.0,30.0\n";
+    static TRIPS4: &[u8] = b"route_id,service_id,trip_id\n\
+          R1,SVC1,T1\nR1,SVC1,T2\nR1,SVC1,T3\nR1,SVC1,T4\n";
+    static TIMES4: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S0,1\nT1,08:10:00,08:10:00,S1,2\nT1,08:11:00,08:11:00,S2,3\nT1,08:20:00,08:20:00,S3,4\n\
+          T2,09:00:00,09:00:00,S0,1\nT2,09:10:00,09:10:00,S1,2\nT2,09:11:00,09:11:00,S2,3\nT2,09:20:00,09:20:00,S3,4\n\
+          T3,10:00:00,10:00:00,S3,1\nT3,10:10:00,10:10:00,S2,2\nT3,10:11:00,10:11:00,S1,3\nT3,10:20:00,10:20:00,S0,4\n\
+          T4,11:00:00,11:00:00,S4,1\nT4,11:10:00,11:10:00,S5,2\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS5);
+    files[3] = ("trips.txt", TRIPS4);
+    files[4] = ("stop_times.txt", TIMES4);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_021")
+        .collect();
+    assert_eq!(found.len(), 2, "iki farklı durak çifti, iki bulgu");
+    let ferry = found
+        .iter()
+        .find(|n| n.entity_id.as_deref() == Some("T1"))
+        .expect("Ferry/Terminal çifti T1 ile temsil edilmeli");
+    let d = ferry.details.as_ref().expect("ayrıntı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("affected_trips"), Some("3"));
+    assert_eq!(
+        get("prev_stop_id"),
+        Some("S0"),
+        "temsilci kendi satır bağlamını korur"
+    );
+    assert_eq!(get("example_0_trip"), Some("T1"));
+    assert_eq!(get("example_1_trip"), Some("T2"));
+    assert_eq!(get("example_2_trip"), Some("T3"));
+    assert_eq!(
+        get("example_2_stop_a"),
+        Some("S2"),
+        "ters yön kendi sırasıyla listelenir"
+    );
+    assert_eq!(get("example_2_stop_a_sequence"), Some("2"));
+    assert_eq!(get("example_3_trip"), None);
+    assert!(ferry.message.contains("on 3 trips"));
+    let other = found
+        .iter()
+        .find(|n| n.entity_id.as_deref() == Some("T4"))
+        .expect("ikinci çift");
+    assert_eq!(
+        other
+            .details
+            .as_ref()
+            .and_then(|d| d.get("affected_trips"))
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn stm025_is_one_finding_per_route_direction_and_stop_pair() {
+    // Three R1 trips run S1 -> S2 in 5, 5 and 3 s; one R2 trip runs the same pair in 4 s.
+    // Before 2026-11-13 that was four findings; now one per (route, direction, pair): two.
+    // segment_count adds back up to four and every trip is listed.
+    static ROUTES2: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\nR2,1,202,3\n";
+    static TRIPS3: &[u8] =
+        b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\nR1,SVC1,T3\nR2,SVC1,T4\n";
+    static STOPS_NEAR: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Near1,41.0,29.0\nS2,Near2,41.0005,29.0\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:00:05,08:00:05,S2,2\n\
+          T2,09:00:00,09:00:00,S1,1\nT2,09:00:05,09:00:05,S2,2\n\
+          T3,10:00:00,10:00:00,S1,1\nT3,10:00:03,10:00:03,S2,2\n\
+          T4,11:00:00,11:00:00,S1,1\nT4,11:00:04,11:00:04,S2,2\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS_NEAR);
+    files[2] = ("routes.txt", ROUTES2);
+    files[3] = ("trips.txt", TRIPS3);
+    files[4] = ("stop_times.txt", TIMES);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_025")
+        .collect();
+    assert_eq!(found.len(), 2, "rota başına bir STM_025");
+    let total: usize = found
+        .iter()
+        .map(|n| {
+            n.details
+                .as_ref()
+                .unwrap()
+                .get("segment_count")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(total, 4, "segment_count eski bulgu sayısına toplanmalı");
+    let r1 = found
+        .iter()
+        .find(|n| n.scope_key.as_deref() == Some("R1"))
+        .expect("R1 bulgusu");
+    let d = r1.details.as_ref().unwrap();
+    let get = |k: &str| d.get(k).map(|v| v.to_string());
+    assert_eq!(get("trip_count").as_deref(), Some("3"));
+    assert_eq!(get("segment_count").as_deref(), Some("3"));
+    assert_eq!(get("trips").as_deref(), Some("T1,T2,T3"));
+    assert_eq!(get("trips_parts").as_deref(), Some("1"));
+    assert_eq!(get("duration_min_seconds").as_deref(), Some("3"));
+    assert_eq!(get("duration_max_seconds").as_deref(), Some("5"));
+    // The example is the shortest trip, and its own rows travel with it.
+    assert_eq!(get("example_trip_id").as_deref(), Some("T3"));
+    assert_eq!(get("duration_seconds").as_deref(), Some("3"));
+    assert_eq!(get("stop_b_arrival").as_deref(), Some("10:00:03"));
+    assert_eq!(r1.observed_value.as_deref(), Some("3-5s"));
+}
+
+#[test]
+fn stm025_is_one_feed_summary_when_most_segments_are_short() {
+    // 101 stops `step` degrees apart (0.00018 = 20 m), one trip. `short` segments take 5 s, the
+    // rest 20 s.
+    let found = |short: usize, step: f64| {
+        let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+        let mut times = String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n");
+        let mut at = 8 * 3600;
+        for i in 0..=100 {
+            stops += &format!("S{i},Point {i},{:.6},29.0\n", 41.0 + i as f64 * step);
+            if i > 0 {
+                at += if i <= short { 5 } else { 20 };
+            }
+            let clock = format!("{:02}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60);
+            times += &format!("T1,{clock},{clock},S{i},{i}\n");
+        }
+        let mut files = base_files();
+        files[1] = ("stops.txt", stops.as_bytes());
+        files[4] = ("stop_times.txt", times.as_bytes());
+        let ValidateResult::Ok(vr) = run(&files) else {
+            panic!("ValidateResult::Ok expected");
+        };
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == "STM_025")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // Half of the segments is not "most": still one finding per stop pair.
+    assert_eq!(found(50, 0.00018).len(), 50);
+    // Stops 133 m apart are real stops with wrong times: the pairs say where.
+    assert_eq!(found(60, 0.0012).len(), 60);
+
+    let summary = found(60, 0.00018);
+    assert_eq!(summary.len(), 1);
+    let d = summary[0].details.as_ref().unwrap();
+    let get = |k: &str| d.get(k).map(|v| v.to_string());
+    assert_eq!(get("message_variant").as_deref(), Some("feed_summary"));
+    assert_eq!(get("short_segments").as_deref(), Some("60"));
+    assert_eq!(get("timed_segments").as_deref(), Some("100"));
+    assert_eq!(get("share_pct").as_deref(), Some("60"));
+    assert_eq!(get("median_distance_m").as_deref(), Some("20"));
+    assert_eq!(get("example_trip_id").as_deref(), Some("T1"));
+}
+
+#[test]
+fn short_time_and_long_distance_segments_carry_their_stops_and_measures() {
+    // STM_025 (under 10 s) and STM_026 (over 50 km straight line) carry the segment context the
+    // planner card lists: both stops' sequences and times, the neighbours, and the measured
+    // duration or distance. STM_025 is one finding per route, direction and stop pair (2026-11-13).
+    static STOPS_FAR: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Near1,41.0,29.0\nS2,Near2,41.0005,29.0\nS3,Far,42.0,29.0\n";
+    static TIMES_FAR: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:00:05,08:00:05,S2,2\nT1,09:30:00,09:30:00,S3,3\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS_FAR);
+    files[4] = ("stop_times.txt", TIMES_FAR);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let details = |rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let d = details("STM_025");
+    let get = |k: &str| d.get(k).cloned();
+    assert_eq!(get("duration_seconds").as_deref(), Some("5"));
+    assert_eq!(get("distance_meters").as_deref(), Some("56"));
+    assert_eq!(get("stop_a_sequence").as_deref(), Some("1"));
+    assert_eq!(get("stop_b_arrival").as_deref(), Some("08:00:05"));
+    assert_eq!(get("next_stop_id").as_deref(), Some("S3"));
+
+    let d = details("STM_026");
+    let get = |k: &str| d.get(k).cloned();
+    assert_eq!(get("threshold_km").as_deref(), Some("50"));
+    assert_eq!(get("stop_a_sequence").as_deref(), Some("2"));
+    assert_eq!(get("prev_stop_id").as_deref(), Some("S1"));
+    let meters: f64 = get("distance_meters").expect("mesafe").parse().unwrap();
+    assert!((100_000.0..120_000.0).contains(&meters), "{meters}");
+}
+
+#[test]
+fn trip_duration_and_invalid_distance_findings_carry_planner_context() {
+    // STM_028 names the longest step between timed stops (a day rolled over by mistake),
+    // STM_029 the stop count and the straight-line distance between the end stops, and STM_030
+    // the stop with the invalid cumulative distance between its neighbours' values.
+    static STOPS3: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\nS3,Stop3,41.2,29.2\n";
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS3);
+
+    static LONG: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:30:00,08:30:00,S2,2\nT1,33:00:00,33:00:00,S3,3\n";
+    files[4] = ("stop_times.txt", LONG);
+    let d = details(&files, "STM_028");
+    let get = |k: &str| d.get(k).cloned();
+    assert_eq!(get("gap_stop_a").as_deref(), Some("S2"));
+    assert_eq!(get("gap_stop_b").as_deref(), Some("S3"));
+    assert_eq!(get("gap_from").as_deref(), Some("08:30:00"));
+    assert_eq!(get("gap_to").as_deref(), Some("33:00:00"));
+    assert_eq!(get("gap_seconds").as_deref(), Some("88200"));
+    assert_eq!(get("first_stop_sequence").as_deref(), Some("1"));
+    assert_eq!(get("stop_count").as_deref(), Some("3"));
+
+    static SHORT: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:00:00,08:00:00,S2,2\nT1,08:00:30,08:00:30,S3,3\n";
+    files[4] = ("stop_times.txt", SHORT);
+    let d = details(&files, "STM_029");
+    let get = |k: &str| d.get(k).cloned();
+    assert_eq!(get("stop_count").as_deref(), Some("3"));
+    assert_eq!(get("duration_seconds").as_deref(), Some("30"));
+    assert_eq!(get("last_stop_sequence").as_deref(), Some("3"));
+    let meters: f64 = get("distance_meters").expect("mesafe").parse().unwrap();
+    assert!((25_000.0..30_000.0).contains(&meters), "{meters}");
+
+    static NEGATIVE: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,1,0\nT1,08:10:00,08:10:00,S2,2,-5\nT1,08:20:00,08:20:00,S3,3,10\n";
+    files[4] = ("stop_times.txt", NEGATIVE);
+    let d = details(&files, "STM_030");
+    let get = |k: &str| d.get(k).cloned();
+    assert_eq!(get("stop_id").as_deref(), Some("S2"));
+    assert_eq!(get("stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get("arrival").as_deref(), Some("08:10:00"));
+    assert_eq!(get("prev_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get("prev_shape_dist_traveled").as_deref(), Some("0"));
+    assert_eq!(get("next_stop_id").as_deref(), Some("S3"));
+    assert_eq!(get("next_shape_dist_traveled").as_deref(), Some("10"));
+}
+
+#[test]
+fn stop_time_findings_032_to_040_carry_planner_context() {
+    // STM_032 names the two rows sharing a sequence, STM_033 the trip's only stop, STM_034 the
+    // row's stop and times, STM_035 the repeated stop's segment, STM_037–040 the Flex zone, its
+    // window and booking rules. Counts are unchanged; only details are added.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let mut files = base_files();
+
+    static DUP_SEQ: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,1\n";
+    files[4] = ("stop_times.txt", DUP_SEQ);
+    let d = details(&files, "STM_032");
+    assert_eq!(d.get("first_stop_id").map(String::as_str), Some("S1"));
+    assert_eq!(d.get("second_stop_id").map(String::as_str), Some("S2"));
+    assert_eq!(
+        d.get("second_arrival").map(String::as_str),
+        Some("08:10:00")
+    );
+
+    static ONE_STOP: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S2,7\n";
+    files[4] = ("stop_times.txt", ONE_STOP);
+    let d = details(&files, "STM_033");
+    assert_eq!(d.get("stop_id").map(String::as_str), Some("S2"));
+    assert_eq!(d.get("stop_sequence").map(String::as_str), Some("7"));
+    assert_eq!(d.get("departure").map(String::as_str), Some("08:00:00"));
+
+    static HALF_TIME: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,,S2,2\nT1,08:20:00,08:20:00,S1,3\n";
+    files[4] = ("stop_times.txt", HALF_TIME);
+    let d = details(&files, "STM_034");
+    assert_eq!(d.get("stop_id").map(String::as_str), Some("S2"));
+    assert_eq!(d.get("stop_sequence").map(String::as_str), Some("2"));
+    assert_eq!(d.get("arrival").map(String::as_str), Some("08:10:00"));
+
+    static REPEAT: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:15:00,08:15:00,S2,3\n";
+    files[4] = ("stop_times.txt", REPEAT);
+    let d = details(&files, "STM_035");
+    assert_eq!(d.get("stop_id").map(String::as_str), Some("S2"));
+    assert_eq!(d.get("stop_a_sequence").map(String::as_str), Some("2"));
+    assert_eq!(d.get("stop_b_sequence").map(String::as_str), Some("3"));
+    assert_eq!(
+        d.get("stop_b_arrival").map(String::as_str),
+        Some("08:15:00")
+    );
+    assert_eq!(d.get("prev_stop_id").map(String::as_str), Some("S1"));
+
+    static FLEX: &[u8] = b"trip_id,stop_id,location_id,stop_sequence,arrival_time,departure_time,\
+start_pickup_drop_off_window,end_pickup_drop_off_window,pickup_booking_rule_id,drop_off_booking_rule_id\n\
+          T1,,Z1,1,08:00:00,08:00:00,10:00:00,09:00:00,,\n\
+          T1,,Z2,2,,,11:00:00,,BR1,\n";
+    files[4] = ("stop_times.txt", FLEX);
+    for rule in ["STM_037", "STM_038", "STM_040"] {
+        let d = details(&files, rule);
+        assert_eq!(
+            d.get("location_id").map(String::as_str),
+            Some("Z1"),
+            "{rule}"
+        );
+        assert_eq!(
+            d.get("window_start").map(String::as_str),
+            Some("10:00:00"),
+            "{rule}"
+        );
+        assert_eq!(
+            d.get("window_end").map(String::as_str),
+            Some("09:00:00"),
+            "{rule}"
+        );
+        assert_eq!(
+            d.get("stop_sequence").map(String::as_str),
+            Some("1"),
+            "{rule}"
+        );
+    }
+    assert_eq!(
+        details(&files, "STM_037")
+            .get("arrival")
+            .map(String::as_str),
+        Some("08:00:00")
+    );
+    let d = details(&files, "STM_039");
+    assert_eq!(d.get("location_id").map(String::as_str), Some("Z2"));
+    assert_eq!(d.get("window_start").map(String::as_str), Some("11:00:00"));
+    assert_eq!(d.get("window_end"), None);
+    assert_eq!(
+        d.get("pickup_booking_rule_id").map(String::as_str),
+        Some("BR1")
+    );
+}
+
+#[test]
+fn repeated_stop_is_one_finding_per_route_and_stop() {
+    // STM_035: S2 twice in a row on two trips of R1 and one trip of R2. The record to fix is each
+    // route's stop pattern, so R1 and R2 give one finding each; R1's lists both its trips.
+    static ROUTES2: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\nR2,1,102,3\n";
+    static TRIPS3: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\nR2,SVC1,T3\n";
+    static TIMES3: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:15:00,08:15:00,S2,3\n\
+          T2,09:00:00,09:00:00,S1,1\nT2,09:10:00,09:10:00,S2,2\nT2,09:15:00,09:15:00,S2,3\n\
+          T3,10:00:00,10:00:00,S1,1\nT3,10:10:00,10:10:00,S2,2\nT3,10:15:00,10:15:00,S2,3\n";
+    let mut files = base_files();
+    files[2] = ("routes.txt", ROUTES2);
+    files[3] = ("trips.txt", TRIPS3);
+    files[4] = ("stop_times.txt", TIMES3);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_035")
+        .collect();
+    assert_eq!(found.len(), 2, "hat + durak başına bir bulgu");
+    let r1 = found
+        .iter()
+        .find(|n| n.entity_id.as_deref() == Some("T1"))
+        .expect("R1 bulgusu T1 ile temsil edilmeli");
+    let d = r1.details.as_ref().expect("ayrıntı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("route_id"), Some("R1"));
+    assert_eq!(get("affected_trips"), Some("2"));
+    assert_eq!(get("example_0_trip"), Some("T1"));
+    assert_eq!(get("example_1_trip"), Some("T2"));
+    assert_eq!(get("example_1_stop_b_arrival"), Some("09:15:00"));
+    assert_eq!(get("example_2_trip"), None);
+    assert!(r1.message.contains("on 2 trips"));
+    let r2 = found
+        .iter()
+        .find(|n| n.entity_id.as_deref() == Some("T3"))
+        .expect("R2 bulgusu");
+    assert_eq!(
+        r2.details
+            .as_ref()
+            .and_then(|d| d.get("affected_trips"))
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn unsorted_stop_times_summary_names_each_trips_case_and_place() {
+    // STM_036 stays one feed summary. T1 writes a stop after a later one (sequence 2 then 1),
+    // T2's rows are spread over the file (T1's rows sit between them): each example says which.
+    static TRIPS2: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\n";
+    static UNSORTED: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T2,07:00:00,07:00:00,S1,1\n\
+          T1,08:10:00,08:10:00,S2,2\nT1,08:00:00,08:00:00,S1,1\n\
+          T2,07:10:00,07:10:00,S2,2\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", TRIPS2);
+    files[4] = ("stop_times.txt", UNSORTED);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_036")
+        .collect();
+    assert_eq!(found.len(), 1, "STM_036 feed başına tek özet");
+    let d = found[0].details.as_ref().expect("özet ayrıntısı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("affected_trips"), Some("2"));
+    assert_eq!(get("order_trips"), Some("1"));
+    assert_eq!(get("scattered_trips"), Some("1"));
+    assert_eq!(get("example_0_trip"), Some("T1"));
+    assert_eq!(get("example_0_kind"), Some("order"));
+    assert_eq!(get("example_0_curr_stop"), Some("S1"));
+    assert_eq!(get("example_0_prev_stop"), Some("S2"));
+    assert_eq!(get("example_1_trip"), Some("T2"));
+    assert_eq!(get("example_1_kind"), Some("scattered"));
+    assert_eq!(get("example_1_line_from"), Some("2"));
+    assert_eq!(get("example_1_line_to"), Some("5"));
+}
+
+#[test]
+fn stm017_ignores_on_demand_zone_rows_but_keeps_missing_fixed_stops() {
+    // mdb-2447: fixed stops alternate with on-demand zone rows (location_id + window, no
+    // stop_id). Every fixed stop carries a distance; the zone rows carry none, as they must
+    // (MobilityData `forbidden_shape_dist_traveled`). That trip has no STM_017. A trip whose
+    // FIXED stop lacks a distance still has one, counted over fixed stops only.
+    static TRIPS2: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\nR1,SVC1,T2,SH1\n";
+    static SHAPES1: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SH1,41.0,29.0,1,0\nSH1,41.1,29.1,2,13900\n";
+    static TIMES_FLEX: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,location_id,stop_sequence,\
+start_pickup_drop_off_window,end_pickup_drop_off_window,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,,1,,,0\n\
+          T1,,,,Z1,2,08:00:00,08:10:00,\n\
+          T1,08:10:00,08:10:00,S2,,3,,,13900\n\
+          T2,09:00:00,09:00:00,S1,,1,,,0\n\
+          T2,,,,Z1,2,09:00:00,09:10:00,\n\
+          T2,09:10:00,09:10:00,S2,,3,,,\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", TRIPS2);
+    files[4] = ("stop_times.txt", TIMES_FLEX);
+    files.push(("shapes.txt", SHAPES1));
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let found: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_017")
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "yalnız sabit durağı eksik olan T2: {found:?}"
+    );
+    assert_eq!(found[0].entity_id.as_deref(), Some("T2"));
+    let d = found[0].details.as_ref().expect("ayrıntı");
+    let get = |k: &str| d.get(k).map(String::as_str);
+    assert_eq!(get("stop_count"), Some("2"), "bölge satırı durak sayılmaz");
+    assert_eq!(get("affected_stop_count"), Some("1"));
+    assert_eq!(get("missing_0_stop_id"), Some("S2"));
+    assert_eq!(get("missing_1_stop_id"), None);
+}
+
+#[test]
+fn stop_time_findings_041_to_047_carry_planner_context() {
+    // STM_041 names the row's stop and zone, STM_042 the stop and the headsign text, STM_043 the
+    // trip's ends and distinct stops, STM_046 the stop and times of the row without a trip, and
+    // STM_047 the rows of its trip summary. Counts are unchanged; only details are added.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let mut files = base_files();
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static BOTH: &[u8] = b"trip_id,stop_id,location_id,stop_sequence,arrival_time,departure_time,\
+start_pickup_drop_off_window,end_pickup_drop_off_window\n\
+          T1,S1,Z1,1,08:00:00,08:00:00,,\n";
+    files[4] = ("stop_times.txt", BOTH);
+    let d = details(&files, "STM_041");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "location_id").as_deref(), Some("Z1"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("1"));
+
+    static HEADSIGN: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+          T1,08:00:00,08:00:00,S1,1,Centre*\nT1,08:10:00,08:10:00,S2,2,\n";
+    files[4] = ("stop_times.txt", HEADSIGN);
+    let d = details(&files, "STM_042");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "stop_headsign").as_deref(), Some("Centre*"));
+    assert_eq!(get(&d, "departure").as_deref(), Some("08:00:00"));
+
+    let mut long = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n".to_vec();
+    for i in 0..201u32 {
+        let (h, m) = (6 + i / 60, i % 60);
+        let stop = if i % 2 == 0 { "S1" } else { "S2" };
+        long.extend_from_slice(
+            format!("T1,{h:02}:{m:02}:00,{h:02}:{m:02}:00,{stop},{}\n", i + 1).as_bytes(),
+        );
+    }
+    files[4] = ("stop_times.txt", &long);
+    let d = details(&files, "STM_043");
+    assert_eq!(get(&d, "first_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "first_departure").as_deref(), Some("06:00:00"));
+    assert_eq!(get(&d, "last_stop_sequence").as_deref(), Some("201"));
+    assert_eq!(get(&d, "last_arrival").as_deref(), Some("09:20:00"));
+    assert_eq!(get(&d, "stop_count").as_deref(), Some("201"));
+    assert_eq!(get(&d, "distinct_stops").as_deref(), Some("2"));
+
+    static NO_TRIP: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n,08:20:00,08:21:00,S3,4\n";
+    files[4] = ("stop_times.txt", NO_TRIP);
+    let d = details(&files, "STM_046");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S3"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("4"));
+    assert_eq!(get(&d, "arrival").as_deref(), Some("08:20:00"));
+
+    static TIMEPOINT: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n\
+          T1,08:00:00,08:00:00,S1,1,1\nT1,,08:12:00,S3,3,1\nT1,,,S2,2,1\n";
+    files[4] = ("stop_times.txt", TIMEPOINT);
+    let d = details(&files, "STM_047");
+    assert_eq!(get(&d, "affected_rows").as_deref(), Some("2"));
+    // In stop order: sequence 2 (both missing) before sequence 3 (arrival missing).
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "example_0_missing").as_deref(), Some("both"));
+    assert_eq!(get(&d, "example_1_stop_id").as_deref(), Some("S3"));
+    assert_eq!(get(&d, "example_1_missing").as_deref(), Some("arrival"));
+    assert_eq!(get(&d, "example_1_departure").as_deref(), Some("08:12:00"));
+    assert_eq!(get(&d, "message_variant"), None);
+}
+
+#[test]
+fn flex_and_repeated_time_findings_051_to_055_carry_planner_context() {
+    // STM_051/052/054/055 name the Flex row's zone, window and sequence; STM_053 names the example
+    // trip's longest same-time run with one row either side. Counts are unchanged.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let mut files = base_files();
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static FLEX: &[u8] = b"trip_id,stop_id,location_id,stop_sequence,arrival_time,departure_time,\
+start_pickup_drop_off_window,end_pickup_drop_off_window,pickup_type,drop_off_type,\
+continuous_pickup,continuous_drop_off\n\
+          T1,,Z1,1,,,08:00:00,12:00:00,0,0,0,3\n";
+    files[4] = ("stop_times.txt", FLEX);
+    for rule in ["STM_051", "STM_052", "STM_054", "STM_055"] {
+        let d = details(&files, rule);
+        assert_eq!(get(&d, "location_id").as_deref(), Some("Z1"), "{rule}");
+        assert_eq!(
+            get(&d, "window_start").as_deref(),
+            Some("08:00:00"),
+            "{rule}"
+        );
+        assert_eq!(get(&d, "window_end").as_deref(), Some("12:00:00"), "{rule}");
+        assert_eq!(get(&d, "stop_sequence").as_deref(), Some("1"), "{rule}");
+    }
+
+    static SAME: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:10:00,08:10:00,S3,3\n\
+          T1,08:10:00,08:10:00,S1,4\nT1,08:20:00,08:20:00,S2,5\nT1,08:30:00,08:30:00,S3,6\n";
+    files[4] = ("stop_times.txt", SAME);
+    let d = details(&files, "STM_053");
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+    assert_eq!(get(&d, "run_length").as_deref(), Some("3"));
+    // One row before the run, the three run rows, one row after; nothing further.
+    let roles: Vec<_> = (0..6)
+        .map(|i| get(&d, &format!("example_{i}_role")))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            Some("before"),
+            Some("run"),
+            Some("run"),
+            Some("run"),
+            Some("after"),
+            None
+        ]
+        .map(|r| r.map(str::to_string))
+    );
+    assert_eq!(get(&d, "example_0_stop_sequence").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_1_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "example_3_arrival").as_deref(), Some("08:10:00"));
+    assert_eq!(get(&d, "example_4_stop_sequence").as_deref(), Some("5"));
+}
+
+#[test]
+fn empty_timepoint_summary_carries_counts_and_first_rows() {
+    // STM_050 stays one feed summary; it now names how many empty rows have a time, the file's
+    // row count and the first empty rows in file order. The count is unchanged.
+    static ROWS: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n\
+          T1,08:00:00,08:00:00,S1,1,1\nT1,,,S2,2,\nT1,08:10:00,08:10:00,S1,3,\n";
+    let mut files = base_files();
+    files[4] = ("stop_times.txt", ROWS);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi")
+    };
+    let hits: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_050")
+        .collect();
+    assert_eq!(hits.len(), 1, "tek feed özeti");
+    assert_eq!(hits[0].observed_value.as_deref(), Some("2"));
+    let d = hits[0]
+        .details
+        .clone()
+        .expect("STM_050 ayrıntısı bekleniyor");
+    let get = |key: &str| d.get(key).map(|v| v.to_string());
+    assert_eq!(get("empty_rows").as_deref(), Some("2"));
+    assert_eq!(get("empty_rows_with_time").as_deref(), Some("1"));
+    assert_eq!(get("total_rows").as_deref(), Some("3"));
+    assert_eq!(get("example_0_trip_id").as_deref(), Some("T1"));
+    assert_eq!(get("example_0_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get("example_0_stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get("example_0_arrival"), None);
+    assert_eq!(get("example_1_stop_sequence").as_deref(), Some("3"));
+    assert_eq!(get("example_1_departure").as_deref(), Some("08:10:00"));
+    assert_eq!(get("example_2_stop_id"), None);
+}
+
+#[test]
+fn findings_058_to_061_carry_planner_context() {
+    // STM_058 names the Flex row's zone and window, STM_059 the stop row and both booking sides,
+    // STM_060 the two overlapping records with their zone rings, and STM_061 the stop pair's
+    // sequences and the fastest trip's times. Counts are unchanged.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+    let mut files = base_files();
+
+    static BAD_WINDOW: &[u8] = b"trip_id,location_id,stop_sequence,start_pickup_drop_off_window,\
+end_pickup_drop_off_window,pickup_type,drop_off_type\n\
+          T1,Z1,1,9am,12:00:00,2,2\n";
+    files[4] = ("stop_times.txt", BAD_WINDOW);
+    let d = details(&files, "STM_058");
+    assert_eq!(get(&d, "location_id").as_deref(), Some("Z1"));
+    assert_eq!(get(&d, "window_start").as_deref(), Some("9am"));
+    assert_eq!(get(&d, "window_end").as_deref(), Some("12:00:00"));
+
+    static PHONE: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,\
+pickup_type,drop_off_type,pickup_booking_rule_id\n\
+          T1,08:00:00,08:00:00,S1,1,2,0,\nT1,08:10:00,08:10:00,S2,2,0,0,\n";
+    let mut phone = files.clone();
+    phone[4] = ("stop_times.txt", PHONE);
+    phone.push((
+        "booking_rules.txt",
+        b"booking_rule_id,booking_type,prior_notice_duration_min\nBR1,1,30\n",
+    ));
+    let d = details(&phone, "STM_059");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("1"));
+    assert_eq!(get(&d, "pickup_type").as_deref(), Some("2"));
+    assert_eq!(get(&d, "drop_off_type").as_deref(), Some("0"));
+    assert_eq!(get(&d, "pickup_booking_rule_id"), None);
+
+    static OVERLAP: &[u8] = b"trip_id,location_id,stop_sequence,start_pickup_drop_off_window,\
+end_pickup_drop_off_window,pickup_type,drop_off_type\n\
+        T1,Z1,1,08:00:00,10:00:00,2,1\nT1,Z2,2,09:00:00,11:00:00,2,2\n";
+    let d = details(&flex_overlap_feed(ZONES, OVERLAP), "STM_060");
+    assert_eq!(get(&d, "zone_a_id").as_deref(), Some("Z1"));
+    assert_eq!(get(&d, "zone_b_id").as_deref(), Some("Z2"));
+    assert_eq!(get(&d, "zone_b_stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "zone_a_window_end").as_deref(), Some("10:00:00"));
+    assert_eq!(get(&d, "zone_a_drop_off").as_deref(), Some("false"));
+    assert_eq!(get(&d, "overlap").as_deref(), Some("pickup"));
+    assert_eq!(get(&d, "window_overlap_start").as_deref(), Some("09:00:00"));
+    assert_eq!(get(&d, "window_overlap_end").as_deref(), Some("10:00:00"));
+    // The ring is lat,lon (GeoJSON stores lon,lat).
+    assert_eq!(
+        get(&d, "zone_b_ring").as_deref(),
+        Some("5.00000,5.00000;15.00000,5.00000;15.00000,15.00000;5.00000,15.00000;5.00000,5.00000")
+    );
+
+    static FAR_STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Stop1,41.0,29.0\nSM,Mid,41.0,29.01\nS2,Stop2,41.2,29.2\n";
+    static FAR_TRIPS: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\n";
+    // The faster trip (4 minutes against 5) is the example, and the card's sequences must come
+    // from it with its times. The two trips write different sequences (1/3 and 10/30), and the
+    // check runs both ways round, so whichever trip `by_trip` meets first, one case would mix
+    // the first trip's sequences with the faster trip's times.
+    static FAR_T2_FAST: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:01:00,08:01:00,SM,2\nT1,08:05:00,08:05:00,S2,3\n\
+          T2,09:00:00,09:00:00,S1,10\nT2,09:01:00,09:01:00,SM,20\nT2,09:04:00,09:04:00,S2,30\n";
+    static FAR_T1_FAST: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:01:00,08:01:00,SM,2\nT1,08:04:00,08:04:00,S2,3\n\
+          T2,09:00:00,09:00:00,S1,10\nT2,09:01:00,09:01:00,SM,20\nT2,09:05:00,09:05:00,S2,30\n";
+    let mut far = files.clone();
+    far[1] = ("stops.txt", FAR_STOPS);
+    far[3] = ("trips.txt", FAR_TRIPS);
+    for (times, trip, a, b, dep, arr) in [
+        (FAR_T2_FAST, "T2", "10", "30", "09:00:00", "09:04:00"),
+        (FAR_T1_FAST, "T1", "1", "3", "08:00:00", "08:04:00"),
+    ] {
+        far[4] = ("stop_times.txt", times);
+        let d = details(&far, "STM_061");
+        assert_eq!(get(&d, "example_trip_id").as_deref(), Some(trip));
+        assert_eq!(get(&d, "stop_a_sequence").as_deref(), Some(a), "{trip}");
+        assert_eq!(get(&d, "stop_b_sequence").as_deref(), Some(b), "{trip}");
+        assert_eq!(get(&d, "stop_a_departure").as_deref(), Some(dep));
+        assert_eq!(get(&d, "stop_b_arrival").as_deref(), Some(arr));
+        assert_eq!(get(&d, "between_stops").as_deref(), Some("1"));
+        assert_eq!(get(&d, "threshold_kmh").as_deref(), Some("120"));
+    }
+}
+
+#[test]
+fn stm061_measures_distance_stop_by_stop() {
+    // A out 6 km to B and back to C beside A: the endpoints are 0.08 km apart as the crow
+    // flies, so the old straight-line measure saw no distant pair. Measured stop by stop
+    // (MobilityData's method) the trip covers 12 km in 5 minutes, 144 km/h over the
+    // 120 km/h bus limit.
+    let mut files = base_files();
+    files[1] = (
+        "stops.txt",
+        b"stop_id,stop_name,stop_lat,stop_lon\nA,A,41.000,29.000\nB,B,41.054,29.000\nC,C,41.000,29.001\n",
+    );
+    files[4] = (
+        "stop_times.txt",
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,A,1\nT1,08:03:00,08:03:00,B,2\nT1,08:05:00,08:05:00,C,3\n",
+    );
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("ValidateResult::Ok beklendi");
+    };
+    let hits: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_061")
+        .collect();
+    assert_eq!(hits.len(), 1, "STM_061 bekleniyor");
+    let dist = hits[0]
+        .details
+        .as_ref()
+        .and_then(|d| d.get("dist_km"))
+        .map(|v| v.to_string());
+    assert_eq!(dist.as_deref(), Some("12.0"));
+}
+
+#[test]
+fn midnight_and_service_day_findings_carry_neighbour_rows() {
+    // STM_045, STM_048 and STM_049 name the faulty row's sequence and times and the previous
+    // and next row, so the planner card can show previous / faulty / next. Counts unchanged.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor")),
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+    let mut files = base_files();
+
+    static LATE: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,26:50:00,26:50:00,S1,1\nT1,27:20:00,27:30:00,S2,2\nT1,27:40:00,27:40:00,S3,3\n";
+    files[4] = ("stop_times.txt", LATE);
+    let d = details(&files, "STM_045");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "arrival").as_deref(), Some("27:20:00"));
+    assert_eq!(get(&d, "departure").as_deref(), Some("27:30:00"));
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "prev_departure").as_deref(), Some("26:50:00"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S3"));
+    assert_eq!(get(&d, "next_stop_sequence").as_deref(), Some("3"));
+
+    static WRAP: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,23:40:00,23:40:00,S1,1\nT1,00:10:00,00:10:00,S2,2\nT1,00:20:00,00:20:00,S3,3\n";
+    files[4] = ("stop_times.txt", WRAP);
+    let d = details(&files, "STM_048");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "arrival").as_deref(), Some("00:10:00"));
+    assert_eq!(get(&d, "expected_time").as_deref(), Some("24:10:00"));
+    assert_eq!(get(&d, "prev_stop_sequence").as_deref(), Some("1"));
+    assert_eq!(get(&d, "prev_arrival").as_deref(), Some("23:40:00"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S3"));
+
+    static SAME_ROW: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,23:30:00,23:30:00,S1,1\nT1,23:58:00,00:02:00,S2,2\nT1,24:10:00,24:10:00,S3,3\n";
+    files[4] = ("stop_times.txt", SAME_ROW);
+    let d = details(&files, "STM_049");
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "arrival").as_deref(), Some("23:58:00"));
+    assert_eq!(get(&d, "departure").as_deref(), Some("00:02:00"));
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "next_arrival").as_deref(), Some("24:10:00"));
+
+    // STM_003/004 (add_malformed_time_context) name the stop sequences too.
+    static MALFORMED: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,8:6O,08:10:00,S2,2\nT1,08:20:00,08:20:00,S3,3\n";
+    files[4] = ("stop_times.txt", MALFORMED);
+    let d = details(&files, "STM_003");
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "prev_stop_sequence").as_deref(), Some("1"));
+    assert_eq!(get(&d, "next_stop_sequence").as_deref(), Some("3"));
+}
+
+#[test]
+fn data_quality_findings_003_to_011_carry_planner_context() {
+    // DQ_005 names the last day any calendar runs, DQ_005b/009 the trip count and first trips,
+    // DQ_005c the stops without a position, DQ_006 the routes without shapes and an example trip,
+    // DQ_010 the agencies routes do use, DQ_011 the one stop. Counts are unchanged.
+    let details = |files: &[(&str, &[u8])], rule: &str| match run(files) {
+        ValidateResult::Ok(vr) => {
+            let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == rule).collect();
+            assert_eq!(hits.len(), 1, "{rule} tek bulgu");
+            hits[0]
+                .details
+                .clone()
+                .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+        }
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // DQ_006: the base trip has no shape.
+    let d = details(&base_files(), "DQ_006");
+    assert_eq!(get(&d, "shapeless_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "fixed_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "route_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "route_0_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+
+    // DQ_005: both calendars ended; the later one is shown.
+    static OLD_CALENDAR: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,0,0,20250101,20250630\nSVC2,1,1,1,1,1,0,0,20250101,20250331\n";
+    let mut files = base_files();
+    files[5] = ("calendar.txt", OLD_CALENDAR);
+    let d = details(&files, "DQ_005");
+    assert_eq!(get(&d, "service_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "last_active_date").as_deref(), Some("20250630"));
+    assert_eq!(get(&d, "last_service_id").as_deref(), Some("SVC1"));
+    assert_eq!(get(&d, "today").as_deref(), Some("20260515"));
+
+    // DQ_005b / DQ_009: stop_times.txt has only its header.
+    static NO_TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n";
+    let mut files = base_files();
+    files[4] = ("stop_times.txt", NO_TIMES);
+    for rule in ["DQ_005b", "DQ_009"] {
+        let d = details(&files, rule);
+        assert_eq!(get(&d, "trip_count").as_deref(), Some("1"), "{rule}");
+        assert_eq!(
+            get(&d, "example_0_trip_id").as_deref(),
+            Some("T1"),
+            "{rule}"
+        );
+        assert_eq!(
+            get(&d, "example_0_route_id").as_deref(),
+            Some("R1"),
+            "{rule}"
+        );
+        assert_eq!(
+            get(&d, "example_0_service_id").as_deref(),
+            Some("SVC1"),
+            "{rule}"
+        );
+    }
+
+    // DQ_005c: two of three stops have no position.
+    static NO_COORDS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n\
+          S1,Stop1,41.0,29.0,1,\nS2,Stop2,,,0,S1\nS3,Stop3,,,,\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", NO_COORDS);
+    let d = details(&files, "DQ_005c");
+    assert_eq!(get(&d, "missing_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "stop_count").as_deref(), Some("3"));
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "example_0_stop_name").as_deref(), Some("Stop2"));
+    assert_eq!(get(&d, "example_0_location_type").as_deref(), Some("0"));
+    assert_eq!(get(&d, "example_0_parent_station").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "example_1_stop_id").as_deref(), Some("S3"));
+    assert_eq!(get(&d, "example_1_parent_station"), None);
+
+    // DQ_010: agency 2 has no route; routes point at agency 1.
+    static TWO_AGENCIES: &[u8] = b"agency_id,agency_name,agency_url,agency_timezone\n\
+          1,Test,http://test.example,UTC\n2,Spare,http://spare.example,UTC\n";
+    let mut files = base_files();
+    files[0] = ("agency.txt", TWO_AGENCIES);
+    let d = details(&files, "DQ_010");
+    assert_eq!(get(&d, "agency_name").as_deref(), Some("Spare"));
+    assert_eq!(
+        get(&d, "agency_url").as_deref(),
+        Some("http://spare.example")
+    );
+    assert_eq!(get(&d, "route_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "used_0_agency_id").as_deref(), Some("1"));
+    assert_eq!(get(&d, "used_0_routes").as_deref(), Some("1"));
+
+    // DQ_011: the feed has one stop.
+    static ONE_STOP: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", ONE_STOP);
+    let d = details(&files, "DQ_011");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "stop_name").as_deref(), Some("Stop1"));
+    assert_eq!(get(&d, "stop_lat").as_deref(), Some("41"));
+    assert_eq!(get(&d, "stop_lon").as_deref(), Some("29"));
+}
+
+#[test]
+fn data_quality_findings_012_to_022_carry_planner_context() {
+    // DQ_012 lists the agencies, DQ_013 the trips, DQ_016 one raw sample per column, DQ_017 the
+    // stops near (0, 0), DQ_018/019 a stop_headsign row's trip and stop, DQ_020 the routes without
+    // headsigns, DQ_021 each repeated key's lines, DQ_022 the shared name and its stops.
+    // Counts are unchanged.
+    let run_ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let details = |files: &[(&str, &[u8])], rule: &str| {
+        let vr = run_ok(files);
+        let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == rule).collect();
+        assert_eq!(hits.len(), 1, "{rule} tek bulgu");
+        hits[0]
+            .details
+            .clone()
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // DQ_013 and DQ_020: the base feed has one trip without a headsign.
+    let d = details(&base_files(), "DQ_013");
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_0_trip_id").as_deref(), Some("T1"));
+    let d = details(&base_files(), "DQ_020");
+    assert_eq!(get(&d, "missing_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "route_0_missing").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+
+    // DQ_012: six agencies, no route names one.
+    static SIX_AGENCIES: &[u8] = b"agency_id,agency_name,agency_url,agency_timezone\n\
+          A1,Bir,http://a.example,UTC\nA2,Iki,http://a.example,UTC\nA3,Uc,http://a.example,UTC\n\
+          A4,Dort,http://a.example,UTC\nA5,Bes,http://a.example,UTC\nA6,Alti,http://a.example,UTC\n";
+    static NO_AGENCY_ROUTES: &[u8] = b"route_id,route_short_name,route_type\nR1,101,3\n";
+    let mut files = base_files();
+    files[0] = ("agency.txt", SIX_AGENCIES);
+    files[2] = ("routes.txt", NO_AGENCY_ROUTES);
+    let d = details(&files, "DQ_012");
+    assert_eq!(get(&d, "agency_count").as_deref(), Some("6"));
+    assert_eq!(get(&d, "route_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_0_agency_id").as_deref(), Some("A1"));
+    assert_eq!(get(&d, "example_5_agency_name").as_deref(), Some("Alti"));
+
+    // DQ_016: a stop name with a leading space.
+    static SPACED: &[u8] =
+        b"stop_id,stop_name,stop_lat,stop_lon\nS1, Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", SPACED);
+    let d = details(&files, "DQ_016");
+    assert_eq!(get(&d, "sample_0_field").as_deref(), Some("stop_name"));
+    assert_eq!(get(&d, "sample_0_value").as_deref(), Some(" Stop1"));
+
+    // DQ_017: one stop near (0, 0).
+    static ZERO: &[u8] =
+        b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\nS2,Stop2,0.1,0.2\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", ZERO);
+    let d = details(&files, "DQ_017");
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "example_0_stop_name").as_deref(), Some("Stop2"));
+    assert_eq!(get(&d, "example_0_stop_lat").as_deref(), Some("0.1"));
+    assert_eq!(get(&d, "example_0_stop_lon").as_deref(), Some("0.2"));
+
+    // DQ_018 / DQ_019: a stop_headsign row names its trip and stop.
+    static HEADSIGNS: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+          T1,08:00:00,08:00:00,S1,1,MERKEZ ISTASYON\nT1,08:10:00,08:10:00,S2,2,liman meydani\n";
+    let mut files = base_files();
+    files[4] = ("stop_times.txt", HEADSIGNS);
+    let vr = run_ok(&files);
+    for (rule, stop, seq) in [("DQ_018", "S1", "1"), ("DQ_019", "S2", "2")] {
+        let n = vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule && n.field.as_deref() == Some("stop_headsign"))
+            .unwrap_or_else(|| panic!("{rule} stop_headsign bulgusu bekleniyor"));
+        let d = n.details.clone().expect("ayrıntı bekleniyor");
+        assert_eq!(get(&d, "trip_id").as_deref(), Some("T1"), "{rule}");
+        assert_eq!(get(&d, "stop_id").as_deref(), Some(stop), "{rule}");
+        assert_eq!(get(&d, "stop_sequence").as_deref(), Some(seq), "{rule}");
+    }
+
+    // DQ_021: S1 written on lines 2 and 3.
+    static DUP_STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Stop1,41.0,29.0\nS1,Stop1b,41.0,29.0\nS2,Stop2,41.1,29.1\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", DUP_STOPS);
+    let d = details(&files, "DQ_021");
+    assert_eq!(get(&d, "example_0_key").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "example_0_lines").as_deref(), Some("2, 3"));
+
+    // DQ_022: five stops share one name.
+    static SAME_NAME: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Durak,41.0,29.0\nS2,Durak,41.1,29.1\nS3,Durak,41.2,29.2\nS4,Durak,41.3,29.3\n\
+          S5,Durak,41.4,29.4\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", SAME_NAME);
+    let d = details(&files, "DQ_022");
+    assert_eq!(get(&d, "common_name").as_deref(), Some("Durak"));
+    assert_eq!(get(&d, "common_count").as_deref(), Some("5"));
+    assert_eq!(get(&d, "named_count").as_deref(), Some("5"));
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "example_4_stop_id").as_deref(), Some("S5"));
+}
+
+#[test]
+fn calendar_findings_001_to_013_name_the_trips_and_routes_on_their_calendars() {
+    // CAL_001–013 planner context: the trips and routes running on the calendar(s) a finding is
+    // about, most trips first, with one example trip per route for the map. Plus each rule's own
+    // context (CAL_001 first line, CAL_008 days left and full calendar list, CAL_010 active days).
+    // Counts are unchanged.
+    static CAL_STOPS: &[u8] =
+        b"stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\n";
+    static CAL_ROUTES: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\nR2,1,202,3\n";
+    static CAL_TRIPS: &[u8] = b"route_id,service_id,trip_id\n\
+          R1,EXP,T1\nR1,EXP,T2\nR2,EXP,T3\nR2,LIVE,T4\nR2,SOON,T5\nR1,SHORT,T6\n";
+    static CAL_STOP_TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n\
+          T2,09:00:00,09:00:00,S1,1\nT2,09:10:00,09:10:00,S2,2\n\
+          T3,10:00:00,10:00:00,S1,1\nT3,10:10:00,10:10:00,S2,2\n\
+          T4,11:00:00,11:00:00,S1,1\nT4,11:10:00,11:10:00,S2,2\n\
+          T5,12:00:00,12:00:00,S1,1\nT5,12:10:00,12:10:00,S2,2\n\
+          T6,13:00:00,13:00:00,S1,1\nT6,13:10:00,13:10:00,S2,2\n";
+    static CAL_CALENDAR: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          LIVE,1,1,1,1,1,1,1,20250101,20271231\n\
+          EXP,1,1,1,1,1,1,1,20250101,20250301\n\
+          SOON,1,1,1,1,1,1,1,20250101,20260520\n\
+          SHORT,1,1,1,1,1,1,1,20260601,20260603\n\
+          UNUSED,1,1,1,1,1,1,1,20250101,20271231\n\
+          LIVE,1,1,1,1,1,1,1,20250101,20271231\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", CAL_STOPS),
+        ("routes.txt", CAL_ROUTES),
+        ("trips.txt", CAL_TRIPS),
+        ("stop_times.txt", CAL_STOP_TIMES),
+        ("calendar.txt", CAL_CALENDAR),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let details = |rule: &str| {
+        let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == rule).collect();
+        assert_eq!(hits.len(), 1, "{rule} tek bulgu");
+        hits[0]
+            .details
+            .clone()
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // CAL_013: the expired calendar runs two R1 trips and one R2 trip.
+    let d = details("CAL_013");
+    assert_eq!(get(&d, "services").as_deref(), Some("EXP"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("3"));
+    assert_eq!(get(&d, "route_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "route_0_trips").as_deref(), Some("2"));
+    assert_eq!(get(&d, "route_0_example_trip_id").as_deref(), Some("T1"));
+    assert_eq!(get(&d, "route_1_route_id").as_deref(), Some("R2"));
+    assert_eq!(get(&d, "route_1_example_trip_id").as_deref(), Some("T3"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+
+    // CAL_008: ends in five days; the summary keeps every calendar and the days left.
+    let d = details("CAL_008");
+    assert_eq!(get(&d, "services").as_deref(), Some("SOON"));
+    assert_eq!(get(&d, "days_left").as_deref(), Some("5"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("R2"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T5"));
+
+    // CAL_001: the repeated calendar's first line and its trip.
+    let d = details("CAL_001");
+    assert_eq!(get(&d, "first_line").as_deref(), Some("2"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T4"));
+
+    // CAL_010: three active days and their range.
+    let d = details("CAL_010");
+    assert_eq!(get(&d, "active_days").as_deref(), Some("3"));
+    assert_eq!(get(&d, "first_active").as_deref(), Some("20260601"));
+    assert_eq!(get(&d, "last_active").as_deref(), Some("20260603"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T6"));
+
+    // CAL_011: an unused calendar has no trips.
+    let d = details("CAL_011");
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("0"));
+    assert_eq!(get(&d, "route_count").as_deref(), Some("0"));
+    assert_eq!(get(&d, "example_trip_id"), None);
+}
+
+#[test]
+fn all_expired_calendars_name_the_latest_end_date_and_every_trip() {
+    // CAL_009: every calendar has ended; the planner context names the latest end date and the
+    // trips on all calendars. Counts are unchanged.
+    static OLD_CALENDAR: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,0,0,20240101,20250301\n";
+    let mut files = base_files();
+    files[5] = ("calendar.txt", OLD_CALENDAR);
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let hits: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "CAL_009")
+        .collect();
+    assert_eq!(hits.len(), 1, "CAL_009 tek bulgu");
+    let d = hits[0]
+        .details
+        .clone()
+        .expect("CAL_009 ayrıntısı bekleniyor");
+    let get = |key: &str| d.get(key).map(|v| v.to_string());
+    assert_eq!(get("last_end_date").as_deref(), Some("20250301"));
+    assert_eq!(get("trip_count").as_deref(), Some("1"));
+    assert_eq!(get("example_trip_id").as_deref(), Some("T1"));
+}
+
+#[test]
+fn calendar_findings_014_to_025_carry_planner_context() {
+    // CAL_015 the first service date and days until it, CAL_016 the calendars running that far,
+    // CAL_020 the validity window, CAL_021/024 the next service day; the calendar findings also
+    // name their trips and routes. Counts are unchanged.
+    let run_ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let one = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == rule).collect();
+        assert_eq!(hits.len(), 1, "{rule} tek bulgu");
+        hits[0]
+            .details
+            .clone()
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // The whole feed starts on 1 June 2026, 17 days after today.
+    static FUTURE: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,1,1,20260601,20261231\n";
+    let mut files = base_files();
+    files[5] = ("calendar.txt", FUTURE);
+    let vr = run_ok(&files);
+    let d = one(&vr, "CAL_015");
+    assert_eq!(get(&d, "first_service_date").as_deref(), Some("20260601"));
+    assert_eq!(get(&d, "days_until").as_deref(), Some("17"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    let d = one(&vr, "CAL_017");
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+
+    // A calendar running into 2029 and a dataset window of nine years.
+    static FAR: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,1,1,20250101,20290101\n";
+    static LONG_INFO: &[u8] =
+        b"feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date\n\
+          Test,http://test.example,en,20200101,20290101\n";
+    let mut files = base_files();
+    files[5] = ("calendar.txt", FAR);
+    files.push(("feed_info.txt", LONG_INFO));
+    let vr = run_ok(&files);
+    let d = one(&vr, "CAL_016");
+    assert_eq!(get(&d, "services").as_deref(), Some("SVC1"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    let d = one(&vr, "CAL_020");
+    assert_eq!(get(&d, "feed_start_date").as_deref(), Some("20200101"));
+    assert_eq!(get(&d, "feed_end_date").as_deref(), Some("20290101"));
+    assert_eq!(get(&d, "span_days").as_deref(), Some("3288"));
+    assert_eq!(get(&d, "service_first").as_deref(), Some("20250101"));
+    assert_eq!(get(&d, "service_last").as_deref(), Some("20290101"));
+    assert_eq!(get(&d, "service_last_calendar").as_deref(), Some("SVC1"));
+    assert_eq!(get(&d, "trip_count"), None);
+
+    // A calendar covering today with no service until 1 July.
+    static DATES_ONLY: &[u8] =
+        b"service_id,date,exception_type\nSVC1,20260501,1\nSVC1,20260701,1\n";
+    let mut files = base_files();
+    files.remove(5);
+    files.push(("calendar_dates.txt", DATES_ONLY));
+    let vr = run_ok(&files);
+    let d = one(&vr, "CAL_021");
+    assert_eq!(get(&d, "window_days").as_deref(), Some("7"));
+    assert_eq!(get(&d, "next_active").as_deref(), Some("20260701"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+    let d = one(&vr, "CAL_024");
+    assert_eq!(get(&d, "next_active").as_deref(), Some("20260701"));
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("R1"));
+}
+
+#[test]
+fn operational_findings_carry_planner_context() {
+    // OPR_001/003 the trips around the gap, OPR_004 the route's calendars, OPR_009 the night trips,
+    // OPR_010 the yes/no trips, OPR_014 the longest transfers, OPR_025 the shortest trips.
+    // Counts are unchanged.
+    let run_ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let one = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == rule).collect();
+        assert_eq!(hits.len(), 1, "{rule} tek bulgu");
+        hits[0]
+            .details
+            .clone()
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static OPR_TRIPS: &[u8] = b"route_id,service_id,trip_id,direction_id,wheelchair_accessible\n\
+          R1,WK,T1,0,1\nR1,WK,T2,0,2\nR1,WK,T3,0,\nR1,WK,T4,0,\nR1,WK,T5,0,\nR1,WK,T6,0,\n";
+    static OPR_STOP_TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,06:00:00,06:00:00,S1,1\nT1,06:10:00,06:10:00,S2,2\n\
+          T2,06:01:00,06:01:00,S1,1\nT2,06:11:00,06:11:00,S2,2\n\
+          T3,06:30:00,06:30:00,S1,1\nT3,06:40:00,06:40:00,S2,2\n\
+          T4,12:00:00,12:00:00,S1,1\nT4,12:10:00,12:10:00,S2,2\n\
+          T5,12:30:00,12:30:00,S1,1\nT5,12:40:00,12:40:00,S2,2\n\
+          T6,23:30:00,23:30:00,S1,1\nT6,23:40:00,23:40:00,S2,2\n";
+    static OPR_CALENDAR: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          WK,1,1,1,1,1,0,0,20250101,20271231\n";
+    static OPR_TRANSFERS: &[u8] = b"from_stop_id,to_stop_id,transfer_type,min_transfer_time\n\
+          S1,S2,2,900\nS2,S1,2,1200\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", ROUTES),
+        ("trips.txt", OPR_TRIPS),
+        ("stop_times.txt", OPR_STOP_TIMES),
+        ("calendar.txt", OPR_CALENDAR),
+        ("transfers.txt", OPR_TRANSFERS),
+    ];
+    let vr = run_ok(&files);
+
+    // OPR_001: the largest gap is 12:30 → 23:30, between T5 and T6.
+    let d = one(&vr, "OPR_001");
+    assert_eq!(get(&d, "gap_from").as_deref(), Some("12:30"));
+    assert_eq!(get(&d, "gap_to").as_deref(), Some("23:30"));
+    assert_eq!(get(&d, "trip_before").as_deref(), Some("T5"));
+    assert_eq!(get(&d, "trip_after").as_deref(), Some("T6"));
+    assert_eq!(get(&d, "departures").as_deref(), Some("6"));
+    assert_eq!(get(&d, "direction_id").as_deref(), Some("0"));
+    // OPR_003: T1 and T2 leave S1 a minute apart.
+    let d = one(&vr, "OPR_003");
+    assert_eq!(get(&d, "gap_from").as_deref(), Some("06:00"));
+    assert_eq!(get(&d, "trip_before").as_deref(), Some("T1"));
+    assert_eq!(get(&d, "trip_after").as_deref(), Some("T2"));
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S1"));
+    // OPR_004: weekday-only calendar; OPR_009: the 23:30 night trip.
+    let d = one(&vr, "OPR_004");
+    assert_eq!(get(&d, "services").as_deref(), Some("WK"));
+    let d = one(&vr, "OPR_009");
+    assert_eq!(get(&d, "night_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T6"));
+    // OPR_010: one accessible and one not.
+    let d = one(&vr, "OPR_010");
+    assert_eq!(get(&d, "yes_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "yes_trip_id").as_deref(), Some("T1"));
+    assert_eq!(get(&d, "no_trip_id").as_deref(), Some("T2"));
+    // OPR_014: the 20-minute transfer first.
+    let d = one(&vr, "OPR_014");
+    assert_eq!(get(&d, "transfer_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "example_0_from_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "example_0_seconds").as_deref(), Some("1200"));
+
+    // OPR_025: five trips of 30 seconds.
+    static SHORT_TRIPS: &[u8] =
+        b"route_id,service_id,trip_id\nR1,SVC1,A1\nR1,SVC1,A2\nR1,SVC1,A3\nR1,SVC1,A4\nR1,SVC1,A5\n";
+    static SHORT_TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          A1,08:00:00,08:00:00,S1,1\nA1,08:00:30,08:00:30,S2,2\n\
+          A2,09:00:00,09:00:00,S1,1\nA2,09:00:20,09:00:20,S2,2\n\
+          A3,10:00:00,10:00:00,S1,1\nA3,10:00:30,10:00:30,S2,2\n\
+          A4,11:00:00,11:00:00,S1,1\nA4,11:00:30,11:00:30,S2,2\n\
+          A5,12:00:00,12:00:00,S1,1\nA5,12:00:30,12:00:30,S2,2\n";
+    let mut files = base_files();
+    files[3] = ("trips.txt", SHORT_TRIPS);
+    files[4] = ("stop_times.txt", SHORT_TIMES);
+    let vr = run_ok(&files);
+    let d = one(&vr, "OPR_025");
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("5"));
+    assert_eq!(get(&d, "example_0_trip_id").as_deref(), Some("A2"));
+    assert_eq!(get(&d, "example_0_seconds").as_deref(), Some("20"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("A2"));
+}
+
+#[test]
+fn trip_findings_carry_planner_context() {
+    // TRP_001 the first line of a repeated code and the row of a code-less trip, TRP_005 the
+    // invalid values, TRP_012 the trips without a direction, TRP_013 the one trip, TRP_014 the
+    // trip number, TRP_015 the block examples. Counts are unchanged.
+    let run_ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str, entity: Option<&str>| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule && n.entity_id.as_deref() == entity)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} {entity:?} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static TRIPS: &[u8] =
+        b"route_id,service_id,trip_id,direction_id,trip_headsign,trip_short_name,block_id\n\
+          R1,SVC1,T1,0,Merkez,,B1\nR1,SVC1,T2,1,Liman,ABCDEFGHIJKLMNOPQRSTUVWXYZ,B2\n\
+          R1,SVC1,T3,,Merkez,,B3\nR1,SVC1,T4,7,Merkez,,\nR1,SVC1,T1,0,Merkez,,\nR1,SVC1,,0,Park,,\n\
+          R2,SVC1,T6,0,Park,,\n";
+    static ROUTES2: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type\nR1,1,101,3\nR2,1,202,3\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n\
+          T2,09:00:00,09:00:00,S2,1\nT2,09:10:00,09:10:00,S1,2\n\
+          T3,10:00:00,10:00:00,S1,1\nT3,10:10:00,10:10:00,S2,2\n\
+          T4,11:00:00,11:00:00,S1,1\nT4,11:10:00,11:10:00,S2,2\n\
+          T6,12:00:00,12:00:00,S1,1\nT6,12:10:00,12:10:00,S2,2\n";
+    let mut files = base_files();
+    files[2] = ("routes.txt", ROUTES2);
+    files[3] = ("trips.txt", TRIPS);
+    files[4] = ("stop_times.txt", TIMES);
+    let vr = run_ok(&files);
+
+    let d = find(&vr, "TRP_001", Some("T1"));
+    assert_eq!(get(&d, "first_line").as_deref(), Some("2"));
+    let d = find(&vr, "TRP_001", None);
+    assert_eq!(get(&d, "route_id").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "trip_headsign").as_deref(), Some("Park"));
+    let d = find(&vr, "TRP_005", None);
+    assert_eq!(get(&d, "example_values").as_deref(), Some("7"));
+    let d = find(&vr, "TRP_012", Some("R1"));
+    assert_eq!(get(&d, "example_trips").as_deref(), Some("T3"));
+    let d = find(&vr, "TRP_013", Some("R2"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T6"));
+    let d = find(&vr, "TRP_014", Some("T2"));
+    assert_eq!(
+        get(&d, "trip_short_name").as_deref(),
+        Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    );
+    let d = find(&vr, "TRP_015", None);
+    assert_eq!(get(&d, "trips_with_block").as_deref(), Some("3"));
+    assert_eq!(get(&d, "example_0_block").as_deref(), Some("B1"));
+    assert_eq!(get(&d, "example_0_trip_id").as_deref(), Some("T1"));
+}
+
+#[test]
+fn remaining_trip_findings_carry_planner_context() {
+    // TRP_017 the frequency window, TRP_020 the intermediate stop and the last stop, TRP_021/028
+    // counts and example trips, TRP_022 the other trip and both time ranges, TRP_023 the next
+    // service day, TRP_031/035 the row's trip. Counts are unchanged.
+    let run_ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS3: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\nS3,Stop3,41.2,29.2\n";
+    static TRIPS: &[u8] =
+        b"route_id,service_id,trip_id,trip_headsign,block_id,wheelchair_accessible,bikes_allowed\n\
+          R1,SVC1,T1,Stop2,B1,1,1\nR1,SVC1,T2,Stop3,B1,,\nR1,SVC1,F1,Stop3,,1,\n\
+          ,SVC1,T8,Stop3,,1,\nR1,,T9,Stop3,,1,\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:20:00,08:20:00,S3,3\n\
+          T2,08:15:00,08:15:00,S1,1\nT2,08:30:00,08:30:00,S3,2\n";
+    static FREQ: &[u8] = b"trip_id,start_time,end_time,headway_secs\nF1,06:00:00,09:00:00,600\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS3);
+    files[3] = ("trips.txt", TRIPS);
+    files[4] = ("stop_times.txt", TIMES);
+    files.push(("frequencies.txt", FREQ));
+    let vr = run_ok(&files);
+
+    let d = find(&vr, "TRP_017");
+    assert_eq!(get(&d, "start_time").as_deref(), Some("06:00"));
+    assert_eq!(get(&d, "end_time").as_deref(), Some("09:00"));
+    assert_eq!(get(&d, "headway_secs").as_deref(), Some("600"));
+    let d = find(&vr, "TRP_020");
+    assert_eq!(get(&d, "stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "last_stop_id").as_deref(), Some("S3"));
+    let d = find(&vr, "TRP_021");
+    assert_eq!(get(&d, "missing_trips").as_deref(), Some("4"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("5"));
+    let d = find(&vr, "TRP_022");
+    assert_eq!(get(&d, "block_id").as_deref(), Some("B1"));
+    assert_eq!(get(&d, "start").as_deref(), Some("08:00"));
+    assert_eq!(get(&d, "other_end").as_deref(), Some("08:30"));
+    let d = find(&vr, "TRP_028");
+    assert_eq!(get(&d, "missing_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "example_trips").as_deref(), Some("T2"));
+    let d = find(&vr, "TRP_031");
+    assert_eq!(get(&d, "trip_id").as_deref(), Some("T8"));
+    let d = find(&vr, "TRP_035");
+    assert_eq!(get(&d, "trip_id").as_deref(), Some("T9"));
+    assert_eq!(get(&d, "route_id").as_deref(), Some("R1"));
+
+    // TRP_023: no service in the next 7 days, the next day is 1 June.
+    static LATER: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,1,1,20260601,20261231\n";
+    let mut files = base_files();
+    files[5] = ("calendar.txt", LATER);
+    let vr = run_ok(&files);
+    let d = find(&vr, "TRP_023");
+    assert_eq!(get(&d, "next_active").as_deref(), Some("20260601"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+}
+
+#[test]
+fn analytics_findings_carry_planner_context() {
+    // VAT_001 the shared stops and the stops only one route serves, VAT_002/007 the nearby stop
+    // a transfer could link, VAT_003 the duration against the same path's other trips, VAT_005
+    // each detached cluster with its route, trip and the nearest main-network stop, VAT_006 the
+    // next busiest routes, VAT_008 the routes drawn with the shape. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // A1..A7 on a line; B, C branches from A1; N1 50 m from A1 (route R5); Z far away (R6).
+    let mut stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+    for i in 1..=7 {
+        stops += &format!("A{i},A{i},{:.3},29.0\n", 41.0 + 0.01 * i as f64);
+    }
+    stops += "B1,B1,41.0,29.02\nB2,B2,41.0,29.04\nC1,C1,40.99,29.0\nC2,C2,40.98,29.0\n\
+              N1,N1,41.0104,29.0\nD1,D1,41.01,28.98\nD2,D2,41.01,28.96\n\
+              Z1,Z1,42.0,30.0\nZ2,Z2,42.01,30.0\n";
+    let routes = "route_id,agency_id,route_short_name,route_type\n\
+                  R1,1,1,3\nR2,1,2,3\nR3,1,3,3\nR4,1,4,3\nR5,1,5,3\nR6,1,6,3\n";
+    let mut trips = String::from("route_id,service_id,trip_id,shape_id\n");
+    let mut times = String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n");
+    let hms = |s: u32| format!("{:02}:{:02}:00", s / 3600, (s % 3600) / 60);
+    let mut add = |trip: &str, route: &str, shape: &str, stops: &[&str], dep: u32, step: u32| {
+        trips += &format!("{route},SVC1,{trip},{shape}\n");
+        for (i, s) in stops.iter().enumerate() {
+            let t = hms(dep + step * i as u32);
+            times += &format!("{trip},{t},{t},{s},{}\n", i + 1);
+        }
+    };
+    let line: Vec<String> = (1..=6).map(|i| format!("A{i}")).collect();
+    let line: Vec<&str> = line.iter().map(String::as_str).collect();
+    // R1: 50 trips of 10 minutes every 6 minutes from 10:00; R1-07 takes 40 minutes.
+    for k in 0..50u32 {
+        let step = if k == 7 { 480 } else { 120 };
+        add(
+            &format!("R1-{k:02}"),
+            "R1",
+            "",
+            &line,
+            36000 + k * 360,
+            step,
+        );
+    }
+    let mut line7 = line.clone();
+    line7.push("A7");
+    add("R2-1", "R2", "", &line7, 36000, 120);
+    add("R3-1", "R3", "SH1", &["A1", "B1", "B2"], 36000, 120);
+    add("R4-1", "R4", "SH1", &["A1", "C1", "C2"], 36000, 120);
+    add("R5-1", "R5", "SH1", &["N1", "D1", "D2"], 36000, 120);
+    add("R6-1", "R6", "", &["Z1", "Z2"], 36000, 120);
+    let shapes =
+        "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,41.0,29.0,1\nSH1,41.0,29.04,2\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", stops.as_bytes()),
+        ("routes.txt", routes.as_bytes()),
+        ("trips.txt", trips.as_bytes()),
+        ("stop_times.txt", times.as_bytes()),
+        ("calendar.txt", CALENDAR),
+        ("shapes.txt", shapes.as_bytes()),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "VAT_001");
+    assert_eq!(get(&d, "shared_stops").as_deref(), Some("6"));
+    assert_eq!(get(&d, "stops_a").as_deref(), Some("6"));
+    assert_eq!(get(&d, "only_b").as_deref(), Some("A7"));
+    assert_eq!(get(&d, "only_a"), None);
+    for rule in ["VAT_002", "VAT_007"] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "nearby_stop_id").as_deref(), Some("N1"), "{rule}");
+        assert_eq!(get(&d, "nearby_routes").as_deref(), Some("R5"), "{rule}");
+        let m: f64 = get(&d, "nearby_distance_m").unwrap().parse().unwrap();
+        assert!((40.0..60.0).contains(&m), "{rule}: {m}");
+    }
+    let d = find(&vr, "VAT_003");
+    assert_eq!(get(&d, "duration_min").as_deref(), Some("40"));
+    assert_eq!(get(&d, "expected_min").as_deref(), Some("10"));
+    assert_eq!(get(&d, "departure").as_deref(), Some("10:42:00"));
+    assert_eq!(get(&d, "pattern_trips").as_deref(), Some("50"));
+    assert_eq!(get(&d, "example_0_minutes").as_deref(), Some("10"));
+    assert!(get(&d, "example_4_trip_id").is_some());
+    let d = find(&vr, "VAT_005");
+    assert_eq!(get(&d, "cluster_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "cluster_0_stops").as_deref(), Some("2"));
+    assert_eq!(get(&d, "cluster_0_trip_id").as_deref(), Some("R6-1"));
+    assert_eq!(get(&d, "cluster_0_routes").as_deref(), Some("R6"));
+    assert_eq!(get(&d, "cluster_0_nearest_stop_id").as_deref(), Some("A7"));
+    let d = find(&vr, "VAT_006");
+    assert_eq!(get(&d, "trips").as_deref(), Some("50"));
+    assert_eq!(get(&d, "total_trips").as_deref(), Some("55"));
+    assert_eq!(get(&d, "other_0_trips").as_deref(), Some("1"));
+    assert_eq!(get(&d, "other_0_route_id").as_deref(), Some("R2"));
+    let d = find(&vr, "VAT_008");
+    assert_eq!(get(&d, "routes").as_deref(), Some("R3,R4,R5"));
+    assert_eq!(get(&d, "total_routes").as_deref(), Some("6"));
+}
+
+#[test]
+fn stop_findings_carry_planner_context() {
+    // STP_001 both rows' names and positions, STP_002 the code-less row, STP_009 the nearest
+    // station, STP_010 the stop it is attached to, and for stop findings the trips, routes and
+    // the stops before and after the stop on an example trip (STP_004/005 per example stop).
+    // Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n\
+          S1,First,41.0,29.0,,\nS1,Second,41.5,29.5,,\n,Nameless,41.2,29.2,,\n\
+          X3,,41.03,29.0,,\nX6,Six,,29.0,,\nX7,Seven,41.07,,,\nX4,Four,abc,29.0,,\n\
+          X5,Five,41.05,xyz,,\nX8,Eight,41.08,29.0,9,\nX9,Nine,41.09,29.0,,PX\n\
+          ST,Station,41.091,29.0,1,\nS2,Two,41.1,29.0,,\nX10,Ten,41.11,29.0,,S2\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:01:00,08:01:00,X3,2\nT1,08:02:00,08:02:00,X6,3\n\
+          T1,08:03:00,08:03:00,X7,4\nT1,08:04:00,08:04:00,X4,5\nT1,08:05:00,08:05:00,X5,6\n\
+          T1,08:06:00,08:06:00,X8,7\nT1,08:07:00,08:07:00,X9,8\nT1,08:08:00,08:08:00,X10,9\n\
+          T1,08:09:00,08:09:00,S2,10\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS);
+    files[4] = ("stop_times.txt", TIMES);
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "STP_001");
+    assert_eq!(get(&d, "first_name").as_deref(), Some("First"));
+    assert_eq!(get(&d, "name").as_deref(), Some("Second"));
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.5"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("X3"));
+    let d = find(&vr, "STP_002");
+    assert_eq!(get(&d, "stop_name").as_deref(), Some("Nameless"));
+    assert_eq!(get(&d, "stop_lat").as_deref(), Some("41.2"));
+    for (rule, prev, next) in [
+        ("STP_003", "S1", "X6"),
+        ("STP_006", "X3", "X7"),
+        ("STP_007", "X6", "X4"),
+        ("STP_008", "X5", "X9"),
+    ] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"), "{rule}");
+        assert_eq!(get(&d, "prev_stop_id").as_deref(), Some(prev), "{rule}");
+        assert_eq!(get(&d, "next_stop_id").as_deref(), Some(next), "{rule}");
+        assert_eq!(get(&d, "routes").as_deref(), Some("R1"), "{rule}");
+    }
+    let d = find(&vr, "STP_004");
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("X4"));
+    assert_eq!(get(&d, "example_0_prev_stop_id").as_deref(), Some("X7"));
+    assert_eq!(get(&d, "example_0_next_stop_id").as_deref(), Some("X5"));
+    let d = find(&vr, "STP_005");
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("X5"));
+    assert_eq!(get(&d, "example_0_stop_sequence").as_deref(), Some("6"));
+    let d = find(&vr, "STP_009");
+    assert_eq!(get(&d, "nearest_station_id").as_deref(), Some("ST"));
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("X8"));
+    let m: f64 = get(&d, "nearest_station_m").unwrap().parse().unwrap();
+    assert!((100.0..120.0).contains(&m), "{m}");
+    let d = find(&vr, "STP_010");
+    assert_eq!(get(&d, "parent_station").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S2"));
+}
+
+#[test]
+fn more_stop_findings_carry_planner_context() {
+    // STP_011 the record's type and the nearest station, STP_012 the station's platforms, STP_013
+    // and STP_019 the trips using the stop, STP_014 the feed's timezone, STP_015 the defined
+    // levels, STP_016/017 the other stop (with its own trips), STP_020 the used stop nearby.
+    // Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,wheelchair_boarding,stop_timezone,level_id\n\
+          ST,Gar,41.0,29.0,1,,,,\nP1,Gar Peron 1,41.0001,29.0,0,ST,,,\nE1,Gar Giris,41.0003,29.0003,2,,,,\n\
+          S1,Okul,41.01,29.0,,,5,Europe/Istambul,L9\nS2,Okul B,41.01,29.0,,,,,\nS3,Park,41.0201,29.0,,,,,\n\
+          S4,Parkx,41.02013,29.0,,,,,\nU1,Eski Durak,41.0301,29.0,,,,,\nS5,Liman,41.03,29.0,,,,,\n";
+    static LEVELS: &[u8] = b"level_id,level_index,level_name\nL0,0,Zemin\nL1,1,Ust\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,ST,1\nT1,08:05:00,08:05:00,S1,2\nT1,08:10:00,08:10:00,S3,3\n\
+          T1,08:15:00,08:15:00,S5,4\nT1,08:20:00,08:20:00,S2,5\nT1,08:25:00,08:25:00,S4,6\n";
+    static AGENCY_TZ: &[u8] =
+        b"agency_id,agency_name,agency_url,agency_timezone\n1,Test,http://test.example,Europe/Istanbul\n";
+    let mut files = base_files();
+    files[0] = ("agency.txt", AGENCY_TZ);
+    files[1] = ("stops.txt", STOPS);
+    files[4] = ("stop_times.txt", TIMES);
+    files.push(("levels.txt", LEVELS));
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "STP_011");
+    assert_eq!(get(&d, "location_type").as_deref(), Some("2"));
+    assert_eq!(get(&d, "nearest_station_id").as_deref(), Some("ST"));
+    let d = find(&vr, "STP_012");
+    assert_eq!(get(&d, "platforms").as_deref(), Some("P1"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S1"));
+    let d = find(&vr, "STP_013");
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("ST"));
+    let d = find(&vr, "STP_014");
+    assert_eq!(
+        get(&d, "agency_timezone").as_deref(),
+        Some("Europe/Istanbul")
+    );
+    let d = find(&vr, "STP_015");
+    assert_eq!(get(&d, "known_levels").as_deref(), Some("L0=Zemin|L1=Ust"));
+    let d = find(&vr, "STP_016");
+    assert_eq!(get(&d, "other_stop_id").as_deref(), Some("S2"));
+    assert_eq!(get(&d, "other_prev_stop_id").as_deref(), Some("S5"));
+    let d = find(&vr, "STP_017");
+    assert_eq!(get(&d, "other_stop_id").as_deref(), Some("S4"));
+    let m: f64 = get(&d, "distance_m").unwrap().parse().unwrap();
+    assert!((1.0..5.0).contains(&m), "{m}");
+    let d = vr
+        .notices
+        .iter()
+        .find(|n| n.rule_id == "STP_020" && n.entity_id.as_deref() == Some("U1"))
+        .and_then(|n| n.details.clone())
+        .expect("STP_020 for U1");
+    assert_eq!(get(&d, "nearest_used_stop_id").as_deref(), Some("S5"));
+    assert_eq!(get(&d, "nearest_trip_count").as_deref(), Some("1"));
+}
+
+#[test]
+fn station_and_value_stop_findings_carry_planner_context() {
+    // STP_021 the record a boarding area is attached to, STP_028 the code, STP_029 a station
+    // nearer than the parent, STP_030 the stops without a station around a platform-less station,
+    // STP_032 per example platform the nearest station, and the stop context for the value rules.
+    // Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_desc,stop_lat,stop_lon,location_type,parent_station,stop_code,tts_stop_name,stop_access\n\
+          ST,Gar,,41.0,29.0,1,,,,\nST2,Yeni Gar,,41.02,29.0,1,,,,\nEMPTY,Bos Gar,,41.05,29.0,1,,,,\n\
+          B1,Bekleme,,41.0001,29.0,4,ST,,,\nS1,Okul,Okul,41.0201,29.0,0,ST,0123456789012345678901234567890123456789012345678901,<b>Okul</b>,7\n\
+          S2,Park,,41.0502,29.0,,,,,\nN1,Peron,,41.0,29.0002,0,,,,\nN2,Peron 2,,41.0,29.0003,0,,,,\n";
+    static PATHWAYS: &[u8] =
+        b"pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional\nPW1,N1,N2,1,1\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S2,1\nT1,08:05:00,08:05:00,S1,2\nT1,08:10:00,08:10:00,N1,3\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS);
+    files[4] = ("stop_times.txt", TIMES);
+    files.push(("pathways.txt", PATHWAYS));
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "STP_021");
+    assert_eq!(get(&d, "parent_station").as_deref(), Some("ST"));
+    assert_eq!(get(&d, "parent_location_type").as_deref(), Some("1"));
+    let d = find(&vr, "STP_028");
+    assert_eq!(get(&d, "stop_code").map(|v| v.len()), Some(52));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("N1"));
+    for rule in ["STP_023", "STP_024", "STP_031"] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S2"), "{rule}");
+    }
+    let d = find(&vr, "STP_029");
+    assert_eq!(get(&d, "parent_id").as_deref(), Some("ST"));
+    assert_eq!(get(&d, "nearest_station_id").as_deref(), Some("ST2"));
+    let d = find(&vr, "STP_030");
+    assert_eq!(get(&d, "nearby_stops").as_deref(), Some("S2"));
+    let d = find(&vr, "STP_032");
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("N1"));
+    assert_eq!(
+        get(&d, "example_0_nearest_station_id").as_deref(),
+        Some("ST")
+    );
+}
+
+#[test]
+fn remaining_stop_findings_carry_planner_context() {
+    // STP_033 the neighbours' fare zones, STP_035 the route sharing the address, STP_036 the
+    // station's parent, STP_037 the busiest stops without wheelchair information, STP_039 the
+    // stop already carrying the code (with its trips), STP_041 the station, STP_042 the written
+    // address per example, STP_043 why the access value is out of place, STP_045 each example
+    // stop's nearest station. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,zone_id,stop_code,stop_url,wheelchair_boarding,stop_access,platform_code\n\
+          ST,Gar,41.0,29.0,1,,,,,,,\nST2,Ust Gar,41.0305,29.0,1,ST,,,,,,\nP1,Peron Bir,41.0001,29.0,0,ST,Z1,,,1,,\n\
+          S1,Okul,41.01,29.0,0,,Z1,100,http://r.example/1,,,\nS2,Park,41.02,29.0,0,,,100,not a url,,1,\n\
+          S3,Liman,41.03,29.0,0,,Z2,,,,,5\n";
+    static ROUTES_URL: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type,route_url\nR1,1,101,3,http://r.example/1\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:05:00,08:05:00,S2,2\nT1,08:10:00,08:10:00,S3,3\n\
+          T2,09:00:00,09:00:00,S2,1\nT2,09:05:00,09:05:00,S3,2\n";
+    static TRIPS2: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS);
+    files[2] = ("routes.txt", ROUTES_URL);
+    files[3] = ("trips.txt", TRIPS2);
+    files[4] = ("stop_times.txt", TIMES);
+    // A zone-based fare keeps STP_033 in scope.
+    static FARES: &[u8] = b"fare_id,price,currency_type,payment_method,transfers
+F1,1.50,EUR,0,0
+";
+    static FARE_RULES: &[u8] = b"fare_id,origin_id,destination_id
+F1,Z1,Z2
+";
+    files.push(("fare_attributes.txt", FARES));
+    files.push(("fare_rules.txt", FARE_RULES));
+    let config = ValidatorConfig {
+        stop_name_best_practices: true,
+        ..ValidatorConfig::default()
+    };
+    let vr = match validate_bytes(&make_zip(&files), &config, TODAY) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = vr
+        .notices
+        .iter()
+        .find(|n| n.rule_id == "STP_033" && n.entity_id.as_deref() == Some("S2"))
+        .and_then(|n| n.details.clone())
+        .expect("STP_033 for S2");
+    assert_eq!(get(&d, "prev_zone").as_deref(), Some("Z1"));
+    assert_eq!(get(&d, "next_zone").as_deref(), Some("Z2"));
+    let d = find(&vr, "STP_035");
+    assert_eq!(get(&d, "route_ids").as_deref(), Some("R1"));
+    let d = find(&vr, "STP_036");
+    assert_eq!(get(&d, "parent_station").as_deref(), Some("ST"));
+    let d = find(&vr, "STP_037");
+    assert_eq!(
+        get(&d, "example_stops").map(|v| v.starts_with("S2,S3")),
+        Some(true)
+    );
+    assert_eq!(
+        get(&d, "example_stop_calls").map(|v| v.starts_with("2,2")),
+        Some(true)
+    );
+    let d = find(&vr, "STP_039");
+    assert_eq!(get(&d, "other_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "other_trip_count").as_deref(), Some("1"));
+    let d = find(&vr, "STP_041");
+    assert_eq!(get(&d, "parent_station").as_deref(), Some("ST"));
+    let d = find(&vr, "STP_042");
+    assert_eq!(get(&d, "example_0_url").as_deref(), Some("not a url"));
+    let d = find(&vr, "STP_043");
+    assert_eq!(get(&d, "location_type").as_deref(), Some("0"));
+    let d = find(&vr, "STP_045");
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("S3"));
+    assert_eq!(
+        get(&d, "example_0_nearest_station_id").as_deref(),
+        Some("ST2")
+    );
+}
+
+#[test]
+fn shape_findings_carry_planner_context() {
+    // SHP_001–012: the routes drawn with the shape and an example trip; a point row its position
+    // and the rows of the shape around it (SHP_001 the shape codes around it, SHP_008 the row that
+    // first used the order number); SHP_005 the decreasing point; SHP_006 the one point; SHP_009 the
+    // crossing; SHP_010 the repeated point; SHP_012 the far stops' distances. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,One,41.0,29.0\nS2,Two,41.01,29.0\nS3,Three,41.02,29.5\n";
+    static ROUTES4: &[u8] = b"route_id,agency_id,route_short_name,route_type\n\
+          R1,1,10,3\nR2,1,20,3\nR3,1,30,3\nR4,1,40,3\n";
+    static TRIPS4: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SA\nR2,SVC1,T2,SB\nR3,SVC1,T3,SC\nR4,SVC1,T4,SD\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:05:00,08:05:00,S2,2\nT1,08:10:00,08:10:00,S3,3\n\
+          T2,08:00:00,08:00:00,S1,1\nT2,08:05:00,08:05:00,S2,2\n\
+          T3,08:00:00,08:00:00,S1,1\nT3,08:05:00,08:05:00,S2,2\n\
+          T4,08:00:00,08:00:00,S1,1\nT4,08:05:00,08:05:00,S2,2\n";
+    static SHAPES: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SA,41.0,29.0,1,0\nSA,41.01,29.0,2,1000\nSA,41.02,29.0,3,900\n\
+          SB,41.0,29.0,1,\nSB,41.02,29.02,2,\nSB,41.02,29.0,3,\nSB,41.0,29.02,4,\nSB,40.99,29.03,5,\n\
+          SC,41.0,29.0,1,\nSC,41.0,29.0,2,\nSC,abc,29.0,3,\nSC,41.01,29.0,4,\nSC,41.02,29.0,4,\n\
+          SC,41.025,29.0,x,\n,41.03,29.0,7,\nSD,41.0,29.0,1,\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS);
+    files[2] = ("routes.txt", ROUTES4);
+    files[3] = ("trips.txt", TRIPS4);
+    files[4] = ("stop_times.txt", TIMES);
+    files.push(("shapes.txt", SHAPES));
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "SHP_001");
+    assert_eq!(get(&d, "prev_shape_id").as_deref(), Some("SC"));
+    assert_eq!(get(&d, "shape_routes").as_deref(), Some("R3"));
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.03"));
+    let d = find(&vr, "SHP_002");
+    assert_eq!(get(&d, "routes").as_deref(), Some("R3"));
+    assert_eq!(get(&d, "prev_lat").as_deref(), Some("41"));
+    assert_eq!(get(&d, "next_lat").as_deref(), Some("41.01"));
+    let d = find(&vr, "SHP_004");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.025"));
+    let d = find(&vr, "SHP_005");
+    assert_eq!(get(&d, "example_0_shape_id").as_deref(), Some("SA"));
+    assert_eq!(get(&d, "example_0_routes").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "example_0_prev_dist").as_deref(), Some("1000"));
+    assert_eq!(get(&d, "example_0_prev_lat").as_deref(), Some("41.01"));
+    let d = find(&vr, "SHP_006");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T4"));
+    let d = find(&vr, "SHP_008");
+    assert_eq!(get(&d, "first_lat").as_deref(), Some("41.01"));
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.02"));
+    let d = find(&vr, "SHP_009");
+    assert_eq!(get(&d, "cross_lat").as_deref(), Some("41.010000"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R2"));
+    let d = find(&vr, "SHP_010");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41"));
+    let d = find(&vr, "SHP_012");
+    assert_eq!(get(&d, "far_stops").as_deref(), Some("S3"));
+    let m: f64 = get(&d, "far_stop_m").unwrap().parse().unwrap();
+    assert!(m > 30_000.0, "{m}");
+}
+
+#[test]
+fn more_shape_findings_carry_planner_context() {
+    // SHP_014–023: the shape's routes and example trip; SHP_015 points and length, SHP_019 the
+    // trips without stop times, SHP_020/023 the repeated point, SHP_021 the rows around it.
+    // Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,One,41.0,29.0\nS2,Two,41.01,29.0\nS3,Three,41.02,29.0\nS4,Four,41.2,29.0\n";
+    static ROUTES5: &[u8] = b"route_id,agency_id,route_short_name,route_type\n\
+          R1,1,10,3\nR2,1,20,3\nR3,1,30,3\nR4,1,40,3\nR5,1,50,3\n";
+    static TRIPS5: &[u8] = b"route_id,service_id,trip_id,shape_id\n\
+          R1,SVC1,T1,SE\nR2,SVC1,T2,SF\nR3,SVC1,T3,SG\nR4,SVC1,T4,SW\nR5,SVC1,T5,SV\n";
+    static TIMES: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+          T1,08:00:00,08:00:00,S1,1\nT1,08:05:00,08:05:00,S2,2\nT1,08:10:00,08:10:00,S3,3\n\
+          T2,08:00:00,08:00:00,S1,1\nT2,08:30:00,08:30:00,S4,2\n\
+          T3,08:00:00,08:00:00,S1,1\nT3,08:05:00,08:05:00,S2,2\nT3,08:10:00,08:10:00,S3,3\n\
+          T4,08:00:00,08:00:00,S1,1\nT4,08:05:00,08:05:00,S2,2\n";
+    static SHAPES: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SE,40.99,29.0,1,0\nSE,41.0,29.0,2,1100\nSE,41.0,29.0,3,1100\nSE,41.01,29.0,4,2200\nSE,41.02,29.0,5,3300\n\
+          SF,41.0,29.0,1,\nSF,41.2,29.0,2,\n\
+          SG,41.02,29.0,1,\nSG,41.01,29.0,2,\nSG,41.0,29.0,3,\n\
+          SW,41.0,29.0,1,\nSW,41.01,29.0,2,\nSW,41.01,29.01,3,\nSW,41.0,29.0,4,\nSW,40.99,29.0,5,\n\
+          SU,41.5,29.5,1,\nSU,41.6,29.5,2,\n\
+          SV,41.0,29.0,1,0\nSV,41.01,29.0,2,-5\nSV,41.02,29.0,3,2000\n";
+    let mut files = base_files();
+    files[1] = ("stops.txt", STOPS);
+    files[2] = ("routes.txt", ROUTES5);
+    files[3] = ("trips.txt", TRIPS5);
+    files[4] = ("stop_times.txt", TIMES);
+    files.push(("shapes.txt", SHAPES));
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "SHP_014");
+    assert_eq!(get(&d, "routes").as_deref(), Some("R1"));
+    assert_eq!(get(&d, "problem_stop").as_deref(), Some("S1"));
+    let d = find(&vr, "SHP_015");
+    assert_eq!(get(&d, "point_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R2"));
+    let d = find(&vr, "SHP_016");
+    assert_eq!(get(&d, "routes").as_deref(), Some("R3"));
+    // An unused shape has no trips, so nothing is added.
+    let n018 = vr
+        .notices
+        .iter()
+        .find(|n| n.rule_id == "SHP_018")
+        .expect("SHP_018");
+    assert!(n018
+        .details
+        .as_ref()
+        .is_none_or(|d| d.get("routes").is_none()));
+    let d = find(&vr, "SHP_019");
+    assert_eq!(get(&d, "trip_ids").as_deref(), Some("T5"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R5"));
+    let d = find(&vr, "SHP_020");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.000000"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R4"));
+    let d = find(&vr, "SHP_021");
+    assert_eq!(get(&d, "prev_lat").as_deref(), Some("41"));
+    assert_eq!(get(&d, "next_lat").as_deref(), Some("41.02"));
+    let d = find(&vr, "SHP_023");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.000000"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R1"));
+}
+
+#[test]
+fn last_shape_findings_carry_planner_context() {
+    // SHP_024 the place the written distance points to, SHP_025 both largest distances, SHP_026
+    // the point count, SHP_028/029 the two points sharing a distance, SHP_030 the shape's routes.
+    // Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,One,41.0,29.0\nS2,Two,41.01,29.0\nS3,Three,41.02,29.0\n";
+    static ROUTES4: &[u8] = b"route_id,agency_id,route_short_name,route_type\n\
+          R1,1,10,3\nR2,1,20,3\nR3,1,30,3\nR4,1,40,3\n";
+    static TRIPS4: &[u8] = b"route_id,service_id,trip_id,shape_id\n\
+          R1,SVC1,T1,SA\nR2,SVC1,T2,SB\nR3,SVC1,T3,SC\nR4,SVC1,T4,SD\n";
+    static TIMES: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,1,0\nT1,08:05:00,08:05:00,S2,2,1500\nT1,08:10:00,08:10:00,S3,3,2500\n\
+          T2,08:00:00,08:00:00,S1,1,\nT2,08:05:00,08:05:00,S2,2,\n\
+          T3,08:00:00,08:00:00,S1,1,0\nT3,08:10:00,08:10:00,S3,2,2000\n\
+          T4,08:00:00,08:00:00,S1,1,\nT4,08:05:00,08:05:00,S2,2,\n";
+    let mut shapes = String::from(
+        "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+         SA,41.0,29.0,1,0\nSA,41.01,29.0,2,1000\nSA,41.02,29.0,3,2000\n\
+         SB,41.0,29.0,1,0\nSB,41.001,29.0,2,0\nSB,41.01,29.0,3,500\nSB,41.010005,29.0,4,500\n\
+         SB,41.02,29.0,5,1000\n\
+         SC,41.0,29.0,1,0\nSC,41.01,29.0,2,\nSC,41.02,29.0,3,2000\n",
+    );
+    for i in 0..5001 {
+        shapes += &format!("SD,{:.6},29.0,{},\n", 41.0 + i as f64 * 0.000002, i + 1);
+    }
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", ROUTES4),
+        ("trips.txt", TRIPS4),
+        ("stop_times.txt", TIMES),
+        ("calendar.txt", CALENDAR),
+        ("shapes.txt", shapes.as_bytes()),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "SHP_024");
+    assert_eq!(get(&d, "shape_id").as_deref(), Some("SA"));
+    assert_eq!(get(&d, "trip_id").as_deref(), Some("T1"));
+    assert_eq!(get(&d, "implied_lat").as_deref(), Some("41.015000"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R1"));
+    let d = find(&vr, "SHP_025");
+    assert_eq!(get(&d, "trip_max").as_deref(), Some("2500"));
+    assert_eq!(get(&d, "shape_max").as_deref(), Some("2000"));
+    let d = find(&vr, "SHP_026");
+    assert_eq!(get(&d, "point_count").as_deref(), Some("5001"));
+    assert_eq!(get(&d, "routes").as_deref(), Some("R4"));
+    let d = find(&vr, "SHP_028");
+    assert_eq!(get(&d, "next_lat").as_deref(), Some("41.001000"));
+    let d = find(&vr, "SHP_029");
+    assert_eq!(get(&d, "lat").as_deref(), Some("41.010000"));
+    let d = find(&vr, "SHP_030");
+    assert_eq!(get(&d, "routes").as_deref(), Some("R3"));
+}
+
+#[test]
+fn route_findings_carry_planner_context() {
+    // RTS_001 both rows, RTS_002 the defined agencies, RTS_008 the two colours, RTS_010/011 the
+    // name, and for route findings the trip count and an example trip. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    let long = "L".repeat(101);
+    let routes = format!(
+        "route_id,agency_id,route_short_name,route_long_name,route_type,route_url,route_color,route_text_color\n\
+         R1,1,10,First,3,,,\nR1,1,11,Second,0,,,\nR2,99,20,Two,3,,,\nR3,1,,,3,,,\nR4,1,40,Four,99,,,\n\
+         R5,1,50,Five,3,not a url,,\nR6,1,60,Six,3,,GGHHII,\nR7,1,70,Seven,3,,FF0000,XYZ\n\
+         R8,1,80,Eight,3,,FFFF00,FFFFFF\nR9,1,ABCDEFGHIJKLMN,Nine,3,,,\nRA,1,A,{long},3,,,\n"
+    );
+    let ids = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "RA"];
+    let mut trips = String::from("route_id,service_id,trip_id\n");
+    let mut times = String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n");
+    for r in ids {
+        trips += &format!("{r},SVC1,T{r}\n");
+        times += &format!("T{r},08:00:00,08:00:00,S1,1\nT{r},08:05:00,08:05:00,S2,2\n");
+    }
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", routes.as_bytes()),
+        ("trips.txt", trips.as_bytes()),
+        ("stop_times.txt", times.as_bytes()),
+        ("calendar.txt", CALENDAR),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "RTS_001");
+    assert_eq!(get(&d, "first_short_name").as_deref(), Some("10"));
+    assert_eq!(get(&d, "short_name").as_deref(), Some("11"));
+    assert_eq!(get(&d, "type").as_deref(), Some("0"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("TR1"));
+    let d = find(&vr, "RTS_002");
+    assert_eq!(get(&d, "known_agencies").as_deref(), Some("1=Test"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    for (rule, trip) in [
+        ("RTS_003", "TR3"),
+        ("RTS_004", "TR4"),
+        ("RTS_005", "TR5"),
+        ("RTS_006", "TR6"),
+        ("RTS_007", "TR7"),
+    ] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "example_trip_id").as_deref(), Some(trip), "{rule}");
+    }
+    let d = find(&vr, "RTS_008");
+    assert_eq!(get(&d, "color").as_deref(), Some("FFFF00"));
+    assert_eq!(get(&d, "text_color").as_deref(), Some("FFFFFF"));
+    let d = find(&vr, "RTS_010");
+    assert_eq!(get(&d, "name").as_deref(), Some("ABCDEFGHIJKLMN"));
+    let d = find(&vr, "RTS_011");
+    assert_eq!(get(&d, "name").map(|v| v.len()), Some(101));
+}
+
+#[test]
+fn more_route_findings_carry_planner_context() {
+    // RTS_012 the routes with the same number that have trips, RTS_016 the calendars, RTS_019 each
+    // route of the group, RTS_021 the name, and the trip context. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static ROUTES: &[u8] =
+        b"route_id,agency_id,route_short_name,route_long_name,route_type,route_url,route_desc,continuous_pickup\n\
+          R1,1,10,Ten,3,,,\nR0,1,10,Unused,3,,,\nR2,1,20,Twenty,3,,,\nD1,1,30,Same,3,,,\nD2,1,30,Same,3,,,\n\
+          R3,1,LONGNAME1,,3,,,\nR4,1,44,44 Merkez,3,,,\nR5,1,50,Fifty,3,,Fifty,\nR6,1,60,Sixty,3,http://test.example,,\n\
+          R7,1,70,Seventy,3,,,9\n";
+    static CAL: &[u8] =
+        b"service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+          SVC1,1,1,1,1,1,0,0,20250101,20271231\nNONE,0,0,0,0,0,0,0,20250101,20271231\n";
+    let ids = ["R1", "D1", "D2", "R3", "R4", "R5", "R6", "R7"];
+    let mut trips = String::from("route_id,service_id,trip_id\nR2,NONE,TR2\n");
+    let mut times = String::from(
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+         TR2,08:00:00,08:00:00,S1,1\nTR2,08:05:00,08:05:00,S2,2\n",
+    );
+    for r in ids {
+        trips += &format!("{r},SVC1,T{r}\n");
+        times += &format!("T{r},08:00:00,08:00:00,S1,1\nT{r},08:05:00,08:05:00,S2,2\n");
+    }
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", ROUTES),
+        ("trips.txt", trips.as_bytes()),
+        ("stop_times.txt", times.as_bytes()),
+        ("calendar.txt", CAL),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "RTS_012");
+    assert_eq!(get(&d, "same_name_routes").as_deref(), Some("R1"));
+    let d = find(&vr, "RTS_016");
+    assert_eq!(get(&d, "services").as_deref(), Some("NONE"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("TR2"));
+    let d = find(&vr, "RTS_019");
+    assert_eq!(get(&d, "route_0_route_id").as_deref(), Some("D1"));
+    assert_eq!(get(&d, "route_1_example_trip_id").as_deref(), Some("TD2"));
+    let d = find(&vr, "RTS_021");
+    assert_eq!(get(&d, "name").as_deref(), Some("LONGNAME1"));
+    for (rule, trip) in [
+        ("RTS_013", "TR7"),
+        ("RTS_020", "TR6"),
+        ("RTS_022", "TR4"),
+        ("RTS_023", "TR5"),
+    ] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "example_trip_id").as_deref(), Some(trip), "{rule}");
+    }
+    assert!(find(&vr, "RTS_017").get("trip_count").is_some());
+}
+
+#[test]
+fn last_route_findings_carry_planner_context() {
+    // RTS_025 the feed's one agency, RTS_026/027 each route of the group, RTS_031 the code-less
+    // row's number and name, and the trip context. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    static ROUTES: &[u8] =
+        b"route_id,agency_id,route_short_name,route_long_name,route_type,route_sort_order,cemv_support\n\
+          R1,,10,First,3,,\nA1,1,20,Alpha,3,,\nA2,1,20,Beta,3,,\nB1,1,31,Same Long,3,,\nB2,1,32,Same Long,3,,\n\
+          R3,1,40,Bad Sort,3,-1,\nR4,1,50,Bad Cemv,3,,9\nR5,1,60,Extended,700,,\n,1,70,Nameless Row,3,,\n";
+    let ids = ["R1", "A1", "A2", "B1", "B2", "R3", "R4", "R5"];
+    let mut trips = String::from("route_id,service_id,trip_id\n");
+    let mut times = String::from("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n");
+    for r in ids {
+        trips += &format!("{r},SVC1,T{r}\n");
+        times += &format!("T{r},08:00:00,08:00:00,S1,1\nT{r},08:05:00,08:05:00,S2,2\n");
+    }
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", ROUTES),
+        ("trips.txt", trips.as_bytes()),
+        ("stop_times.txt", times.as_bytes()),
+        ("calendar.txt", CALENDAR),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "RTS_025");
+    assert_eq!(get(&d, "agency_name").as_deref(), Some("Test"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("TR1"));
+    let d = find(&vr, "RTS_026");
+    assert_eq!(get(&d, "route_1_route_id").as_deref(), Some("A2"));
+    assert_eq!(get(&d, "route_1_trips").as_deref(), Some("1"));
+    let d = find(&vr, "RTS_027");
+    assert_eq!(get(&d, "route_0_example_trip_id").as_deref(), Some("TB1"));
+    let d = find(&vr, "RTS_031");
+    assert_eq!(get(&d, "route_short_name").as_deref(), Some("70"));
+    assert_eq!(get(&d, "route_long_name").as_deref(), Some("Nameless Row"));
+    for (rule, trip) in [("RTS_024", "TR4"), ("RTS_029", "TR3"), ("RTS_030", "TR5")] {
+        let d = find(&vr, rule);
+        assert_eq!(get(&d, "example_trip_id").as_deref(), Some(trip), "{rule}");
+    }
+}
+
+#[test]
+fn geo_findings_carry_planner_context() {
+    // GEO_002/009/012/015/016 the stop's trips and routes, GEO_012/014 their listed stops,
+    // GEO_006/007 the two points of the long stretch, GEO_017 the 0,0 point and its
+    // neighbours, GEO_013/014 the extent. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str, entity: Option<&str>| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule && (entity.is_none() || n.entity_id.as_deref() == entity))
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+
+    // GEO_012 looks around the first eligible stop of each 0.5° cell: the cluster comes first.
+    static STOPS_GEO: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+        C1,Cluster A,35.630000,139.700000\nC2,Cluster B,35.630010,139.700010\nC3,Cluster C,35.630020,139.700000\n\
+        S1,One,35.600000,139.700000\nS2,Two,35.610000,139.702000\nS3,Three,35.620000,139.700000\n\
+        FAR,Far,-35.600000,139.700000\nZ,Zero,0,0\n";
+    static TRIPS_GEO: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\nR1,SVC1,T2,SH2\nR1,SVC1,T3,\n";
+    static TIMES_GEO: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+        T1,08:00:00,08:00:00,S1,1\nT1,08:05:00,08:05:00,S2,2\nT1,08:10:00,08:10:00,S3,3\n\
+        T2,09:00:00,09:00:00,S1,1\nT2,09:05:00,09:05:00,Z,2\nT2,09:10:00,09:10:00,S3,3\n\
+        T3,10:00:00,10:00:00,S3,1\nT3,23:00:00,23:00:00,FAR,2\n";
+    static SHAPES_GEO: &[u8] = b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n\
+        SH1,35.600000,139.700000,1\nSH1,35.610000,139.700000,2\nSH1,35.620000,139.700000,3\n\
+        SH1,35.800000,139.700000,4\nSH1,36.500000,139.700000,5\n\
+        SH2,35.600000,139.700000,1\nSH2,0,0,2\nSH2,35.610000,139.700000,3\n";
+    static FEED_INFO_JA: &[u8] =
+        b"feed_publisher_name,feed_publisher_url,feed_lang\nTest,http://test.example,ja\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS_GEO),
+        ("routes.txt", ROUTES),
+        ("trips.txt", TRIPS_GEO),
+        ("stop_times.txt", TIMES_GEO),
+        ("shapes.txt", SHAPES_GEO),
+        ("calendar.txt", CALENDAR),
+        ("feed_info.txt", FEED_INFO_JA),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    let d = find(&vr, "GEO_002", Some("FAR"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T3"));
+    assert!(get(&d, "med_lat").is_some());
+    let d = find(&vr, "GEO_015", Some("FAR"));
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S3"));
+    let d = find(&vr, "GEO_016", Some("Z"));
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S3"));
+    let d = find(&vr, "GEO_009", Some("S2"));
+    assert_eq!(get(&d, "trip_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "shape_id").as_deref(), Some("SH1"));
+    let d = find(&vr, "GEO_012", Some("C1"));
+    assert_eq!(get(&d, "example_stop_ids").as_deref(), Some("C2,C3"));
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("C2"));
+    assert_eq!(get(&d, "cluster_m").as_deref(), Some("5"));
+    let d = find(&vr, "GEO_006", Some("SH1"));
+    assert_eq!(get(&d, "from_seq").as_deref(), Some("3"));
+    assert_eq!(get(&d, "to_seq").as_deref(), Some("4"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+    let d = find(&vr, "GEO_007", Some("SH1"));
+    assert_eq!(get(&d, "from_seq").as_deref(), Some("4"));
+    assert_eq!(get(&d, "to_lat").as_deref(), Some("36.5"));
+    let d = find(&vr, "GEO_017", Some("SH2"));
+    assert_eq!(get(&d, "shape_pt_sequence").as_deref(), Some("2"));
+    assert_eq!(get(&d, "null_point_count").as_deref(), Some("1"));
+    assert_eq!(get(&d, "prev_lat").as_deref(), Some("35.6"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T2"));
+    let d = find(&vr, "GEO_013", None);
+    assert!(get(&d, "ns_km").is_some());
+    let d = find(&vr, "GEO_014", None);
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("FAR"));
+    assert_eq!(get(&d, "example_0_example_trip_id").as_deref(), Some("T3"));
+    assert!(
+        !get(&d, "example_stop_ids")
+            .unwrap_or_default()
+            .contains('Z'),
+        "0,0 is GEO_016's"
+    );
+    assert!(get(&d, "ew_km").is_some());
+}
+
+#[test]
+fn geo_feed_and_point_findings_carry_planner_context() {
+    // GEO_018/021 the stops and shared positions, GEO_019/022 the stop's trip context, GEO_020
+    // the drawing's point count and position. Counts are unchanged.
+    let find = |vr: &gtfs_pipeline::ValidationResult, rule: &str| {
+        vr.notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} ayrıntısı bekleniyor"))
+    };
+    let get = |d: &gtfs_core::NoticeDetails, key: &str| d.get(key).map(|v| v.to_string());
+    let ok = |files: &[(&str, &[u8])]| match run(files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+
+    // All stops within a few metres, four of five sharing two positions.
+    static STOPS_TINY: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+        A,A,35.600000,139.700000\nB,B,35.600000,139.700000\nC,C,35.600100,139.700100\n\
+        D,D,35.600100,139.700100\nE,E,35.600200,139.700000\n";
+    static TIMES_TINY: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+        T1,08:00:00,08:00:00,A,1\nT1,08:05:00,08:05:00,C,2\nT1,08:10:00,08:10:00,E,3\n";
+    let vr = ok(&[
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS_TINY),
+        ("routes.txt", ROUTES),
+        ("trips.txt", TRIPS),
+        ("stop_times.txt", TIMES_TINY),
+        ("calendar.txt", CALENDAR),
+    ]);
+    let d = find(&vr, "GEO_018");
+    assert_eq!(get(&d, "stop_count").as_deref(), Some("5"));
+    assert_eq!(get(&d, "example_0_stop_id").as_deref(), Some("A"));
+    assert_eq!(get(&d, "example_0_example_trip_id").as_deref(), Some("T1"));
+    assert!(get(&d, "mid_lat").is_some());
+    let d = find(&vr, "GEO_021");
+    assert_eq!(get(&d, "shared_stops").as_deref(), Some("4"));
+    assert_eq!(get(&d, "group_0_count").as_deref(), Some("2"));
+    assert_eq!(get(&d, "group_0_stops").as_deref(), Some("A,B"));
+
+    // A rounded stop, a stop near the pole and a drawing whose points all coincide.
+    static STOPS_PTS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+        S1,One,35.600000,139.700000\nS2,Two,35.610000,139.700000\nI,Round,36,140\nP,Pole,89.500000,139.700000\n";
+    static TRIPS_PTS: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SHD\nR1,SVC1,T2,\n";
+    static TIMES_PTS: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+        T1,08:00:00,08:00:00,S1,1\nT1,08:05:00,08:05:00,I,2\nT1,08:10:00,08:10:00,S2,3\n\
+        T2,09:00:00,09:00:00,S1,1\nT2,09:05:00,09:05:00,P,2\nT2,09:10:00,09:10:00,S2,3\n";
+    static SHAPES_PTS: &[u8] = b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n\
+        SHD,35.600000,139.700000,1\nSHD,35.600000,139.700000,2\nSHD,35.600000,139.700000,3\n";
+    let vr = ok(&[
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS_PTS),
+        ("routes.txt", ROUTES),
+        ("trips.txt", TRIPS_PTS),
+        ("stop_times.txt", TIMES_PTS),
+        ("shapes.txt", SHAPES_PTS),
+        ("calendar.txt", CALENDAR),
+    ]);
+    let d = find(&vr, "GEO_019");
+    assert_eq!(get(&d, "prev_stop_id").as_deref(), Some("S1"));
+    assert_eq!(get(&d, "next_stop_id").as_deref(), Some("S2"));
+    let d = find(&vr, "GEO_022");
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T2"));
+    let d = find(&vr, "GEO_020");
+    assert_eq!(get(&d, "point_count").as_deref(), Some("3"));
+    assert_eq!(get(&d, "lat").as_deref(), Some("35.6"));
+    assert_eq!(get(&d, "example_trip_id").as_deref(), Some("T1"));
+}
+
+/// CLD findings join the shared calendar-usage step: the planner card names the trips and routes
+/// that run on the calendar (details only; CLD_006 itself is unchanged).
+#[test]
+fn cld_006_carries_the_calendars_trip_and_route_usage() {
+    let mut rows = String::from("service_id,date,exception_type\n");
+    for day in 1..=61u32 {
+        let date = 20260101 + (day - 1) % 28 + ((day - 1) / 28) * 100;
+        rows.push_str(&format!("SVC1,{date},1\n"));
+    }
+    let mut files = base_files();
+    files.push((
+        "calendar_dates.txt",
+        Box::leak(rows.into_bytes().into_boxed_slice()),
+    ));
+    match run(&files) {
+        ValidateResult::Ok(vr) => {
+            let d = vr
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "CLD_006")
+                .and_then(|n| n.details.as_ref())
+                .expect("CLD_006 details");
+            assert_eq!(d.get("trip_count").map(String::as_str), Some("1"));
+            assert_eq!(d.get("example_trip_id").map(String::as_str), Some("T1"));
+        }
+        other => panic!("ValidateResult::Ok beklendi, alınan: {other:?}"),
+    }
+}
+
+/// FIN date findings carry the window as written and the calendars' real service period, so the
+/// planner card can suggest dates (details only; FIN_010 itself is unchanged).
+#[test]
+fn fin_010_carries_the_window_and_the_calendars_service_period() {
+    let mut files = base_files();
+    files.push((
+        "feed_info.txt",
+        b"feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date\n\
+          P,https://p.example,tr,20250101,20250131\n" as &[u8],
+    ));
+    match run(&files) {
+        ValidateResult::Ok(vr) => {
+            let d = vr
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "FIN_010")
+                .and_then(|n| n.details.as_ref())
+                .expect("FIN_010 details");
+            assert_eq!(d.get("feed_end_date").map(String::as_str), Some("20250131"));
+            assert!(d.contains_key("service_first") && d.contains_key("service_last"));
+        }
+        other => panic!("ValidateResult::Ok beklendi, alınan: {other:?}"),
+    }
+}
+
+/// Translation findings carry what their row translates (shared step; details only).
+#[test]
+fn trn_002_carries_the_translation_rows_target() {
+    let mut files = base_files();
+    files.push((
+        "translations.txt",
+        b"table_name,field_name,language,translation,record_id\n\
+          stops,stop_colour,en,Blue,S1\n" as &[u8],
+    ));
+    match run(&files) {
+        ValidateResult::Ok(vr) => {
+            let d = vr
+                .notices
+                .iter()
+                .find(|n| n.rule_id == "TRN_002")
+                .and_then(|n| n.details.as_ref())
+                .expect("TRN_002 details");
+            assert_eq!(d.get("table_name").map(String::as_str), Some("stops"));
+            assert_eq!(d.get("field_name").map(String::as_str), Some("stop_colour"));
+            assert_eq!(d.get("language").map(String::as_str), Some("en"));
+            assert_eq!(d.get("translation").map(String::as_str), Some("Blue"));
+            assert_eq!(d.get("record_id").map(String::as_str), Some("S1"));
+        }
+        other => panic!("ValidateResult::Ok beklendi, alınan: {other:?}"),
+    }
+}
+
+/// Planner cards (XFL): Flex and cross-file findings carry the other side of the row, the trip
+/// that uses an undefined zone, the kind of record that shares a code and the routes with a
+/// network code — in `details` only.
+#[test]
+fn xfl_findings_carry_planner_context() {
+    static ST: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,location_group_id,stop_sequence,\
+start_pickup_drop_off_window,end_pickup_drop_off_window\n\
+          T1,08:00:00,08:00:00,S1,,1,,\n\
+          T1,,,,LG9,2,08:00:00,12:00:00\n";
+    static GROUPS: &[u8] = b"location_group_id\nLG1\nS2\n";
+    static GROUP_STOPS: &[u8] = b"location_group_id,stop_id\nLG8,S1\nLG1,S9\n,S1\nLG1,\n";
+    static ROUTES_NET: &[u8] =
+        b"route_id,agency_id,route_short_name,route_type,network_id\nR1,1,101,3,N1\n";
+    static NETWORKS: &[u8] = b"network_id,network_name\nN1,City\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| *n != "stop_times.txt" && *n != "routes.txt");
+    files.extend([
+        ("stop_times.txt", ST),
+        ("routes.txt", ROUTES_NET),
+        ("location_groups.txt", GROUPS),
+        ("location_group_stops.txt", GROUP_STOPS),
+        ("networks.txt", NETWORKS),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let detail = |rule: &str, key: &str| -> Option<String> {
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == rule)
+            .find_map(|n| n.details.as_ref().and_then(|d| d.get(key).cloned()))
+    };
+    assert_eq!(detail("XFL_022", "stop_id").as_deref(), Some("S1"));
+    assert_eq!(
+        detail("XFL_023", "location_group_id").as_deref(),
+        Some("LG1")
+    );
+    assert_eq!(detail("XFL_033", "stop_id").as_deref(), Some("S1"));
+    assert_eq!(
+        detail("XFL_034", "location_group_id").as_deref(),
+        Some("LG1")
+    );
+    assert_eq!(detail("XFL_024", "trip_id").as_deref(), Some("T1"));
+    assert_eq!(detail("XFL_024", "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(detail("XFL_031", "clashes_with").as_deref(), Some("stop"));
+    assert_eq!(detail("XFL_019", "route_count").as_deref(), Some("1"));
+    assert_eq!(detail("XFL_019", "example_routes").as_deref(), Some("R1"));
+}
+
+/// Planner cards (LOC, ATR): service-area findings carry the area's code and name; attribution
+/// findings carry the organization and what the row is attached to — in `details` only.
+#[test]
+fn loc_and_atr_findings_carry_planner_context() {
+    static GEOJSON: &[u8] = br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":"Z1","properties":{"stop_name":"Center"},"geometry":{"type":"Point","coordinates":[29.0,41.0]}}]}"#;
+    static ATTR: &[u8] =
+        b"attribution_id,organization_name,agency_id,route_id,is_producer,attribution_url\n\
+A1,City Transit,9,,1,notaurl\n\
+,Other Org,,,0,\n\
+A3,Both Co,1,R1,1,\n";
+    let mut files = base_files();
+    files.extend([("locations.geojson", GEOJSON), ("attributions.txt", ATTR)]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let detail = |rule: &str, key: &str| -> Option<String> {
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == rule)
+            .find_map(|n| n.details.as_ref().and_then(|d| d.get(key).cloned()))
+    };
+    assert_eq!(detail("LOC_001", "feature_id").as_deref(), Some("Z1"));
+    assert_eq!(detail("LOC_001", "area_name").as_deref(), Some("Center"));
+    assert_eq!(
+        detail("ATR_007", "organization_name").as_deref(),
+        Some("City Transit")
+    );
+    assert_eq!(detail("ATR_007", "agency_id").as_deref(), Some("9"));
+    assert_eq!(
+        detail("ATR_010", "organization_name").as_deref(),
+        Some("City Transit")
+    );
+    assert_eq!(
+        detail("ATR_001", "example_organization").as_deref(),
+        Some("Other Org")
+    );
+    assert_eq!(
+        detail("ATR_003", "example_organization").as_deref(),
+        Some("Other Org")
+    );
+    assert_eq!(
+        detail("ATR_009", "example_organization").as_deref(),
+        Some("Both Co")
+    );
+}
+
+/// Planner cards (FTR): fare transfer rule findings carry the rule's fields as written — in
+/// `details` only.
+#[test]
+fn ftr_findings_carry_the_transfer_rule() {
+    static LEGS: &[u8] = b"leg_group_id,network_id,fare_product_id\nLG_A,,P1\n";
+    static PRODUCTS: &[u8] = b"fare_product_id,amount,currency\nP1,2.00,EUR\n";
+    static TRANSFERS: &[u8] =
+        b"from_leg_group_id,to_leg_group_id,fare_transfer_type,duration_limit,fare_product_id\n\
+LG_A,LG_X,7,600,P1\n";
+    let mut files = base_files();
+    files.extend([
+        ("fare_leg_rules.txt", LEGS),
+        ("fare_products.txt", PRODUCTS),
+        ("fare_transfer_rules.txt", TRANSFERS),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    for rule in ["FTR_001", "FTR_003"] {
+        let d = vr
+            .notices
+            .iter()
+            .find(|n| n.rule_id == rule)
+            .and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{rule} with details"));
+        assert_eq!(
+            d.get("from_leg_group_id").map(String::as_str),
+            Some("LG_A"),
+            "{rule}"
+        );
+        assert_eq!(
+            d.get("to_leg_group_id").map(String::as_str),
+            Some("LG_X"),
+            "{rule}"
+        );
+        assert_eq!(
+            d.get("duration_limit").map(String::as_str),
+            Some("600"),
+            "{rule}"
+        );
+    }
+}
+
+/// Planner cards (TFR, RCT): timeframe and rider category findings carry the row as written; an
+/// overlap carries both ranges — in `details` only.
+#[test]
+fn tfr_and_rct_findings_carry_the_row() {
+    static TIMEFRAMES: &[u8] = b"timeframe_group_id,start_time,end_time,service_id\n\
+PEAK,07:00:00,09:00:00,SVC1\nPEAK,08:00:00,10:00:00,SVC1\nNIGHT,22:00:00,21:00:00,NOPE\n";
+    static RIDERS: &[u8] =
+        b"rider_category_id,rider_category_name,is_default_fare_category,min_age,max_age\n\
+ADULT,Adult,1,30,18\nADULT,Adult again,0,,\n";
+    let mut files = base_files();
+    files.extend([
+        ("timeframes.txt", TIMEFRAMES),
+        ("rider_categories.txt", RIDERS),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let detail = |rule: &str, key: &str| -> Option<String> {
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == rule)
+            .find_map(|n| n.details.as_ref().and_then(|d| d.get(key).cloned()))
+    };
+    assert_eq!(detail("TFR_004", "start_time").as_deref(), Some("22:00:00"));
+    assert_eq!(detail("TFR_002", "service_id").as_deref(), Some("NOPE"));
+    assert_eq!(
+        detail("TFR_005", "previous_start").as_deref(),
+        Some("07:00:00")
+    );
+    assert_eq!(
+        detail("TFR_005", "previous_end").as_deref(),
+        Some("09:00:00")
+    );
+    assert_eq!(
+        detail("RCT_005", "rider_category_name").as_deref(),
+        Some("Adult")
+    );
+    assert_eq!(
+        detail("RCT_001", "rider_category_name").as_deref(),
+        Some("Adult again")
+    );
+}
+
+/// Planner cards (LVL, FLG, FPD): level, fare leg rule and fare product findings carry the row
+/// as written; the decimal-places summary carries its first amount — in `details` only.
+#[test]
+fn lvl_flg_fpd_findings_carry_the_row() {
+    static LEVELS: &[u8] = b"level_id,level_index,level_name\nL1,x,Ground\n";
+    static LEGS: &[u8] = b"leg_group_id,network_id,fare_product_id\nLG_A,,NOPE\n";
+    static PRODUCTS: &[u8] = b"fare_product_id,fare_product_name,amount,currency\n\
+P1,Single,2.00,XXQ\nP2,Day,1.5,JPY\n";
+    let mut files = base_files();
+    files.extend([
+        ("levels.txt", LEVELS),
+        ("fare_leg_rules.txt", LEGS),
+        ("fare_products.txt", PRODUCTS),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let detail = |rule: &str, key: &str| -> Option<String> {
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == rule)
+            .find_map(|n| n.details.as_ref().and_then(|d| d.get(key).cloned()))
+    };
+    assert_eq!(detail("LVL_002", "level_name").as_deref(), Some("Ground"));
+    assert_eq!(detail("LVL_004", "level_name").as_deref(), Some("Ground"));
+    assert_eq!(detail("FLG_001", "leg_group_id").as_deref(), Some("LG_A"));
+    assert_eq!(
+        detail("FPD_003", "fare_product_name").as_deref(),
+        Some("Single")
+    );
+    assert_eq!(
+        detail("FPD_007", "example_currency").as_deref(),
+        Some("JPY")
+    );
+}
+
+/// Planner cards (SAR, NET, FMD, FLJ, BKR, FAR): the remaining Fares v2 and Flex findings carry
+/// the row as written, the trip of a stop time row and the first amount of a summary — in
+/// `details` only.
+#[test]
+fn fares_v2_and_flex_findings_carry_the_row() {
+    static ST: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_booking_rule_id\n\
+          T1,08:00:00,08:00:00,S1,1,\n\
+          T1,08:10:00,08:10:00,S2,2,BR9\n";
+    static AREAS: &[u8] = b"area_id,area_name\nA1,Center\n";
+    static STOP_AREAS: &[u8] = b"area_id,stop_id\nA9,S1\n";
+    static NETWORKS: &[u8] = b"network_id,network_name\nN1,City\n";
+    static ROUTE_NETWORKS: &[u8] = b"network_id,route_id\nN9,R1\n";
+    static MEDIA: &[u8] = b"fare_media_id,fare_media_name,fare_media_type\nM1,Card,9\n";
+    static JOINS: &[u8] = b"from_network_id,to_network_id,from_stop_id,to_stop_id\nN1,N1,S9,S2\n";
+    static FARES: &[u8] = b"fare_id,price,currency_type,payment_method,transfers\nF1,1.5,JPY,0,0\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| *n != "stop_times.txt");
+    files.extend([
+        ("stop_times.txt", ST),
+        ("areas.txt", AREAS),
+        ("stop_areas.txt", STOP_AREAS),
+        ("networks.txt", NETWORKS),
+        ("route_networks.txt", ROUTE_NETWORKS),
+        ("fare_media.txt", MEDIA),
+        ("fare_leg_join_rules.txt", JOINS),
+        ("fare_attributes.txt", FARES),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let detail = |rule: &str, key: &str| -> Option<String> {
+        vr.notices
+            .iter()
+            .filter(|n| n.rule_id == rule)
+            .find_map(|n| n.details.as_ref().and_then(|d| d.get(key).cloned()))
+    };
+    assert_eq!(detail("SAR_001", "stop_id").as_deref(), Some("S1"));
+    assert_eq!(detail("NET_002", "route_id").as_deref(), Some("R1"));
+    assert_eq!(
+        detail("FMD_002", "fare_media_name").as_deref(),
+        Some("Card")
+    );
+    assert_eq!(detail("FLJ_003", "to_stop_id").as_deref(), Some("S2"));
+    assert_eq!(detail("BKR_017", "trip_id").as_deref(), Some("T1"));
+    assert_eq!(detail("BKR_017", "stop_sequence").as_deref(), Some("2"));
+    assert_eq!(
+        detail("FAR_013", "example_currency").as_deref(),
+        Some("JPY")
+    );
+}
+
+/// SHP_017 checks the stop order on the geometry only: a drop in shape_dist_traveled is STM_056's,
+/// and SHP_017 stays silent when the stops are in order on the shape (2026-11-19).
+#[test]
+fn shp_017_leaves_a_fully_measured_trip_to_stm_056() {
+    static SHAPES: &[u8] = b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n\
+SH1,41.00,29.0,1\nSH1,41.01,29.0,2\nSH1,41.02,29.0,3\nSH1,41.03,29.0,4\n";
+    // Stops in the right order on the geometry; only the shape_dist_traveled values go back.
+    static STOPS4: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+S1,Stop1,41.00,29.0\nS2,Stop2,41.01,29.0\nS3,Stop3,41.015,29.0\nS4,Stop4,41.03,29.0\n";
+    static TRIPS_SH: &[u8] = b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\n";
+    // The field drops from 3,300 m to 1,100 m at the third stop and never recovers.
+    static ST_SDT: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+T1,08:00:00,08:00:00,S1,1,0\nT1,08:10:00,08:10:00,S2,2,3300\nT1,08:20:00,08:20:00,S3,3,1100\nT1,08:30:00,08:30:00,S4,4,1650\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| !matches!(*n, "stops.txt" | "trips.txt" | "stop_times.txt"));
+    files.extend([
+        ("shapes.txt", SHAPES),
+        ("stops.txt", STOPS4),
+        ("trips.txt", TRIPS_SH),
+        ("stop_times.txt", ST_SDT),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let ids: Vec<&str> = vr.notices.iter().map(|n| n.rule_id.as_str()).collect();
+    assert!(ids.contains(&"STM_056"), "STM_056 owns the drop: {ids:?}");
+    assert!(
+        !ids.contains(&"SHP_017"),
+        "SHP_017 must not repeat it: {ids:?}"
+    );
+}
+
+/// DQ_018 keeps every all-caps stop_headsign row and both all-caps fields of one route; with
+/// Entity dedup the rows (no entity id) collapsed into one finding (2026-11-18).
+#[test]
+fn dq_018_keeps_each_stop_headsign_row_and_each_route_field() {
+    static ROUTES_CAPS: &[u8] =
+        b"route_id,agency_id,route_short_name,route_long_name,route_desc,route_type\n\
+R1,1,101,MERKEZ OTOGAR HATTI,EKSPRES SERVIS HATTI,3\n";
+    static ST_CAPS: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+T1,08:00:00,08:00:00,S1,1,MERKEZ OTOGAR\nT1,08:10:00,08:10:00,S2,2,SANAYI SITESI\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| !matches!(*n, "routes.txt" | "stop_times.txt"));
+    files.extend([("routes.txt", ROUTES_CAPS), ("stop_times.txt", ST_CAPS)]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let fields: Vec<&str> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "DQ_018")
+        .filter_map(|n| n.field.as_deref())
+        .collect();
+    assert_eq!(
+        fields.iter().filter(|f| **f == "stop_headsign").count(),
+        2,
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&"route_long_name") && fields.contains(&"route_desc"),
+        "{fields:?}"
+    );
+}
+
+/// STM_042 is one finding per distinct stop_headsign value; the earliest row is kept and carries
+/// the row and trip counts and instance_count (2026-11-18).
+#[test]
+fn stm_042_groups_rows_by_headsign_value() {
+    static TRIPS2: &[u8] = b"route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC1,T2\n";
+    static ST_HS: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n\
+T1,08:00:00,08:00:00,S1,1,Merkez*Gar\nT1,08:10:00,08:10:00,S2,2,Merkez*Gar\n\
+T2,09:00:00,09:00:00,S1,1,Merkez*Gar\nT2,09:10:00,09:10:00,S2,2,Otogar!\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| !matches!(*n, "trips.txt" | "stop_times.txt"));
+    files.extend([("trips.txt", TRIPS2), ("stop_times.txt", ST_HS)]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let mut hits: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "STM_042")
+        .collect();
+    hits.sort_by_key(|n| n.line);
+    assert_eq!(hits.len(), 2, "one per headsign value");
+    let d = hits[0].details.as_ref().unwrap();
+    assert_eq!(hits[0].line, Some(2));
+    assert_eq!(d.get("row_count").map(String::as_str), Some("3"));
+    assert_eq!(d.get("trip_count").map(String::as_str), Some("2"));
+    assert_eq!(d.get("instance_count").map(String::as_str), Some("3"));
+    assert_eq!(
+        hits[1]
+            .details
+            .as_ref()
+            .unwrap()
+            .get("row_count")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+/// SHP_017 counts every trip that shares a (shape, stop) conflict instead of dropping the
+/// repeats: the finding carries conflict_trip_count and conflict_example_trips (2026-11-18).
+#[test]
+fn shp_017_counts_the_trips_that_share_a_conflict() {
+    static SHAPES: &[u8] = b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n\
+SH1,40.0,40.0,1\nSH1,40.0,40.1,2\nSH1,40.0,40.2,3\nSH1,40.0,40.3,4\n";
+    static STOPS3: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+S1,Stop1,40.0,40.0\nS2,Stop2,40.0,40.2\nS3,Stop3,40.0,40.05\n";
+    static TRIPS2: &[u8] =
+        b"route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\nR1,SVC1,T2,SH1\n";
+    static ST2: &[u8] = b"trip_id,arrival_time,departure_time,stop_id,stop_sequence\n\
+T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:20:00,08:20:00,S3,3\n\
+T2,09:00:00,09:00:00,S1,1\nT2,09:10:00,09:10:00,S2,2\nT2,09:20:00,09:20:00,S3,3\n";
+    let mut files = base_files();
+    files.retain(|(n, _)| !matches!(*n, "stops.txt" | "trips.txt" | "stop_times.txt"));
+    files.extend([
+        ("shapes.txt", SHAPES),
+        ("stops.txt", STOPS3),
+        ("trips.txt", TRIPS2),
+        ("stop_times.txt", ST2),
+    ]);
+    let ValidateResult::Ok(vr) = run(&files) else {
+        panic!("fatal")
+    };
+    let hits: Vec<_> = vr
+        .notices
+        .iter()
+        .filter(|n| n.rule_id == "SHP_017")
+        .collect();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let d = hits[0].details.as_ref().expect("details");
+    assert_eq!(d.get("conflict_trip_count").map(String::as_str), Some("2"));
+    assert_eq!(d.get("conflict_example_trips").map(String::as_str), Some("T1,T2"));
+}
+
+#[test]
+fn shp_025_is_one_finding_per_shape_with_its_trip_count() {
+    // Three trips on SA and one on SB run past their shape's length: two findings, not four.
+    // The first trip in file order is the example; `instance_count` keeps the score per trip.
+    static STOPS: &[u8] = b"stop_id,stop_name,stop_lat,stop_lon\n\
+          S1,One,41.0,29.0\nS2,Two,41.01,29.0\n";
+    static ROUTES: &[u8] = b"route_id,agency_id,route_short_name,route_type\nR1,1,10,3\n";
+    static TRIPS: &[u8] = b"route_id,service_id,trip_id,shape_id\n\
+          R1,SVC1,T3,SA\nR1,SVC1,T1,SA\nR1,SVC1,T2,SA\nR1,SVC1,T9,SB\nR1,SVC1,T5,SA\n";
+    static TIMES: &[u8] =
+        b"trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n\
+          T1,08:00:00,08:00:00,S1,1,0\nT1,08:05:00,08:05:00,S2,2,2500\n\
+          T2,09:00:00,09:00:00,S1,1,0\nT2,09:05:00,09:05:00,S2,2,2500\n\
+          T3,10:00:00,10:00:00,S1,1,0\nT3,10:05:00,10:05:00,S2,2,2500\n\
+          T5,11:00:00,11:00:00,S1,1,0\nT5,11:05:00,11:05:00,S2,2,900\n\
+          T9,12:00:00,12:00:00,S1,1,0\nT9,12:05:00,12:05:00,S2,2,2500\n";
+    static SHAPES: &[u8] =
+        b"shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n\
+          SA,41.0,29.0,1,0\nSA,41.01,29.0,2,1000\n\
+          SB,41.0,29.0,1,0\nSB,41.01,29.0,2,1000\n";
+    let files: Vec<(&str, &[u8])> = vec![
+        ("agency.txt", AGENCY),
+        ("stops.txt", STOPS),
+        ("routes.txt", ROUTES),
+        ("trips.txt", TRIPS),
+        ("stop_times.txt", TIMES),
+        ("calendar.txt", CALENDAR),
+        ("shapes.txt", SHAPES),
+    ];
+    let vr = match run(&files) {
+        ValidateResult::Ok(vr) => vr,
+        other => panic!("ValidateResult::Ok beklendi, gelen: {other:?}"),
+    };
+    let hits: Vec<_> = vr.notices.iter().filter(|n| n.rule_id == "SHP_025").collect();
+    assert_eq!(hits.len(), 2, "one finding per shape: {hits:?}");
+    let sa = hits
+        .iter()
+        .find(|n| n.details.as_ref().and_then(|d| d.get("shape_id")).map(String::as_str) == Some("SA"))
+        .expect("SA finding");
+    let d = sa.details.as_ref().unwrap();
+    assert_eq!(sa.entity_id.as_deref(), Some("T3"), "first trip in file order");
+    assert_eq!(d.get("affected_trip_count").map(String::as_str), Some("3"));
+    assert_eq!(d.get("instance_count").map(String::as_str), Some("3"));
+    assert_eq!(d.get("example_trips").map(String::as_str), Some("T3, T1, T2"));
+    let sb = hits.iter().find(|n| n.entity_id.as_deref() == Some("T9")).expect("SB finding");
+    assert_eq!(
+        sb.details.as_ref().unwrap().get("affected_trip_count").map(String::as_str),
+        Some("1")
+    );
 }

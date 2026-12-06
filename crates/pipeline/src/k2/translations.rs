@@ -1,7 +1,7 @@
 use gtfs_core::EntityType;
 
 use super::common::{
-    build_row_map, get_raw_field, get_trimmed_field, looks_like_bcp47, make_k2_notice, RowMap,
+    build_row_map, get_raw_field, get_trimmed_field, looks_like_bcp47, make_k2_notice, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -74,9 +74,10 @@ pub fn validate_translations_with_profile(
     let has_language = file.headers.iter().any(|h| h == "language");
     let has_translation = file.headers.iter().any(|h| h == "translation");
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
 
         let table_name = get_trimmed_field(&row_map, "table_name")
             .unwrap_or("")
@@ -94,8 +95,8 @@ pub fn validate_translations_with_profile(
                 Some("table_name"),
                 Some(table_name.clone()),
                 None,
-                "table_name desteklenen bir GTFS tablosu değil.".to_string(),
-                "table_name için geçerli bir GTFS tablo adı kullanın.",
+                "table_name is not a supported GTFS table.".to_string(),
+                "Use a valid GTFS table name for table_name.",
             ));
         }
 
@@ -128,8 +129,8 @@ pub fn validate_translations_with_profile(
                 Some("field_name"),
                 Some(field_name.clone()),
                 None,
-                "field_name bu table_name için geçerli değil.".to_string(),
-                "Seçilen table_name için çevirilebilir geçerli bir alan adı kullanın.",
+                "field_name is not valid for this table_name.".to_string(),
+                "Use a valid translatable field name for the selected table_name.",
             ));
         }
 
@@ -148,8 +149,8 @@ pub fn validate_translations_with_profile(
                 Some("language"),
                 Some(language.clone()),
                 None,
-                "language geçerli bir BCP 47 etiketi değil.".to_string(),
-                "Geçerli bir IETF BCP 47 dil etiketi kullanın.",
+                "language is not a valid BCP 47 tag.".to_string(),
+                "Use a valid IETF BCP 47 language tag.",
             ));
         }
 
@@ -168,8 +169,8 @@ pub fn validate_translations_with_profile(
                 Some("translation"),
                 Some(String::new()),
                 None,
-                "translation değeri boş; çeviri içeriği sağlanmamış.".to_string(),
-                "translation alanına çevrilmiş metni girin.",
+                "The translation value is empty; no translated content is provided.".to_string(),
+                "Enter the translated text in the translation field.",
             ));
         }
 
@@ -207,9 +208,9 @@ pub fn validate_translations_with_profile(
                 Some("field_value"),
                 Some(String::new()),
                 None,
-                "record_id ve field_value ikisi de boş; çevirinin hangi kayda ait olduğu belirsiz."
+                "Translation row: record_id and field_value are both empty, so the row does not say which record it translates."
                     .to_string(),
-                "record_id veya field_value alanlarından birini doldurun.",
+                "Fill in either record_id or field_value.",
             ));
         }
 
@@ -226,9 +227,35 @@ pub fn validate_translations_with_profile(
                 Some("record_id|field_value"),
                 None,
                 None,
-                "record_id ve field_value aynı anda kullanılamaz.".to_string(),
-                "record_id veya field_value alanlarından yalnızca birini kullanın.",
+                "record_id and field_value cannot both be specified.".to_string(),
+                "Use only one of record_id or field_value.",
             ));
+        } else if field_value.is_some()
+            && table_name != "feed_info"
+            && record_sub_id
+                .as_deref()
+                .is_some_and(|value| !value.is_empty() && !is_none_record_sub_id(value))
+        {
+            // record_sub_id: "Forbidden if field_value is defined". feed_info rows → TRN_013.
+            let mut notice = make_k2_notice(
+                &mut counter,
+                "TRN_009",
+                EntityType::Row,
+                None,
+                Some(&row_map),
+                &file.name,
+                Some(line),
+                Some("record_sub_id|field_value"),
+                None,
+                None,
+                "record_sub_id and field_value cannot both be specified.".to_string(),
+                "Leave record_sub_id empty when field_value is used.",
+            );
+            notice
+                .details
+                .get_or_insert_with(Default::default)
+                .insert("message_variant".to_string(), "record_sub_id".to_string());
+            notices.push(notice);
         }
 
         // 🔴 `table_known` IS REQUIRED. This heuristic assumes the field name resembles a
@@ -264,8 +291,8 @@ pub fn validate_translations_with_profile(
                 Some("field_name"),
                 Some(field_name.clone()),
                 None,
-                "field_name çevrilebilir bir metin/url/e-posta/telefon alanına benzemiyor.".to_string(),
-                "Yalnızca metin, URL, e-posta veya telefon içeriği için tasarlanmış alanları çevirin.",
+                "field_name does not look like a translatable text/url/email/phone field.".to_string(),
+                "Only translate fields designed for text, URL, e-mail or phone content.",
             ));
         }
 
@@ -284,8 +311,8 @@ pub fn validate_translations_with_profile(
                 Some("record_id|record_sub_id|field_value"),
                 None,
                 None,
-                "feed_info çevirileri record_id, record_sub_id veya field_value kullanamaz.".to_string(),
-                "feed_info satırları için record_id, record_sub_id ve field_value alanlarını boş bırakın.",
+                "feed_info translations cannot use record_id, record_sub_id or field_value.".to_string(),
+                "Leave record_id, record_sub_id and field_value empty for feed_info rows.",
             ));
         }
 
@@ -301,8 +328,8 @@ pub fn validate_translations_with_profile(
                 &mut counter, "TRN_017", EntityType::Row, record_id.clone(),
                 Some(&row_map), &file.name, Some(line), Some("record_sub_id"),
                 None, Some("stop_sequence".to_string()),
-                "stop_times çevirisinde record_id verilmiş ama record_sub_id eksik — çeviri hangi satıra ait olduğunu söylemiyor.".to_string(),
-                "record_sub_id alanına ilgili stop_sequence değerini girin.",
+                "A stop_times translation sets record_id but omits record_sub_id, so the row it belongs to is ambiguous.".to_string(),
+                "Enter the matching stop_sequence value in record_sub_id.",
             ));
         }
 
@@ -322,8 +349,8 @@ pub fn validate_translations_with_profile(
                 Some("record_sub_id"),
                 record_sub_id.clone(),
                 None,
-                "record_sub_id yalnızca stop_times çevirileri için kullanılabilir.".to_string(),
-                "table_name=stop_times olmadıkça record_sub_id alanını boş bırakın.",
+                "record_sub_id is only valid for stop_times translations.".to_string(),
+                "Leave record_sub_id empty unless table_name=stop_times.",
             ));
         }
 
@@ -603,5 +630,21 @@ mod tests {
                 .any(|n| n.rule_id == "TRN_002" || n.rule_id == "TRN_011"),
             "{notices:?}"
         );
+    }
+
+    #[test]
+    fn record_sub_id_with_field_value_is_trn_009() {
+        let hits = |table: &str, sub: &str| {
+            let file = make_file(
+                vec!["table_name", "field_name", "language", "translation", "record_sub_id", "field_value"],
+                vec![vec![table, "stop_headsign", "fr", "Rue", sub, "X"]],
+            );
+            let (_, notices) = validate_translations(&file);
+            notices.iter().filter(|n| n.rule_id == "TRN_009").count()
+        };
+        assert_eq!(hits("stop_times", "1"), 1);
+        assert_eq!(hits("stop_times", ""), 0);
+        assert_eq!(hits("stop_times", "NONE"), 0);
+        assert_eq!(hits("feed_info", "1"), 0);
     }
 }

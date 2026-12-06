@@ -4,7 +4,7 @@ use gtfs_core::EntityType;
 
 use super::common::{
     build_row_map, get_lexical_field, get_raw_field, get_trimmed_field, is_hex_color_6,
-    looks_like_url, make_k2_notice, parse_u32, wcag_contrast_ratio, RowMap,
+    looks_like_url, make_k2_notice, parse_u32, wcag_contrast_ratio, RowMap, shared_columns,
 };
 use crate::k1_parse::RawFile;
 
@@ -57,9 +57,10 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
     let mut records = Vec::new();
     let mut counter = 0u32;
 
+    let columns = shared_columns(&file.headers);
     for (row_idx, row) in file.rows.iter().enumerate() {
         let line = (row_idx + 2) as u64;
-        let row_map = build_row_map(&file.headers, row);
+        let row_map = build_row_map(&columns, row);
 
         let route_id = get_raw_field(&row_map, "route_id")
             .unwrap_or("")
@@ -71,7 +72,7 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
         // `RTS_001` measures DUPLICATION, and a missing identity cannot be duplicated,
         // so the empty value fell between the two rules (#153, 4 feeds in the corpus).
         if route_id.trim().is_empty() {
-            notices.push(make_k2_notice(
+            let mut n031 = make_k2_notice(
                 &mut counter,
                 "RTS_031",
                 EntityType::Route,
@@ -82,9 +83,17 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                 Some("route_id"),
                 Some(String::new()),
                 None,
-                "route_id zorunludur.".to_string(),
-                "routes.txt'teki her satıra benzersiz bir route_id yazın.",
-            ));
+                "route_id is required.".to_string(),
+                "Give every row in routes.txt a unique route_id.",
+            );
+            // Planner context: the code-less row's number and name.
+            let details = n031.details.get_or_insert_with(Default::default);
+            for field in ["route_short_name", "route_long_name"] {
+                if let Some(value) = get_trimmed_field(&row_map, field).filter(|v| !v.is_empty()) {
+                    details.insert(field.to_string(), value.to_string());
+                }
+            }
+            notices.push(n031);
         }
 
         let agency_id = get_raw_field(&row_map, "agency_id")
@@ -108,8 +117,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
             notices.push(make_k2_notice(
                 &mut counter, "RTS_003", EntityType::Route, entity_id.clone(), Some(&row_map),
                 &file.name, Some(line), Some("route_short_name|route_long_name"), None, None,
-                "route_short_name ve route_long_name alanlarının her ikisi de boş; en az biri zorunludur.".to_string(),
-                "route_short_name veya route_long_name alanını doldurun.",
+                "Both route_short_name and route_long_name are empty; at least one is required.".to_string(),
+                "Fill in route_short_name or route_long_name.",
             ));
         }
 
@@ -126,25 +135,35 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
             // positives in Turkish/Japanese feeds.
             let char_len = s.chars().count();
             if char_len > 12 {
-                notices.push(make_k2_notice(
+                let mut n010 = make_k2_notice(
                     &mut counter, "RTS_010", EntityType::Route, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("route_short_name"),
                     Some(char_len.to_string()), Some("≤12".to_string()),
-                    format!("'{}' hattının route_short_name değeri {} karakter; kısa isimler 12 karakteri aşmamalıdır.", route_id, char_len),
-                    "route_short_name'i 12 karakterin altında tutun.",
-                ));
+                    format!("Route '{}' has a route_short_name of {} characters; short names should not exceed 12 characters.", route_id, char_len),
+                    "Keep route_short_name under 12 characters.",
+                );
+                // Planner context: the name itself.
+                n010.details
+                    .get_or_insert_with(Default::default)
+                    .insert("name".to_string(), s.clone());
+                notices.push(n010);
             } else if char_len > 6 && route_long_name.as_ref().is_none_or(|l| l.trim().is_empty()) {
                 // RTS_021: longer than 6 characters (Google Transit threshold).
                 // Google's own exemption: if `route_long_name` is populated, the warning may be
                 // ignored — the long name already provides a readable display. Without the guard,
                 // legitimate names such as "Green Line" produced unnecessary noise.
-                notices.push(make_k2_notice(
+                let mut n021 = make_k2_notice(
                     &mut counter, "RTS_021", EntityType::Route, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("route_short_name"),
                     Some(char_len.to_string()), Some("≤6 (Google)".to_string()),
-                    format!("'{}' hattının route_short_name değeri {} karakter; Google Transit 6 karakteri tavsiye ediyor.", route_id, char_len),
-                    "Google Transit uyumluluğu için route_short_name'i 6 karakterin altında tutun ya da route_long_name'i doldurun.",
-                ));
+                    format!("Route '{}' has a route_short_name of {} characters; Google Transit recommends 6 characters.", route_id, char_len),
+                    "Keep route_short_name under 6 characters for Google Transit compatibility, or fill in route_long_name.",
+                );
+                // Planner context: the name itself.
+                n021.details
+                    .get_or_insert_with(Default::default)
+                    .insert("name".to_string(), s.clone());
+                notices.push(n021);
             }
         }
 
@@ -152,7 +171,7 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
         if let Some(ref l) = route_long_name {
             let char_len = l.chars().count(); // characters, not bytes — see RTS_010/021 note
             if char_len > 100 {
-                notices.push(make_k2_notice(
+                let mut n011 = make_k2_notice(
                     &mut counter,
                     "RTS_011",
                     EntityType::Route,
@@ -164,11 +183,16 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some(char_len.to_string()),
                     Some("≤100".to_string()),
                     format!(
-                        "'{}' hattının route_long_name değeri {} karakter; 100 karakteri aşıyor.",
+                        "Route '{}' has a route_long_name of {} characters; it exceeds 100 characters.",
                         route_id, char_len
                     ),
-                    "route_long_name'i 100 karakterin altında tutun.",
-                ));
+                    "Keep route_long_name under 100 characters.",
+                );
+                // Planner context: the name itself.
+                n011.details
+                    .get_or_insert_with(Default::default)
+                    .insert("name".to_string(), l.clone());
+                notices.push(n011);
             }
         }
 
@@ -190,8 +214,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                                 Some("route_type"),
                                 Some(String::new()),
                                 None,
-                                "route_type zorunludur.".to_string(),
-                                "Geçerli bir route_type girin (0-7, 11, 12).",
+                                "route_type is required.".to_string(),
+                                "Enter a valid route_type (0-7, 11, 12).",
                             ));
                         }
                         None
@@ -210,8 +234,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                                 &mut counter, "RTS_030", EntityType::Route, entity_id.clone(), Some(&row_map),
                                 &file.name, Some(line), Some("route_type"),
                                 Some(val.to_string()), Some("0-7,11,12".to_string()),
-                                format!("route_type {val} çekirdek GTFS enum'unda yok; genişletilmiş (HVT) hat tipi."),
-                                "Çekirdek GTFS uyumu için en yakın temel route_type değerini (0-7, 11, 12) kullanın; genişletilmiş tipi destekleyen tüketicileri hedefliyorsanız bu değer bilinçli bir tercih olabilir.",
+                                format!("route_type {val} is not in the core GTFS enum; it is an extended (HVT) route type."),
+                                "Use a core route_type (0-7, 11, 12) for core GTFS compliance; the extended value may be deliberate if your consumers support it.",
                             ));
                         } else if !is_core_route_type(val) {
                             // RTS_004: route_type invalid enum value
@@ -226,8 +250,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                                 Some("route_type"),
                                 Some(val.to_string()),
                                 Some("0-7,11,12".to_string()),
-                                format!("route_type {val} geçerli bir GTFS hat tipi değil."),
-                                "Geçerli bir route_type kullanın (0-7, 11, 12).",
+                                format!("route_type {val} is not a valid GTFS route type."),
+                                "Use a valid route_type (0-7, 11, 12).",
                             ));
                         }
                         Some(val)
@@ -247,7 +271,7 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     get_trimmed_field(&row_map, "route_type").map(str::to_string),
                     None,
                     err,
-                    "Geçerli bir sayısal route_type girin.",
+                    "Enter a numeric route_type.",
                 ));
                 None
             }
@@ -270,8 +294,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some("route_url"),
                     Some(url.clone()),
                     None,
-                    "route_url geçerli bir URL değil.".to_string(),
-                    "route_url için geçerli bir http/https URL'si kullanın.",
+                    "route_url is not a valid URL.".to_string(),
+                    "Use a valid http/https URL for route_url.",
                 ));
             }
         }
@@ -292,9 +316,9 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some(line),
                     Some("route_color"),
                     Some(color.clone()),
-                    Some("6 haneli hex".to_string()),
-                    "route_color 6 karakterli hex renk kodu olmalıdır.".to_string(),
-                    "Geçerli bir 6 haneli hex renk kullanın (örn. FF0000).",
+                    Some("6-digit hex".to_string()),
+                    "route_color must be a 6-character hex color code.".to_string(),
+                    "Use a valid 6-digit hex colour (e.g., FF0000).",
                 ));
             }
         }
@@ -315,9 +339,9 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some(line),
                     Some("route_text_color"),
                     Some(color.clone()),
-                    Some("6 haneli hex".to_string()),
-                    "route_text_color 6 karakterli hex renk kodu olmalıdır.".to_string(),
-                    "Geçerli bir 6 haneli hex renk kullanın (örn. FFFFFF).",
+                    Some("6-digit hex".to_string()),
+                    "route_text_color must be a 6-character hex color code.".to_string(),
+                    "Use a valid 6-digit hex colour (e.g., FFFFFF).",
                 ));
             }
         }
@@ -330,13 +354,18 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
             if is_hex_color_6(fg) && is_hex_color_6(bg) {
                 if let Some(ratio) = wcag_contrast_ratio(fg, bg) {
                     if ratio < 3.0 {
-                        notices.push(make_k2_notice(
+                        let mut n008 = make_k2_notice(
                             &mut counter, "RTS_008", EntityType::Route, entity_id.clone(), Some(&row_map),
                             &file.name, Some(line), Some("route_text_color"),
                             Some(format!("{ratio:.2}")), Some(">= 3.0".to_string()),
-                            format!("route_text_color ile route_color arasındaki kontrast oranı düşük ({ratio:.2})."),
-                            "En az 3:1 WCAG kontrast oranına sahip renkler kullanın.",
-                        ));
+                            format!("The contrast ratio between route_text_color and route_color is low ({ratio:.2})."),
+                            "Use colours with at least a 3:1 WCAG contrast ratio.",
+                        );
+                        // Planner context: the two colours, to preview the badge.
+                        let d = n008.details.get_or_insert_with(Default::default);
+                        d.insert("color".to_string(), bg.to_string());
+                        d.insert("text_color".to_string(), fg.to_string());
+                        notices.push(n008);
                     }
                 }
             }
@@ -381,9 +410,9 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some(line),
                     Some("route_sort_order"),
                     get_trimmed_field(&row_map, "route_sort_order").map(str::to_string),
-                    Some("negatif olmayan tam sayı".to_string()),
+                    Some("non-negative integer".to_string()),
                     err,
-                    "route_sort_order değerini negatif olmayan bir tam sayı olarak girin.",
+                    "Give route_sort_order as a non-negative whole number.",
                 ));
                 None
             }
@@ -422,8 +451,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                 let mut n = make_k2_notice(
                     &mut counter, "RTS_023", EntityType::Route, entity_id.clone(), Some(&row_map),
                     &file.name, Some(line), Some("route_desc"), Some(d.clone()), None,
-                    format!("'{route_id}' hattının route_desc değeri {matched_field} ile aynı: '{d}'."),
-                    "route_desc, hat adlarından farklı ve daha açıklayıcı bir açıklama içermelidir.",
+                    format!("Route '{route_id}' has a route_desc equal to {matched_field}: '{d}'."),
+                    "route_desc should describe the route, not repeat its name.",
                 );
                 n.details = Some(std::collections::BTreeMap::from([(
                     "matched_field".to_string(),
@@ -451,8 +480,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                             &mut counter, "RTS_024", EntityType::Route, entity_id.clone(), Some(&row_map),
                             &file.name, Some(line), Some("cemv_support"), Some(val.to_string()),
                             Some("0, 1 or 2".to_string()),
-                            "cemv_support 0, 1 veya 2 olmalıdır.".to_string(),
-                            "cemv_support alanını 0 (bilgi yok), 1 (destekleniyor) veya 2 (desteklenmiyor) olarak ayarlayın.",
+                            "cemv_support must be 0, 1 or 2.".to_string(),
+                            "Set cemv_support to 0 (no info), 1 (supported) or 2 (not supported).",
                         ));
                     }
                 }
@@ -467,7 +496,7 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                     Some(&row_map), &file.name, Some(line), Some("cemv_support"),
                     get_trimmed_field(&row_map, "cemv_support").map(str::to_string), Some("0, 1 or 2".to_string()),
                     err,
-                    "cemv_support alanını 0 (bilgi yok), 1 (destekleniyor) veya 2 (desteklenmiyor) olarak ayarlayın.",
+                    "Set cemv_support to 0 (no info), 1 (supported) or 2 (not supported).",
                 ));
                 None
             }
@@ -574,8 +603,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                 Some(anchor_id.clone()), None,
                 "routes.txt", Some(*anchor_line), Some("route_long_name"),
                 Some(display.clone()), None,
-                format!("'{display}' adı birden fazla hatta kullanılıyor: {group_str}."),
-                "Kontrol edin: Bu hatlar farklı hizmetlerse adlarını ayırt edin. Aynı hizmetse tek route_id kullanın. Bilerek böyleyse işlem gerekmez.",
+                format!("The name '{display}' is used by more than one route: {group_str}."),
+                "Check the routes: give distinct names to separate services, or use one route_id for the same service. No action is needed if this is intentional.",
             );
             n.details = Some(
                 [("conflicting_routes".to_string(), group_str.clone())]
@@ -642,8 +671,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                 Some(anchor_id.clone()), None,
                 "routes.txt", Some(*anchor_line), Some("route_short_name"),
                 Some(sn_disp.to_string()), None,
-                format!("'{sn_disp}' kısa hat adı, farklı uzun adlı şu hatlar tarafından paylaşılıyor: {group_str}."),
-                "Aynı hat numarası varyant/yön için bilinçli kullanılıyorsa yok sayın; değilse benzersizleştirin.",
+                format!("The short route name '{sn_disp}' is shared by routes with different long names: {group_str}."),
+                "Ignore if the route number is intentionally reused for variants/directions; otherwise make it unique.",
             );
             n.details = Some(
                 [("conflicting_routes".to_string(), group_str.clone())]
@@ -709,8 +738,8 @@ pub fn validate_routes(file: &RawFile) -> (Vec<RouteRecord>, Vec<gtfs_core::Noti
                 Some(anchor_id.clone()), None,
                 "routes.txt", Some(*anchor_line), Some("route_long_name"),
                 Some(ln_disp.to_string()), None,
-                format!("'{ln_disp}' uzun hat adı, farklı kısa adlı şu hatlar tarafından paylaşılıyor: {group_str}."),
-                "Aynı uzun ad bilinçli paylaşılıyorsa yok sayın; değilse her hatta ayırt edici bir ad verin.",
+                format!("The long route name '{ln_disp}' is shared by routes with different short names: {group_str}."),
+                "Ignore if the long name is shared intentionally; otherwise give each route a distinguishing name.",
             );
             n.details = Some(
                 [("conflicting_routes".to_string(), group_str.clone())]
@@ -752,8 +781,8 @@ fn parse_continuous_field(
                         Some(field),
                         Some(val.to_string()),
                         Some("0-3".to_string()),
-                        format!("{field} alanı 0, 1, 2 veya 3 olmalıdır."),
-                        "Alanı geçerli bir GTFS sürekli servis değerine ayarlayın (0-3).",
+                        format!("{field} must be 0, 1, 2 or 3."),
+                        "Set the field to a valid GTFS continuous service value (0-3).",
                     ));
                 }
             }
@@ -772,7 +801,7 @@ fn parse_continuous_field(
                 get_trimmed_field(row_map, field).map(str::to_string),
                 Some("0-3".to_string()),
                 err,
-                "Alanı 0, 1, 2 veya 3 değerlerinden biri olarak girin.",
+                "Enter one of the values 0, 1, 2 or 3.",
             ));
             None
         }

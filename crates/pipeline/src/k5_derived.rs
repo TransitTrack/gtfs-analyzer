@@ -17,8 +17,11 @@ pub struct ShapeGeometry {
 
 #[derive(Debug, Clone)]
 pub struct ShapeSegments {
-    /// Distance between consecutive point pairs (km). Length = point count - 1.
-    pub segment_distances_km: Vec<f64>,
+    /// Segments between consecutive positioned points that are longer than the jump floor the
+    /// shape geometry was built with, as (segment index, km). The segment index counts every
+    /// segment, so it is the same as in the full list. GEO_006/GEO_007 only report segments above
+    /// their threshold; keeping just those avoids one f64 per shape point (~0.7 GB on mdb-2014).
+    pub jumps: Vec<(u32, f64)>,
     /// Total polyline length (km).
     pub total_length_km: f64,
     /// (min_lat, max_lat, min_lon, max_lon)
@@ -85,6 +88,18 @@ pub fn build_with_files(
     entity_map: &EntityMap,
     availability: &FileAvailability<'_>,
 ) -> K5Result {
+    build_with_files_jump_floor(records, entity_map, availability, 0.0)
+}
+
+/// Like [`build_with_files`], keeping only shape segments longer than `jump_floor_km` (see
+/// [`ShapeSegments::jumps`]). The floor must not exceed the lowest GEO_006 threshold of the
+/// config K6 will run with; callers that may re-run K6 with another config use 0.
+pub fn build_with_files_jump_floor(
+    records: &EntityRecords,
+    entity_map: &EntityMap,
+    availability: &FileAvailability<'_>,
+    jump_floor_km: f64,
+) -> K5Result {
     use crate::timing::Timer;
     let mut derived = DerivedData::default();
     let mut notices = Vec::new();
@@ -106,7 +121,7 @@ pub fn build_with_files(
         availability.available("shapes.txt"),
         {
             let _t = Timer::start("K5::shape_geometry");
-            build_shape_geometry(records, entity_map, &mut derived, &mut notices, &mut ctr);
+            build_shape_geometry(records, entity_map, jump_floor_km, &mut derived, &mut notices, &mut ctr);
         }
     );
     gate!(
@@ -278,6 +293,7 @@ fn build_calendar_bitmap(records: &EntityRecords, derived: &mut DerivedData) {
 fn build_shape_geometry(
     records: &EntityRecords,
     entity_map: &EntityMap,
+    jump_floor_km: f64,
     derived: &mut DerivedData,
     notices: &mut Vec<Notice>,
     ctr: &mut u32,
@@ -320,19 +336,24 @@ fn build_shape_geometry(
                     Some("1".to_string()),
                     Some(">= 2".to_string()),
                     format!(
-                        "'{}' güzergah şekli yalnızca 1 noktadan oluşuyor; en az 2 nokta gerekir.",
+                        "Shape '{}' has only 1 point; at least 2 points are needed.",
                         shape_id
                     ),
-                    "shapes.txt'e bu shape_id için en az bir nokta daha ekleyin.",
+                    "Add at least one more point to the shape in shapes.txt (minimum 2 total).",
                 );
-                notice.details = Some(
-                    [
-                        ("shape_id".to_string(), shape_id.clone()),
-                        ("shape_point_count".to_string(), "1".to_string()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
+                let mut d: std::collections::BTreeMap<String, String> = [
+                    ("shape_id".to_string(), shape_id.clone()),
+                    ("shape_point_count".to_string(), "1".to_string()),
+                ]
+                .into_iter()
+                .collect();
+                // Planner context: where the one point is.
+                let pt = &records.shapes[point_indices[0]];
+                if let (Some(la), Some(lo)) = (pt.shape_pt_lat(), pt.shape_pt_lon()) {
+                    d.insert("lat".to_string(), la.to_string());
+                    d.insert("lon".to_string(), lo.to_string());
+                }
+                notice.details = Some(d.into());
                 notices.push(notice);
             }
             continue;
@@ -340,7 +361,8 @@ fn build_shape_geometry(
         // n_pts == 2: valid straight segment (GTFS does not require ≥3 points; a
         // ferry/short straight route is legitimate). Geometry is computed below as one segment.
 
-        let mut segment_distances_km: Vec<f64> = Vec::with_capacity(point_indices.len() - 1);
+        let mut jumps: Vec<(u32, f64)> = Vec::new();
+        let mut n_segments: u32 = 0;
         let mut total_km = 0.0f64;
         let mut min_lat = f64::MAX;
         let mut max_lat = f64::MIN;
@@ -356,6 +378,8 @@ fn build_shape_geometry(
         // intermediate notices and discarded them later (#15 Mode A). One emission per shape
         // produces exactly the same result.
         let mut shp010_fired = false;
+        // SHP_005 planner context: the last point with a position before the current one.
+        let mut last_coord: Option<(f64, f64)> = None;
 
         for &idx in point_indices {
             let pt = &records.shapes[idx];
@@ -370,22 +394,43 @@ fn build_shape_geometry(
             // Because decimal-to-f64 conversion is monotonic, `d < prev` is true only when the
             // decimal value also decreased (no FP false positive); indistinguishably close values
             // collapse to equality, which does not emit a finding anyway.
-            if let Some(d) = pt.shape_dist_traveled() {
+            if let Some(d) = records.shapes.dist(idx) {
                 if let Some(prev) = prev_dist {
                     if d < prev {
-                        notices.push(k5_notice(
+                        let mut n005 = k5_notice(
                             ctr, "SHP_005", EntityType::Shape,
                             Some(shape_id.clone()), Some(shape_id.clone()),
                             "shapes.txt", Some(pt.line_u64()), Some("shape_dist_traveled"),
-                            Some(format!("{d}")), Some(format!("≥ {prev} (önceki sıra)")),
-                            format!("shape_id '{shape_id}' için shape_dist_traveled shape_pt_sequence ile azalıyor: {prev} → {d}."),
-                            "shape_dist_traveled değerlerini her shape için shape_pt_sequence'e göre artan yazın.",
-                        ));
+                            Some(format!("{d}")), Some(format!("≥ {prev} (previous point)")),
+                            format!("For shape_id '{shape_id}', shape_dist_traveled decreases along shape_pt_sequence: {prev} → {d}."),
+                            "Write shape_dist_traveled values in ascending order for each shape.",
+                        );
+                        // Planner context: the point, its order and both distances, and the
+                        // point before it (where the line seems to run backwards).
+                        let det = n005.details.get_or_insert_with(Default::default);
+                        det.insert("dist".to_string(), d.to_string());
+                        det.insert("prev_dist".to_string(), prev.to_string());
+                        if let Some(seq) = pt.shape_pt_sequence() {
+                            det.insert("shape_pt_sequence".to_string(), seq.to_string());
+                        }
+                        if let (Some(la), Some(lo)) = (pt.shape_pt_lat(), pt.shape_pt_lon()) {
+                            det.insert("lat".to_string(), la.to_string());
+                            det.insert("lon".to_string(), lo.to_string());
+                        }
+                        if let Some((la, lo)) = last_coord {
+                            det.insert("prev_lat".to_string(), la.to_string());
+                            det.insert("prev_lon".to_string(), lo.to_string());
+                        }
+                        notices.push(n005);
                     }
                 }
                 prev_dist = Some(d);
             }
 
+            if let (Some(la), Some(lo)) = (pt.shape_pt_lat(), pt.shape_pt_lon()) {
+                // Recorded after the SHP_005 check above, so it holds the point before.
+                last_coord = Some((la, lo));
+            }
             let (lat, lon) = match (pt.shape_pt_lat(), pt.shape_pt_lon()) {
                 (Some(la), Some(lo)) => (la, lo),
                 _ => {
@@ -421,10 +466,10 @@ fn build_shape_geometry(
                         Some(format!("({lat},{lon})")),
                         None,
                         format!(
-                            "shape_id '{shape_id}' satır {} ile {} arasında ardışık özdeş koordinat.",
+                            "shape_id '{shape_id}' has consecutive identical coordinates between rows {} and {}.",
                             prev_line, pt.line
                         ),
-                        "Tekrarlanan güzergah noktasını kaldırın.",
+                        "Remove the repeated shape point.",
                     );
                     // The rule emits at two scopes (per shape / feed summary) but has one message
                     // template. The single-shape branch also includes count+example so the en/ja/fr
@@ -432,11 +477,18 @@ fn build_shape_geometry(
                     let details = notice.details.get_or_insert_with(Default::default);
                     details.insert("affected_shapes".to_string(), "1".to_string());
                     details.insert("example_shapes".to_string(), shape_id.to_string());
+                    // Planner context: where the repeated point is and its two rows.
+                    details.insert("lat".to_string(), lat.to_string());
+                    details.insert("lon".to_string(), lon.to_string());
+                    details.insert("prev_line".to_string(), prev_line.to_string());
                     shp010_pending.push(notice);
                 }
 
                 let d = haversine_km(plat, plon, lat, lon);
-                segment_distances_km.push(d);
+                if d > jump_floor_km {
+                    jumps.push((n_segments, d));
+                }
+                n_segments += 1;
                 total_km += d;
             }
 
@@ -448,7 +500,7 @@ fn build_shape_geometry(
         derived.shape_geometry.shapes.insert(
             shape_id.clone(),
             ShapeSegments {
-                segment_distances_km,
+                jumps,
                 total_length_km: total_km,
                 bbox: (min_lat, max_lat, min_lon, max_lon),
             },
@@ -473,8 +525,8 @@ fn build_shape_geometry(
             ctr, "SHP_010", EntityType::Feed, None, None,
             "shapes.txt", None, Some("shape_pt_lat|shape_pt_lon"),
             Some(n10.to_string()), None,
-            format!("{n10} güzergah şeklinde ardışık özdeş koordinat var — tekrarlanan güzergah noktaları."),
-            "İlgili shape'lerdeki tekrarlanan güzergah noktalarını kaldırın.",
+            format!("{n10} shapes have consecutive identical coordinates — repeated shape points."),
+            "Remove the repeated shape points in the affected shapes.",
         );
         let mut d = std::collections::BTreeMap::new();
         d.insert("affected_shapes".to_string(), n10.to_string());
@@ -506,10 +558,10 @@ fn build_shape_geometry(
                 Some(shape_id.clone()),
                 None,
                 format!(
-                    "'{}' güzergahı hiçbir sefer tarafından referans edilmiyor.",
+                    "Shape '{}' is not referenced by any trip.",
                     shape_id
                 ),
-                "Kullanılmayan güzergah şeklini kaldırın ya da bir sefere atayın.",
+                "Remove the unused shape or assign it to a trip via shape_id in trips.txt.",
             ));
         }
     }
@@ -711,7 +763,7 @@ mod tests {
             shape_pt(&mut shape_ti, "S1", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "S1", 2, 41.1, 29.1, 3),
             shape_pt(&mut shape_ti, "S1", 3, 41.2, 29.2, 4),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -721,12 +773,36 @@ mod tests {
 
         let result = build(&records, &map);
         let seg = result.derived.shape_geometry.shapes.get("S1").unwrap();
-        assert_eq!(seg.segment_distances_km.len(), 2);
+        assert_eq!(seg.jumps.iter().map(|j| j.0).collect::<Vec<_>>(), vec![0, 1]);
         assert!(seg.total_length_km > 0.0);
         assert!(
             result.notices.is_empty(),
             "Temiz shape'te notice üretilmemeli"
         );
+    }
+
+    #[test]
+    fn jump_floor_keeps_only_longer_segments_with_their_index() {
+        let mut shape_ti = ShapeInternTable::new();
+        let mut records = empty_records();
+        let mut map = empty_map();
+        // Segment 0 is ~14 m, segment 1 is ~14 km.
+        records.shapes = vec![
+            shape_pt(&mut shape_ti, "S1", 1, 41.0, 29.0, 2),
+            shape_pt(&mut shape_ti, "S1", 2, 41.0001, 29.0001, 3),
+            shape_pt(&mut shape_ti, "S1", 3, 41.1, 29.1, 4),
+        ].into();
+        records.shape_interns = shape_ti.clone();
+        map.shape_points.insert("S1".into(), vec![0, 1, 2]);
+
+        let full = build(&records, &map);
+        let floored = build_with_files_jump_floor(&records, &map, &FileAvailability::complete(), 1.0);
+        let full = full.derived.shape_geometry.shapes.get("S1").unwrap();
+        let seg = floored.derived.shape_geometry.shapes.get("S1").unwrap();
+        assert_eq!(full.jumps.len(), 2);
+        assert_eq!(seg.jumps, vec![full.jumps[1]]);
+        assert_eq!(seg.jumps[0].0, 1, "index counts the dropped short segment");
+        assert_eq!(seg.total_length_km, full.total_length_km);
     }
 
     #[test]
@@ -737,7 +813,7 @@ mod tests {
         records.shapes = vec![
             shape_pt(&mut shape_ti, "USED", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "ORPHAN", 1, 41.1, 29.1, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (trip, trip_ti) = trip_with_shape("T1", "USED");
         records.trips = vec![trip];
@@ -791,7 +867,7 @@ mod tests {
         records.shapes = vec![
             shape_pt(&mut shape_ti, "S1", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "S1", 2, 41.1, 29.1, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (trip, trip_ti) = trip_with_shape("T1", "S1");
         records.trips = vec![trip];
@@ -816,7 +892,7 @@ mod tests {
         records.shapes = vec![
             shape_pt_d(&mut shape_ti, "S1", 2, 41.1, 29.1, 20.0, 2),
             shape_pt_d(&mut shape_ti, "S1", 1, 41.0, 29.0, 10.0, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -839,7 +915,7 @@ mod tests {
         records.shapes = vec![
             shape_pt_d(&mut shape_ti, "S1", 1, 41.0, 29.0, 10.0, 2),
             shape_pt_d(&mut shape_ti, "S1", 2, 41.1, 29.1, 5.0, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -862,7 +938,7 @@ mod tests {
         records.shapes = vec![
             shape_pt_d(&mut shape_ti, "S1", 1, 41.0, 29.0, d1, 2),
             shape_pt_d(&mut shape_ti, "S1", 2, 41.1, 29.1, d2, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -913,7 +989,7 @@ mod tests {
         records.shapes = vec![
             shape_pt(&mut shape_ti, "S1", 1, 40.0, 28.0, 2),
             shape_pt(&mut shape_ti, "S1", 2, 42.0, 30.0, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -940,7 +1016,7 @@ mod tests {
             shape_pt(&mut shape_ti, "S1", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "S1", 2, 41.0, 29.0, 3), // identical coordinate
             shape_pt(&mut shape_ti, "S1", 3, 41.1, 29.1, 4),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -966,7 +1042,7 @@ mod tests {
             shape_pt(&mut shape_ti, "S1", 3, 41.0, 29.0, 3), // dup 2
             shape_pt(&mut shape_ti, "S1", 4, 41.0, 29.0, 4), // dup 3
             shape_pt(&mut shape_ti, "S1", 5, 41.1, 29.1, 5),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];
@@ -1001,7 +1077,7 @@ mod tests {
             shapes.push(shape_pt(&mut shape_ti, &sid, 2, 41.0, 29.0, 2));
             map.shape_points.insert(sid, vec![base, base + 1]);
         }
-        records.shapes = shapes;
+        records.shapes = shapes.into();
         records.shape_interns = shape_ti.clone();
 
         let result = build(&records, &map);
@@ -1033,7 +1109,7 @@ mod tests {
         records.shapes = vec![
             shape_pt(&mut shape_ti, "ORPHAN", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "ORPHAN", 2, 41.1, 29.1, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         // trips: no reference to the shape
         map.shape_points.insert("ORPHAN".into(), vec![0, 1]);
@@ -1050,7 +1126,7 @@ mod tests {
         records.shapes = vec![
             shape_pt(&mut shape_ti, "S1", 1, 41.0, 29.0, 2),
             shape_pt(&mut shape_ti, "S1", 2, 41.1, 29.1, 3),
-        ];
+        ].into();
         records.shape_interns = shape_ti.clone();
         let (t1, ti1) = trip_with_shape("T1", "S1");
         records.trips = vec![t1];

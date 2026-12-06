@@ -5,6 +5,7 @@ use gtfs_core::{EntityType, Notice};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
+use crate::k2::common::RowMap;
 use crate::k2::{detect_gtfs_jp, EntityRecords, StopTimesIndex, GTFS_JP_FILES};
 use crate::k3_entity_graph::EntityMap;
 use crate::recovery::FileAvailability;
@@ -87,8 +88,8 @@ pub fn check_with_files_and_whitespace_roots(
                         Some("trip_id"),
                         Some(trip_id.to_string()),
                         None,
-                        format!("'{}' sefer kodu trips.txt'te tanımlı değil.", trip_id),
-                        "Geçerli bir trip_id kullanın.",
+                        format!("Trip code '{}' is not defined in trips.txt.", trip_id),
+                        "Use a valid trip_id.",
                     );
                     finding.details = Some(stm001_details(idx, trip_id).into());
                     notices.push(finding);
@@ -123,8 +124,8 @@ pub fn check_with_files_and_whitespace_roots(
                         Some("stop_id"),
                         Some(stop_id.to_string()),
                         None,
-                        format!("'{}' durağı stops.txt'te tanımlı değil.", stop_id),
-                        "Geçerli bir stop_id kullanın.",
+                        format!("Stop '{}' is not defined in stops.txt.", stop_id),
+                        "Use a valid stop_id.",
                     );
                     finding.details = trip_contexts
                         .get(stop_id.as_str())
@@ -147,7 +148,10 @@ pub fn check_with_files_and_whitespace_roots(
         // idx.rows is populated in both tests and production; rows without flex are cheap to skip.
         let mut xfl024_seen: HashSet<&str> = HashSet::new();
         let mut xfl025_seen: HashSet<&str> = HashSet::new();
-        for st in &idx.rows {
+        // Planner context: (row index, notice index) of each XFL_024/025 finding, resolved to its trip
+        // after the loop in one pass over the trip ranges.
+        let mut xfl_rows: Vec<(u32, usize)> = Vec::new();
+        for (row_i, st) in idx.rows.iter().enumerate() {
             let Some(flex) = idx.flex_of(st) else {
                 continue;
             };
@@ -162,9 +166,10 @@ pub fn check_with_files_and_whitespace_roots(
                             Some(lg.to_string()), Some(lg.to_string()),
                             "stop_times.txt", Some(st.line as u64), Some("location_group_id"),
                             Some(lg.to_string()), None,
-                            format!("'{}' konum grubu location_groups.txt'te tanimli degil.", lg),
-                            "Gecerli bir location_group_id kullanin veya grubu location_groups.txt'te tanimlayin.",
+                            format!("Location group '{}' is not defined in location_groups.txt.", lg),
+                            "Use a valid location_group_id or define the group in location_groups.txt.",
                         ));
+                        xfl_rows.push((row_i as u32, notices.len() - 1));
                     }
                 }
             } else {
@@ -182,15 +187,17 @@ pub fn check_with_files_and_whitespace_roots(
                             Some(loc.to_string()), Some(loc.to_string()),
                             "stop_times.txt", Some(st.line as u64), Some("location_id"),
                             Some(loc.to_string()), None,
-                            format!("'{}' konum locations.geojson'da tanimli degil.", loc),
-                            "Gecerli bir location_id kullanin veya konumu locations.geojson'a ekleyin.",
+                            format!("Location '{}' is not defined in locations.geojson.", loc),
+                            "Use a valid location_id or add the location to locations.geojson.",
                         ));
+                        xfl_rows.push((row_i as u32, notices.len() - 1));
                     }
                 }
             } else {
                 skipped_checks.push("K4::stop_times::geojson_location_cross_reference".to_string());
             }
         }
+        attach_trip_context(idx, xfl_rows, &mut notices);
 
         // Temporary &str-view collections from the index (without changing function signatures).
         let used_stop_ids: HashSet<&str> = idx.stop_id_set.iter().map(|s| s.as_str()).collect();
@@ -334,7 +341,14 @@ pub fn check_with_files_and_whitespace_roots(
         "K4::fare_rules",
         availability.all(&["fare_rules.txt", "stops.txt"]),
         {
-            check_fare_rules(records, map, &mut notices, &mut ctr);
+            check_fare_rules(
+                records,
+                map,
+                &mut notices,
+                &mut ctr,
+                whitespace_root_files.is_some_and(|files| files.contains("fare_rules.txt")),
+                &mut whitespace_suppressions,
+            );
         }
     );
     gate!(
@@ -404,14 +418,6 @@ pub fn check_with_files_and_whitespace_roots(
             );
         }
     );
-    gate!(
-        "K4::stm_shape_dist",
-        availability.all(&["stop_times.txt", "shapes.txt"]),
-        {
-            check_stm_shape_dist(records, &mut notices, &mut ctr);
-        }
-    );
-
     // XFL_027-030: cemv_support ↔ Fares v2 contactless media consistency (feed-level).
     {
         let _t = Timer::start("K4::cemv_fares");
@@ -457,18 +463,18 @@ pub fn check_with_files_and_whitespace_roots(
             };
             if has_agency_cemv1 && has_fares_v2 && !has_type3 {
                 feed_cemv("XFL_028",
-                    "agency_cemv_support=1 var ve Fares v2 kullaniliyor ama hic contactless fare media (fare_media_type=3) yok.".to_string(),
-                    "Detayli ucret icin fare_media.txt'te fare_media_type=3 olan bir medya tanimlayin.");
+                    "agency cemv_support=1 but Fares v2 has no contactless fare media.".to_string(),
+                    "Define a fare_media_type=3 media in fare_media.txt and link it to fare products.");
             }
             if has_route_cemv1 && has_fares_v2 && !has_type3 {
                 feed_cemv("XFL_029",
-                    "route_cemv_support=1 var ve Fares v2 kullaniliyor ama hic contactless fare media (fare_media_type=3) yok.".to_string(),
-                    "Detayli ucret icin fare_media.txt'te fare_media_type=3 olan bir medya tanimlayin.");
+                    "route cemv_support=1 but Fares v2 has no contactless fare media.".to_string(),
+                    "Define a fare_media_type=3 media in fare_media.txt and link it to fare products.");
             }
             if has_type3 && !has_any_cemv1 {
                 feed_cemv("XFL_030",
-                    "Contactless fare media (fare_media_type=3) tanimli ama hicbir agency/route'da cemv_support=1 yok.".to_string(),
-                    "Uygulama uyumlulugu icin agency veya route duzeyinde cemv_support=1 belirtmeyi degerlendirin.");
+                    "Contactless fare media defined but no cemv_support=1 anywhere.".to_string(),
+                    "Consider setting cemv_support=1 at agency or route level.");
             }
         }
 
@@ -562,8 +568,8 @@ pub fn check_with_files_and_whitespace_roots(
                         &mut ctr, "XFL_027", EntityType::Route,
                         Some(r.route_id.clone()), Some(r.route_id.clone()),
                         "routes.txt", None, Some("cemv_support"), None, None,
-                        format!("'{}' route'unda cEMV bayragi ile Fares v2 bilgisi farkli; GTFS precedence geregi Fares v2 bilgisi gecerlidir.", r.route_id),
-                        "Bu yalnizca bilgilendirmedir; Fares v2 bilgisi gecerlidir ve feed'in cEMV bayragini gecersiz kilar.",
+                        format!("On route '{}' the cEMV flag and the Fares v2 information differ; by GTFS precedence the Fares v2 information applies.", r.route_id),
+                        "This is informational only: Fares v2 takes precedence over the cEMV flag.",
                     ));
                 }
             }
@@ -574,6 +580,27 @@ pub fn check_with_files_and_whitespace_roots(
         notices,
         skipped_checks,
         whitespace_suppressions,
+    }
+}
+
+/// Planner context for findings anchored on a stop time row (XFL_024/025, BKR_017/018): the trip
+/// and stop sequence of each `(row index, notice index)` pair, resolved in one pass over the trip
+/// ranges. Only `details` keys are added.
+fn attach_trip_context(idx: &StopTimesIndex, mut rows: Vec<(u32, usize)>, notices: &mut [Notice]) {
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_unstable();
+    for (trip, &(start, end)) in &idx.trip_ranges {
+        let from = rows.partition_point(|&(row, _)| row < start);
+        for &(row, at) in rows[from..].iter().take_while(|&&(row, _)| row < end) {
+            let d = notices[at].details.get_or_insert_with(Default::default);
+            d.insert("trip_id".to_string(), trip.to_string());
+            d.insert(
+                "stop_sequence".to_string(),
+                idx.rows[row as usize].sequence.to_string(),
+            );
+        }
     }
 }
 
@@ -773,7 +800,7 @@ fn append_jpn022_missing_records(notices: &mut Vec<Notice>, pending: Vec<Notice>
                 details.insert("example_record_ids".to_string(), entity_id.to_string());
             }
             finding.message =
-                format!("GTFS-JP v4'te {file} içindeki {field} alanı 1 kayıtta eksik veya boş.");
+                format!("GTFS-JP v4: the {field} field in {file} is missing or empty on 1 record.");
             notices.push(finding);
             continue;
         }
@@ -793,10 +820,10 @@ fn append_jpn022_missing_records(notices: &mut Vec<Notice>, pending: Vec<Notice>
         summary.observed_value = Some(affected.to_string());
         summary.expected_value = None;
         summary.message = format!(
-            "GTFS-JP v4'te {file} içindeki {field} alanı {affected} kayıtta eksik veya boş."
+            "GTFS-JP v4: the {field} field in {file} is missing or empty on {affected} records."
         );
         summary.remediation =
-            format!("{file} içindeki ilgili zorunlu alanı tüm kayıtlar için doldurun.").into();
+            format!("Fill in the required field in {file} for every record.").into();
         let mut details = std::collections::BTreeMap::new();
         details.insert("affected_records".to_string(), affected.to_string());
         if !examples.is_empty() {
@@ -809,8 +836,8 @@ fn append_jpn022_missing_records(notices: &mut Vec<Notice>, pending: Vec<Notice>
 
 // ── Helper: raw row field ─────────────────────────────────────────────────────
 
-fn row_field<'a>(row: &'a HashMap<String, String>, key: &str) -> &'a str {
-    row.get(key).map(String::as_str).unwrap_or("").trim()
+fn row_field<'a>(row: &'a RowMap, key: &str) -> &'a str {
+    row.get(key).unwrap_or("").trim()
 }
 
 fn date_to_u32(t: (u32, u32, u32)) -> u32 {
@@ -844,10 +871,10 @@ fn check_agencies(
                             Some(alang.clone()),
                             Some(feed_lang.to_string()),
                             format!(
-                                "agency_lang '{}' feed_info.txt'deki feed_lang '{}' ile uyuşmuyor.",
+                                "agency_lang '{}' does not match feed_lang '{}' in feed_info.txt.",
                                 alang, feed_lang
                             ),
-                            "agency.txt'teki agency_lang değerini feed_info.feed_lang ile uyumlu hale getirin.",
+                            "Align the feed_lang value in feed_info.txt with the agency_lang value in agency.txt.",
                         ));
                     }
                 }
@@ -877,8 +904,8 @@ fn check_agencies(
                 ctr, "AGN_017", EntityType::Feed,
                 None, None, "agency.txt", None, Some("agency_lang"),
                 Some(langs.join(", ")), None,
-                format!("Feed'deki agency'ler farklı agency_lang değerleri taşıyor ({}) — diller arası tutarsızlık.", langs.join(", ")),
-                "Aynı feed'deki agency'lerin agency_lang değerlerini tutarlı hale getirin (çok dilli ağ ise yok sayılabilir).",
+                format!("The agencies in the feed carry different agency_lang values ({}) — inconsistent languages.", langs.join(", ")),
+                "Make agency_lang consistent across agencies (or ignore for a genuinely multilingual network).",
             ));
         }
     }
@@ -913,8 +940,8 @@ fn check_agencies(
             Some("agency_timezone"),
             Some(zones.join(", ")),
             None,
-            "Birden fazla işletici farklı timezone değeri kullanıyor.".to_string(),
-            "Tüm işleticilerde aynı IANA timezone'u kullanın.",
+            "Timezone inconsistency across agencies.".to_string(),
+            "Use the same IANA timezone for all agencies.",
         ));
     }
 
@@ -935,12 +962,12 @@ fn check_agencies(
             None,
             Some("agency_id"),
             Some(format!("{routes_without_agency} routes")),
-            Some("dolu".to_string()),
+            Some("non-empty".to_string()),
             format!(
-                "Feed'de {} işletici var; {routes_without_agency} hatta agency_id belirtilmemiş — hangi işleticinin çalıştırdığı belirlenemiyor.",
+                "The feed has {} agencies; {routes_without_agency} routes have no agency_id — it cannot be told which agency runs them.",
                 records.agencies.len()
             ),
-            "Birden fazla kuruluş olduğunda tüm hatların agency_id alanını doldurun.",
+            "When several agencies are defined, fill in agency_id on every route.",
         ));
     }
 
@@ -968,12 +995,12 @@ fn check_agencies(
             None,
             Some("agency_id"),
             Some(fares_without_agency.to_string()),
-            Some("dolu".to_string()),
+            Some("non-empty".to_string()),
             format!(
-                "Feed'de {} işletici var; {fares_without_agency} ücret kaydında agency_id belirtilmemiş — hangi işleticinin ücreti olduğu belirlenemiyor.",
+                "The feed has {} agencies; {fares_without_agency} fare records have no agency_id — it cannot be told whose fare they are.",
                 records.agencies.len()
             ),
-            "Birden fazla kuruluş olduğunda tüm fare_attributes kayıtlarının agency_id alanını doldurun.",
+            "When several agencies are defined, fill in agency_id on every fare_attributes record.",
         ));
     }
 }
@@ -1019,13 +1046,12 @@ fn check_stops(
         let parent = rec
             .row
             .get("parent_station")
-            .map(String::as_str)
             .unwrap_or("");
         let loc_type = rec.location_type;
 
         // STP_009: parent_station references a valid stop_id.
         if !parent.trim().is_empty() && !map.stops.contains_key(parent) {
-            notices.push(notice(
+            let mut n009 = notice(
                 ctr,
                 "STP_009",
                 EntityType::Stop,
@@ -1036,9 +1062,12 @@ fn check_stops(
                 Some("parent_station"),
                 Some(parent.to_string()),
                 None,
-                format!("parent_station '{parent}' stops.txt'te tanımlı değil."),
-                "Geçerli bir stop_id'yi parent_station olarak kullanın.",
-            ));
+                format!("parent_station '{parent}' is not defined in stops.txt."),
+                "Use a valid stop_id as parent_station.",
+            );
+            // Planner context: the nearest station within 1 km, a likely intended parent.
+            insert_nearest_station(&mut n009, nearest_station(records, rec));
+            notices.push(n009);
         } else if !parent.trim().is_empty() {
             // STP_010: parent_station must have location_type = 1 (station).
             // Exception: a location_type=4 (Boarding Area) parent must be a PLATFORM
@@ -1046,7 +1075,7 @@ fn check_stops(
             if let Some(&pidx) = map.stops.get(parent) {
                 let ptype = records.stops[pidx].location_type;
                 if ptype != Some(1) && loc_type != Some(4) {
-                    notices.push(notice(
+                    let mut n010 = notice(
                         ctr,
                         "STP_010",
                         EntityType::Stop,
@@ -1057,16 +1086,21 @@ fn check_stops(
                         Some("parent_station"),
                         ptype.map(|v| v.to_string()),
                         Some("1".to_string()),
-                        format!("'{parent}' istasyonunun location_type'ı 1 (station) olmalı."),
-                        "parent_station olarak yalnızca location_type=1 olan duraklarla referans verin.",
-                    ));
+                        format!("The location_type of station '{parent}' must be 1 (station)."),
+                        "Only reference stops with location_type=1 as parent_station.",
+                    );
+                    // Planner context: the stop it is attached to (its type is the observed value).
+                    n010.details
+                        .get_or_insert_with(Default::default)
+                        .insert("parent_station".to_string(), parent.to_string());
+                    notices.push(n010);
                 }
             }
         }
 
         // STP_011: parent_station is required for location_type 2, 3, and 4.
         if matches!(loc_type, Some(2) | Some(3) | Some(4)) && parent.trim().is_empty() {
-            notices.push(notice(
+            let mut n011 = notice(
                 ctr,
                 "STP_011",
                 EntityType::Stop,
@@ -1078,16 +1112,23 @@ fn check_stops(
                 None,
                 Some("must be set".to_string()),
                 format!(
-                    "location_type={} olan durak için parent_station zorunludur.",
+                    "parent_station is required for a stop with location_type={}.",
                     loc_type.unwrap()
                 ),
-                "Bu durak tipine bir istasyon (location_type=1) parent_station olarak atayın.",
-            ));
+                "Assign a station (location_type=1) as parent_station for this stop type.",
+            );
+            // Planner context: the record's type and the nearest station within 1 km.
+            n011.details.get_or_insert_with(Default::default).insert(
+                "location_type".to_string(),
+                loc_type.unwrap_or(0).to_string(),
+            );
+            insert_nearest_station(&mut n011, nearest_station(records, rec));
+            notices.push(n011);
         }
 
         // STP_036: location_type=1 (station) must not have parent_station.
         if loc_type == Some(1) && !parent.trim().is_empty() {
-            notices.push(notice(
+            let mut n036 = notice(
                 ctr,
                 "STP_036",
                 EntityType::Stop,
@@ -1098,14 +1139,19 @@ fn check_stops(
                 Some("parent_station"),
                 Some(parent.to_string()),
                 Some("must be empty".to_string()),
-                format!("İstasyon '{}' (location_type=1) parent_station='{}' içeriyor; istasyonlar üst varlık olarak parent_station içermemelidir.", rec.stop_id, parent),
-                "İstasyondan parent_station alanını kaldırın; sadece location_type 2/3/4 için parent_station gerekir.",
-            ));
+                format!("Station '{}' (location_type=1) has parent_station='{}'; stations must not have a parent_station as the parent entity.", rec.stop_id, parent),
+                "Remove parent_station from the station record; only entrances, generic nodes and boarding areas may have a parent_station.",
+            );
+            // Planner context: the record the station is attached to.
+            n036.details
+                .get_or_insert_with(Default::default)
+                .insert("parent_station".to_string(), parent.to_string());
+            notices.push(n036);
         }
 
         // STP_012: stops used in stop_times must have location_type = 0 or empty.
         if used_in_stm.contains(rec.stop_id.as_str()) && !matches!(loc_type, None | Some(0)) {
-            notices.push(notice(
+            let mut n012 = notice(
                 ctr,
                 "STP_012",
                 EntityType::Stop,
@@ -1117,12 +1163,32 @@ fn check_stops(
                 loc_type.map(|v| v.to_string()),
                 Some("0 or empty".to_string()),
                 format!(
-                    "stop_id '{}' stop_times'ta kullanılıyor ama location_type={} (sadece 0 veya boş olmalı).",
+                    "stop_id '{}' is used in stop_times but has location_type={} (it must be 0 or empty).",
                     rec.stop_id,
                     loc_type.unwrap_or(0)
                 ),
-                "stop_times'ta yalnızca location_type=0 (veya boş) olan durakları kullanın.",
-            ));
+                "Use only location_type=0 (or empty) stops in stop_times.",
+            );
+            // Planner context: the platforms (stops) inside this station trips could call at.
+            let mut platforms: Vec<&str> = records
+                .stops
+                .iter()
+                .filter(|s| {
+                    matches!(s.location_type, None | Some(0))
+                        && s.row.get("parent_station")
+                            == Some(rec.stop_id.as_str())
+                })
+                .map(|s| s.stop_id.as_str())
+                .collect();
+            platforms.sort_unstable();
+            let platform_count = platforms.len();
+            platforms.truncate(STP_CONTEXT_LIST);
+            if !platforms.is_empty() {
+                let d = n012.details.get_or_insert_with(Default::default);
+                d.insert("platforms".to_string(), platforms.join(","));
+                d.insert("platform_count".to_string(), platform_count.to_string());
+            }
+            notices.push(n012);
         }
 
         // STP_021: a boarding area (location_type=4) must have a platform parent (location_type=0).
@@ -1132,7 +1198,7 @@ fn check_stops(
             if let Some(&pidx) = map.stops.get(parent) {
                 let ptype = records.stops[pidx].location_type;
                 if !matches!(ptype, None | Some(0)) {
-                    notices.push(notice(
+                    let mut n021 = notice(
                         ctr,
                         "STP_021",
                         EntityType::Stop,
@@ -1144,11 +1210,19 @@ fn check_stops(
                         Some(format!("{parent} (location_type={:?})", ptype)),
                         Some("location_type=0".to_string()),
                         format!(
-                            "Boarding area '{}' için parent_station '{}' platform (location_type=0) olmalı.",
+                            "For boarding area '{}', parent_station '{}' must be a platform (location_type=0).",
                             rec.stop_id, parent
                         ),
-                        "Boarding area'nın parent_station'ını location_type=0 olan bir platform olarak ayarlayın.",
-                    ));
+                        "Set the boarding area's parent_station to a platform with location_type=0.",
+                    );
+                    // Planner context: the record it is attached to and that record's type.
+                    let d = n021.details.get_or_insert_with(Default::default);
+                    d.insert("parent_station".to_string(), parent.to_string());
+                    d.insert(
+                        "parent_location_type".to_string(),
+                        ptype.unwrap_or(0).to_string(),
+                    );
+                    notices.push(n021);
                 }
             }
         }
@@ -1156,7 +1230,7 @@ fn check_stops(
         // STP_015: level_id not found.
         if let Some(ref lid) = rec.level_id {
             if !map.levels.contains_key(lid.as_str()) {
-                notices.push(notice(
+                let mut n015 = notice(
                     ctr,
                     "STP_015",
                     EntityType::Stop,
@@ -1168,11 +1242,28 @@ fn check_stops(
                     Some(lid.clone()),
                     None,
                     format!(
-                        "'{}' durağının level_id '{lid}' levels.txt'te tanımlı değil.",
+                        "The level_id '{lid}' of stop '{}' is not defined in levels.txt.",
                         rec.stop_id
                     ),
-                    "Geçerli bir level_id kullanın veya levels.txt'e bu katmanı ekleyin.",
-                ));
+                    "Use a valid level_id or add the level to levels.txt.",
+                );
+                // Planner context: the levels the feed does define (code and name).
+                let mut levels: Vec<String> = records
+                    .levels
+                    .iter()
+                    .map(
+                        |l| match l.level_name.as_deref().filter(|v| !v.trim().is_empty()) {
+                            Some(name) => format!("{}={name}", l.level_id),
+                            None => l.level_id.clone(),
+                        },
+                    )
+                    .collect();
+                levels.sort_unstable();
+                levels.truncate(STP_CONTEXT_LIST);
+                n015.details
+                    .get_or_insert_with(Default::default)
+                    .insert("known_levels".to_string(), levels.join("|"));
+                notices.push(n015);
             }
         }
 
@@ -1192,8 +1283,8 @@ fn check_stops(
                 Some("stop_access"),
                 Some(stop_access_raw.to_string()),
                 Some("0 or 1".to_string()),
-                format!("stop_access '{stop_access_raw}' geçersiz enum değeri."),
-                "stop_access için 0 veya 1 kullanın.",
+                format!("stop_access '{stop_access_raw}' is an invalid enum value."),
+                "Use 0 or 1 for stop_access.",
             ));
         }
 
@@ -1208,9 +1299,9 @@ fn check_stops(
                 let why = if bad_type {
                     format!("location_type={}", loc_type.unwrap_or(0))
                 } else {
-                    "parent_station boş".to_string()
+                    "parent_station is empty".to_string()
                 };
-                notices.push(notice(
+                let mut n043 = notice(
                     ctr,
                     "STP_043",
                     EntityType::Stop,
@@ -1220,10 +1311,20 @@ fn check_stops(
                     Some(rec.line),
                     Some("stop_access"),
                     Some(stop_access_raw.to_string()),
-                    Some("(boş)".to_string()),
-                    format!("stop_access yalnız üst istasyonu olan platformlarda kullanılabilir ({why})."),
-                    "stop_access alanını yalnız parent_station'ı olan platformlarda (location_type 0/boş) doldurun.",
-                ));
+                    Some("(empty)".to_string()),
+                    format!("stop_access can only be used on platforms with a parent station ({why})."),
+                    "Fill in stop_access only on platforms that have a parent_station.",
+                );
+                // Planner context: why the field is out of place — the record's type, its station.
+                let d = n043.details.get_or_insert_with(Default::default);
+                d.insert(
+                    "location_type".to_string(),
+                    loc_type.unwrap_or(0).to_string(),
+                );
+                if !no_parent {
+                    d.insert("parent_station".to_string(), parent.to_string());
+                }
+                notices.push(n043);
             }
         }
 
@@ -1244,10 +1345,10 @@ fn check_stops(
                 None,
                 None,
                 format!(
-                    "'{}' platformu pathway ağına bağlı ama parent_station tanımlı değil.",
+                    "Platform '{}' is linked to the pathway network but has no parent_station.",
                     rec.stop_id
                 ),
-                "Bu platforma bir istasyon (location_type=1) parent_station olarak atayın.",
+                "Assign a station (location_type=1) as parent_station for this pathway-connected platform.",
             ));
         }
     }
@@ -1270,7 +1371,7 @@ fn check_routes(
         let eid = Some(rec.route_id.clone());
         if let Some(ref aid) = rec.agency_id {
             if !map.agencies.contains_key(aid.as_str()) {
-                notices.push(notice(
+                let mut n002 = notice(
                     ctr,
                     "RTS_002",
                     EntityType::Route,
@@ -1281,9 +1382,21 @@ fn check_routes(
                     Some("agency_id"),
                     Some(aid.clone()),
                     None,
-                    format!("'{}' işletici kodu agency.txt'te tanımlı değil.", aid),
-                    "Geçerli bir agency_id kullanın.",
-                ));
+                    format!("Agency code '{}' is not defined in agency.txt.", aid),
+                    "Use a valid agency_id.",
+                );
+                // Planner context: the agencies the feed does define (code and name).
+                let mut known: Vec<String> = records
+                    .agencies
+                    .iter()
+                    .map(|a| format!("{}={}", a.agency_id.as_deref().unwrap_or(""), a.agency_name))
+                    .collect();
+                known.sort_unstable();
+                known.truncate(STP_CONTEXT_LIST);
+                n002.details
+                    .get_or_insert_with(Default::default)
+                    .insert("known_agencies".to_string(), known.join("|"));
+                notices.push(n002);
             }
         }
     }
@@ -1295,12 +1408,28 @@ fn check_routes(
         .iter()
         .map(|t| ti_rts012.route_id(t))
         .collect();
+    // RTS_012 planner context: route number → routes with trips carrying it (first few, sorted).
+    let mut used_by_short_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for rec in &records.routes {
+        if let Some(short) = rec.route_short_name.as_deref().filter(|s| !s.is_empty()) {
+            if used_routes.contains(rec.route_id.as_str()) {
+                used_by_short_name
+                    .entry(short)
+                    .or_default()
+                    .push(rec.route_id.as_str());
+            }
+        }
+    }
+    for list in used_by_short_name.values_mut() {
+        list.sort_unstable();
+        list.truncate(STP_CONTEXT_LIST);
+    }
     for rec in &records.routes {
         if rec.route_id.is_empty() {
             continue;
         }
         if !used_routes.contains(rec.route_id.as_str()) {
-            notices.push(notice(
+            let mut n012 = notice(
                 ctr,
                 "RTS_012",
                 EntityType::Route,
@@ -1317,10 +1446,23 @@ fn check_routes(
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .unwrap_or(rec.route_id.as_str());
-                    format!("'{}' kodlu hattın hiçbir seferi bulunmamaktadır.", label)
+                    format!("Route with code '{}' has no trips.", label)
                 },
-                "Kullanılmayan rotayı silin veya bu rotaya bir sefer ekleyin.",
-            ));
+                "Remove the unused route or assign it a trip.",
+            );
+            // Planner context: routes with the same number that do have trips — often the
+            // record the trips use instead of this one.
+            if let Some(same) = rec
+                .route_short_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| used_by_short_name.get(s))
+            {
+                n012.details
+                    .get_or_insert_with(Default::default)
+                    .insert("same_name_routes".to_string(), same.join(","));
+            }
+            notices.push(n012);
         }
     }
 
@@ -1358,7 +1500,7 @@ fn check_routes(
                 None
             };
             if let Some((field, value)) = bad {
-                notices.push(notice(
+                let mut n028 = notice(
                     ctr,
                     "RTS_028",
                     EntityType::Route,
@@ -1370,11 +1512,16 @@ fn check_routes(
                     Some(value.to_string()),
                     Some("1 or empty".to_string()),
                     format!(
-                        "'{}' hattının '{}' seferinde Flex penceresi tanımlı — {field}={value} yasaktır.",
+                        "Route '{}' trip '{}' has a Flex window — {field}={value} is forbidden.",
                         rec.route_id, sample_trip
                     ),
-                    "Flex (talep-üzerine) pencereli rotalarda continuous_pickup/continuous_drop_off alanını 1 yapın veya boş bırakın.",
-                ));
+                    "Set continuous_pickup/continuous_drop_off to 1 or leave them empty on routes whose trips use Flex windows.",
+                );
+                // Planner context: the on-demand trip found on the route.
+                n028.details
+                    .get_or_insert_with(Default::default)
+                    .insert("flex_trip_id".to_string(), sample_trip.to_string());
+                notices.push(n028);
             }
         }
     }
@@ -1409,7 +1556,8 @@ fn check_booking_rules(
             .collect();
         let mut seen_pickup: HashSet<&str> = HashSet::new();
         let mut seen_drop_off: HashSet<&str> = HashSet::new();
-        for st in &idx.rows {
+        let mut bkr_rows: Vec<(u32, usize)> = Vec::new();
+        for (row_i, st) in idx.rows.iter().enumerate() {
             let Some(flex) = idx.flex_of(st) else {
                 continue;
             };
@@ -1444,11 +1592,13 @@ fn check_booking_rules(
                     Some(field),
                     Some(br.to_string()),
                     None,
-                    format!("'{br}' rezervasyon kuralı booking_rules.txt'te tanımlı değil."),
-                    "Geçerli bir booking_rule_id kullanın ya da kuralı booking_rules.txt'e ekleyin.",
+                    format!("Booking rule '{br}' is not defined in booking_rules.txt."),
+                    "Reference an existing booking_rule_id or add the rule to booking_rules.txt.",
                 ));
+                bkr_rows.push((row_i as u32, notices.len() - 1));
             }
         }
+        attach_trip_context(idx, bkr_rows, notices);
     }
 
     for rec in &records.booking_rules {
@@ -1477,9 +1627,15 @@ fn check_booking_rules(
             Some("prior_notice_service_id"),
             Some(svc.to_string()),
             None,
-            format!("service_id '{svc}' calendar veya calendar_dates'te tanımlı değil."),
-            "Geçerli bir service_id kullanın ya da prior_notice_service_id alanını boş bırakın.",
+            format!("service_id '{svc}' is not defined in calendar or calendar_dates."),
+            "Reference an existing service_id or leave prior_notice_service_id empty.",
         ));
+        let at = notices.len() - 1;
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::booking_rules::BOOKING_RULE_FIELDS,
+            &mut notices[at..],
+        );
     }
 }
 
@@ -1522,8 +1678,8 @@ fn check_trips(
                 Some("route_id"),
                 Some(rec_route_id.to_string()),
                 None,
-                format!("'{}' hattı routes.txt'te tanımlı değil.", rec_route_id),
-                "Geçerli bir route_id kullanın.",
+                format!("Route '{}' is not defined in routes.txt.", rec_route_id),
+                "Use a valid route_id.",
             ));
         }
 
@@ -1541,10 +1697,10 @@ fn check_trips(
                 Some(rec_service_id.to_string()),
                 None,
                 format!(
-                    "service_id '{}' calendar veya calendar_dates'te tanımlı değil.",
+                    "service_id '{}' is not defined in calendar or calendar_dates.",
                     rec_service_id
                 ),
-                "Geçerli bir service_id kullanın.",
+                "Use a valid service_id.",
             ));
         }
 
@@ -1606,10 +1762,10 @@ fn check_trips(
                     None,
                     None,
                     format!(
-                        "trip_id '{}' için continuous_pickup/drop_off aktif — shape_id zorunludur.",
+                        "trip_id '{}' has active continuous_pickup/drop_off — shape_id is required.",
                         rec.trip_id
                     ),
-                    "Bu sefer için shapes.txt'e güzergah verisi ekleyip trips.txt'te shape_id'yi doldurun.",
+                    "Add shape geometry to shapes.txt and fill in shape_id in trips.txt.",
                 ));
             }
         }
@@ -1621,11 +1777,11 @@ fn check_trips(
     for (sid, (trips, first_trip, first_line)) in dangling_shapes {
         let message = if trips == 1 {
             format!(
-                "'{sid}' güzergahı shapes.txt'te tanımlı değil; '{first_trip}' seferi bu güzergaha başvuruyor."
+                "Shape '{sid}' is not defined in shapes.txt; trip '{first_trip}' refers to it."
             )
         } else {
             format!(
-                "'{sid}' güzergahı shapes.txt'te tanımlı değil; {trips} sefer bu güzergaha başvuruyor (ör. '{first_trip}')."
+                "Shape '{sid}' is not defined in shapes.txt; {trips} trips refer to it (e.g. '{first_trip}')."
             )
         };
         let mut n = notice(
@@ -1640,7 +1796,7 @@ fn check_trips(
             Some(sid.to_string()),
             None,
             message,
-            "Geçerli bir shape_id kullanın veya alanı boş bırakın.",
+            "Use a valid shape_id or leave the field empty.",
         );
         let mut details: BTreeMap<String, String> = BTreeMap::new();
         details.insert("affected_trips".to_string(), trips.to_string());
@@ -1658,6 +1814,48 @@ fn check_trips(
 /// between neighboring stops and are suppressed (VBB Potsdam "Platz der Einheit" child stops,
 /// ~150 m). Above this distance, treat the pathway as a possible wrong stop_id reference and fire.
 const PTH014_WALK_MAX_M: f64 = 300.0;
+/// Cross-file transfer rules that share the TRF planner context (`add_transfer_context`).
+/// Kept here, away from the field-name literals, so the emit-identity scan keeps reading these
+/// rule IDs at their own emission sites.
+const XFL_TRANSFER_RULES: [&str; 2] = ["XFL_020", "XFL_021"];
+/// STP_009/011 planner context: a station this close is named as the likely intended parent.
+const STP009_STATION_KM: f64 = 1.0;
+/// STP_012/015 planner context sizes: a station's platforms named, the levels listed.
+const STP_CONTEXT_LIST: usize = 10;
+/// SHP_019 planner context: the trips without stop times named per shape.
+const SHP019_TRIPS: usize = 5;
+
+/// The nearest station (location_type 1) within `STP009_STATION_KM` of a stop: (km, stop_id).
+fn nearest_station<'a>(
+    records: &'a EntityRecords,
+    rec: &crate::k2::stops::StopRecord,
+) -> Option<(f64, &'a str)> {
+    let (lat, lon) = (rec.stop_lat?, rec.stop_lon?);
+    records
+        .stops
+        .iter()
+        .filter(|s| s.location_type == Some(1) && s.stop_id != rec.stop_id)
+        .filter_map(|s| {
+            let (slat, slon) = (s.stop_lat?, s.stop_lon?);
+            Some((
+                crate::k5_derived::haversine_km(lat, lon, slat, slon),
+                s.stop_id.as_str(),
+            ))
+        })
+        .filter(|(km, _)| *km <= STP009_STATION_KM)
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)))
+}
+
+fn insert_nearest_station(n: &mut Notice, nearest: Option<(f64, &str)>) {
+    if let Some((km, id)) = nearest {
+        let d = n.details.get_or_insert_with(Default::default);
+        d.insert("nearest_station_id".to_string(), id.to_string());
+        d.insert(
+            "nearest_station_m".to_string(),
+            format!("{:.0}", km * 1000.0),
+        );
+    }
+}
 
 /// PTH_014 walking-distance evidence (m). The guard asks "is the WALK short between the
 /// endpoints?", so the source order is (#187):
@@ -1772,10 +1970,10 @@ fn check_pathways(
                     Some(format!("from_station={fs}, to_station={ts}")),
                     Some("must be within the same station".to_string()),
                     format!(
-                        "pathway_id '{}' farklı istasyonlar arası bağlantı kuruyor (from_station='{fs}', to_station='{ts}').",
+                        "pathway_id '{}' links different stations (from_station='{fs}', to_station='{ts}').",
                         rec.pathway_id
                     ),
-                    "İki ucun da aynı parent station'a çözüldüğünü doğrulayın. İki istasyon arasındaki geçit bilinçliyse dış ucunu giriş/çıkış (location_type=2) olarak modelleyin.",
+                    "Check that both endpoints resolve to the same parent station. If the passage between two stations is intentional, model its outer end as an entrance (location_type=2).",
                 );
                 let mut d = std::collections::BTreeMap::new();
                 d.insert("from_station".to_string(), fs.to_string());
@@ -1824,10 +2022,10 @@ fn check_pathways(
                     Some("1".to_string()),
                     Some("≥2".to_string()),
                     format!(
-                        "stop_id '{}' (generic node, location_type=3) yalnızca 1 pathway'e bağlı — geçiş ağında çıkmaz.",
+                        "stop_id '{}' (generic node, location_type=3) is linked to only 1 pathway — a dead end in the network.",
                         stop.stop_id
                     ),
-                    "Generic node en az 2 pathway ile bağlanmalıdır (giriş ve çıkış).",
+                    "Ensure all generic nodes (location_type=3) are connected to at least two pathways.",
                 ));
             }
         }
@@ -1869,11 +2067,11 @@ fn check_pathways(
                         stop_rec.map(|s| s.line),
                         Some("level_id"),
                         None,
-                        Some("dolu".to_string()),
+                        Some("non-empty".to_string()),
                         format!(
-                            "stop_id '{stop_id}' bir asansör pathway'ine bağlı ancak level_id tanımlı değil."
+                            "stop_id '{stop_id}' is linked to an elevator pathway but has no level_id."
                         ),
-                        "stops.txt'de bu durağa level_id atayın ve levels.txt'de ilgili katı tanımlayın.",
+                        "Add a level_id to stops connected to elevator pathways.",
                     ));
                 }
             }
@@ -1902,7 +2100,13 @@ fn check_calendar(
                 .iter()
                 .filter(|rec| !rec.service_id.is_empty())
                 .count();
-            notices.push(notice(
+            // Planner context: the latest end date any calendar reaches.
+            let last_end = records
+                .calendars
+                .iter()
+                .filter_map(|r| r.end_date.map(date_to_u32))
+                .max();
+            let mut n = notice(
                 ctr,
                 "CAL_009",
                 EntityType::Feed,
@@ -1914,10 +2118,16 @@ fn check_calendar(
                 Some(expired_services.to_string()),
                 None,
                 format!(
-                    "Feed'deki tüm calendar.txt servislerinin end_date'i geçmişte kaldı ({expired_services} servis)."
+                    "The end_date of every calendar.txt service in the feed is in the past ({expired_services} services)."
                 ),
-                "Feed'in geçerlilik tarihlerini güncelleyin.",
-            ));
+                "Update the calendar end_date values so at least one service has future active dates.",
+            );
+            if let Some(last) = last_end {
+                n.details
+                    .get_or_insert_with(Default::default)
+                    .insert("last_end_date", last.to_string());
+            }
+            notices.push(n);
         }
     }
 
@@ -1941,10 +2151,10 @@ fn check_calendar(
                 Some(rec.service_id.clone()),
                 None,
                 format!(
-                    "'{}' takvimi hiçbir sefer tarafından kullanılmıyor.",
+                    "Calendar '{}' is not used by any trip.",
                     rec.service_id
                 ),
-                "Kullanılmayan servisi silin veya bir sefere atayın.",
+                "Remove the unused service or assign it to at least one trip.",
             ));
         }
     }
@@ -1976,10 +2186,10 @@ fn check_calendar(
                     None,
                     None,
                     format!(
-                        "'{}' takviminde haftanın tüm günleri pasif (0) ve calendar_dates.txt'te aktif gün (exception_type=1) de tanımlı değil; bu servis hiç çalışmaz.",
+                        "Calendar '{}' has every weekday inactive (0) and no active day (exception_type=1) in calendar_dates.txt; this service never runs.",
                         rec.service_id
                     ),
-                    "Haftalık günlerden en az birini 1 yapın ya da calendar_dates.txt'e bu servis için exception_type=1 kayıt ekleyin.",
+                    "Set at least one weekday to active (1) or add calendar_dates entries for this service.",
                 ));
             }
         }
@@ -2026,9 +2236,9 @@ fn check_calendar_dates(
                     Some(sid.to_string()),
                     None,
                     format!(
-                        "calendar.txt yok; service_id '{sid}' için exception_type=1 (aktif gün) kaydı bulunamadı.",
+                        "calendar.txt is missing; no exception_type=1 (active day) record was found for service_id '{sid}'.",
                     ),
-                    "calendar.txt'i ekleyin ya da her servis için en az bir exception_type=1 kaydı tanımlayın.",
+                    "Add at least one calendar_dates.txt row with exception_type=1 for this service, or add a calendar.txt entry with at least one active day.",
                 ));
             }
         }
@@ -2062,9 +2272,15 @@ fn check_frequencies(
                 Some("trip_id"),
                 Some(rec.trip_id.clone()),
                 None,
-                format!("'{}' sefer kodu trips.txt'te tanımlı değil.", rec.trip_id),
-                "Geçerli bir trip_id kullanın.",
+                format!("Trip code '{}' is not defined in trips.txt.", rec.trip_id),
+                "Use a valid trip_id.",
             ));
+            if let Some(finding) = notices.last_mut() {
+                crate::k2::frequencies::add_frequency_row_context(
+                    std::slice::from_mut(finding),
+                    &rec.row,
+                );
+            }
         }
 
         // TRP_017: a VALID frequency-based trip in trips.txt is missing from stop_times.
@@ -2072,7 +2288,7 @@ fn check_frequencies(
         if map.trips.contains_key(rec.trip_id.as_str())
             && !trips_in_stm.contains(rec.trip_id.as_str())
         {
-            notices.push(notice(
+            let mut n = notice(
                 ctr,
                 "TRP_017",
                 EntityType::Trip,
@@ -2084,16 +2300,67 @@ fn check_frequencies(
                 Some(rec.trip_id.clone()),
                 None,
                 format!(
-                    "'{}' frekans tabanlı seferin stop_times.txt'te durağı tanımlanmamış.",
+                    "The frequency-based trip '{}' has no stops in stop_times.txt.",
                     rec.trip_id
                 ),
-                "stop_times.txt'e bu sefer için durak saatlerini ekleyin.",
-            ));
+                "Add stop_times records for this frequency-based trip.",
+            );
+            // Planner context: the frequency window and headway as written.
+            let details = n.details.get_or_insert_with(Default::default);
+            let hm = |t: (u32, u32, u32)| format!("{:02}:{:02}", t.0, t.1);
+            if let Some(t) = rec.start_time {
+                details.insert("start_time", hm(t));
+            }
+            if let Some(t) = rec.end_time {
+                details.insert("end_time", hm(t));
+            }
+            if let Some(h) = rec.headway_secs {
+                details.insert("headway_secs", h.to_string());
+            }
+            notices.push(n);
         }
     }
 }
 
 // ── TRF_006-009, TRF_013-015: transfer cross-ref ──────────────────────────────
+
+/// Planner context on every transfer finding: the two stops (the engine had them only in its
+/// Turkish message), the trips/routes the row names, its type and time, and for a repeated row
+/// the first one. Only `details` keys are added; findings are unchanged.
+fn add_transfer_context(
+    findings: &mut [Notice],
+    rec: &crate::k2::transfers::TransferRecord,
+    first_line: Option<u64>,
+) {
+    // The XFL transfer rules get the same context; other groups' findings raised in this
+    // loop are left untouched.
+    for finding in findings.iter_mut().filter(|n| {
+        n.rule_id.starts_with("TRF_") || XFL_TRANSFER_RULES.contains(&n.rule_id.as_str())
+    }) {
+        let details = finding.details.get_or_insert_with(Default::default);
+        for (key, value) in [
+            ("from_stop_id", Some(rec.from_stop_id.as_str())),
+            ("to_stop_id", Some(rec.to_stop_id.as_str())),
+            ("from_trip_id", rec.from_trip_id.as_deref()),
+            ("to_trip_id", rec.to_trip_id.as_deref()),
+            ("from_route_id", rec.from_route_id.as_deref()),
+            ("to_route_id", rec.to_route_id.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                details.insert(key.to_string(), value.to_string());
+            }
+        }
+        if let Some(kind) = rec.transfer_type {
+            details.insert("transfer_type".to_string(), kind.to_string());
+        }
+        if let Some(seconds) = rec.min_transfer_time {
+            details.insert("min_transfer_time".to_string(), seconds.to_string());
+        }
+        if let Some(line) = first_line {
+            details.insert("first_line".to_string(), line.to_string());
+        }
+    }
+}
 
 fn check_transfers(
     records: &EntityRecords,
@@ -2107,6 +2374,7 @@ fn check_transfers(
 ) {
     let ti_trf = &records.trip_interns;
     for rec in &records.transfers {
+        let first_notice = notices.len();
         let ttype = rec.transfer_type;
 
         // Transfer-row identity: the same `from_stop_id|to_stop_id` key as TRF_004/TRF_011
@@ -2131,8 +2399,8 @@ fn check_transfers(
                     Some(field),
                     Some(stop_id.to_string()),
                     None,
-                    format!("{field} '{stop_id}' stops.txt'te tanımlı değil."),
-                    "Geçerli bir stop_id kullanın veya eksik durağı stops.txt'e ekleyin.",
+                    format!("{field} '{stop_id}' is not defined in stops.txt."),
+                    "Use a valid to_leg_group_id.",
                 ));
             }
         }
@@ -2145,12 +2413,18 @@ fn check_transfers(
                     ctr, "TRF_010", EntityType::Transfer,
                     None, Some(row_scope.clone()), "transfers.txt", Some(rec.line), Some("min_transfer_time"),
                     Some(format!("{mtt}s")), Some(format!("≤ {MAX_TRANSFER_SEC}s")),
-                    format!("'{}' → '{}' aktarmasının min_transfer_time değeri {}s ({:.0} dakika) çok uzun.",
+                    format!("The min_transfer_time of transfer '{}' → '{}' is {}s ({:.0} minutes), too long.",
                         rec.from_stop_id, rec.to_stop_id, mtt, mtt as f64 / 60.0),
-                    "min_transfer_time değerini gözden geçirin; gerçekçi bir aktarma süresi girin.",
+                    "Review min_transfer_time; enter a realistic transfer duration in seconds.",
                 ));
             }
-            if mtt > 0 {
+            // min_transfer_time = 0 says the transfer is instant. That holds for the same stop or a few
+            // metres; MobilityData 9.0 warns at any distance above 0, which hits producers writing 0
+            // for same-platform transfers (local corpus 12-03: 82k rows under 20 m). Beyond
+            // TRF020_ZERO_TIME_M (50 s at 2 m/s) a 0 cannot be a rounding: mdb-2898 writes 0 s
+            // for 428 m, mdb-771 for 143 m (local corpus: ~6.2k rows, 8 feeds).
+            const TRF020_ZERO_TIME_M: f64 = 100.0;
+            {
                 let pair = map
                     .stops
                     .get(rec.from_stop_id.as_str())
@@ -2171,13 +2445,32 @@ fn check_transfers(
                         let h = (dp / 2.0).sin().powi(2)
                             + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
                         let distance_m = 6_371_000.0 * 2.0 * h.sqrt().atan2((1.0 - h).sqrt());
-                        let speed = distance_m / mtt as f64;
+                        if mtt == 0 && distance_m > TRF020_ZERO_TIME_M {
+                            notices.push(notice(ctr, "TRF_020", EntityType::Transfer, None, None,
+                                "transfers.txt", Some(rec.line), Some("min_transfer_time"),
+                                Some(format!("{distance_m:.0} m in 0 s")), Some(format!("≤ {TRF020_ZERO_TIME_M:.0} m when min_transfer_time is 0")),
+                                format!("Transfer '{}' → '{}' allows 0s to walk {:.0}m.", rec.from_stop_id, rec.to_stop_id, distance_m),
+                                "Raise min_transfer_time, or check the transfer stops."));
+                            if let Some(finding) = notices.last_mut() {
+                                finding
+                                    .details
+                                    .get_or_insert_with(Default::default)
+                                    .insert("distance_m".to_string(), format!("{distance_m:.0}"));
+                            }
+                        }
+                        let speed = if mtt > 0 { distance_m / mtt as f64 } else { 0.0 };
                         if speed > 2.0 {
                             notices.push(notice(ctr, "TRF_020", EntityType::Transfer, None, None,
                                 "transfers.txt", Some(rec.line), Some("min_transfer_time"),
                                 Some(format!("{speed:.2} m/s")), Some("≤ 2.00 m/s".to_string()),
-                                format!("'{}' → '{}' aktarması {:.0}m mesafeyi {}s içinde yürümeyi gerektiriyor ({speed:.2} m/s).", rec.from_stop_id, rec.to_stop_id, distance_m, mtt),
-                                "min_transfer_time değerini artırın veya aktarma duraklarını doğrulayın."));
+                                format!("Transfer '{}' → '{}' needs walking {:.0}m in {}s ({speed:.2} m/s).", rec.from_stop_id, rec.to_stop_id, distance_m, mtt),
+                                "Raise min_transfer_time, or check the transfer stops."));
+                            if let Some(finding) = notices.last_mut() {
+                                finding
+                                    .details
+                                    .get_or_insert_with(Default::default)
+                                    .insert("distance_m".to_string(), format!("{distance_m:.0}"));
+                            }
                         }
                     }
                 }
@@ -2192,8 +2485,8 @@ fn check_transfers(
                     // We have the trip ID; leaving it empty would produce "the same trip ('')".
                     Some(fti.clone()), None, "transfers.txt", Some(rec.line), Some("from_trip_id"),
                     Some(fti.clone()), None,
-                    format!("from_trip_id ve to_trip_id aynı sefer ('{fti}'); aktarmanın bir anlamı yok."),
-                    "from_trip_id ve to_trip_id farklı seferler olmalıdır.",
+                    format!("from_trip_id and to_trip_id are the same trip ('{fti}'); the transfer has no meaning."),
+                    "from_trip_id and to_trip_id must reference different trips.",
                 ));
             }
         }
@@ -2212,8 +2505,8 @@ fn check_transfers(
                     Some("from_trip_id"),
                     Some(fti.clone()),
                     None,
-                    format!("from_trip_id '{fti}' trips.txt'te tanımlı değil."),
-                    "Geçerli bir trip_id kullanın.",
+                    format!("from_trip_id '{fti}' is not defined in trips.txt."),
+                    "Use a valid trip_id from trips.txt for from_trip_id.",
                 ));
             }
         }
@@ -2232,8 +2525,8 @@ fn check_transfers(
                     Some("to_trip_id"),
                     Some(tti.clone()),
                     None,
-                    format!("to_trip_id '{tti}' trips.txt'te tanımlı değil."),
-                    "Geçerli bir trip_id kullanın.",
+                    format!("to_trip_id '{tti}' is not defined in trips.txt."),
+                    "Use a valid trip_id from trips.txt for to_trip_id.",
                 ));
             }
         }
@@ -2252,8 +2545,8 @@ fn check_transfers(
                     Some("from_route_id"),
                     Some(fri.clone()),
                     None,
-                    format!("from_route_id '{fri}' routes.txt'te tanımlı değil."),
-                    "Geçerli bir route_id kullanın.",
+                    format!("from_route_id '{fri}' is not defined in routes.txt."),
+                    "Use a valid route_id from routes.txt for from_route_id.",
                 ));
             }
         }
@@ -2272,8 +2565,8 @@ fn check_transfers(
                     Some("to_route_id"),
                     Some(tri.clone()),
                     None,
-                    format!("to_route_id '{tri}' routes.txt'te tanımlı değil."),
-                    "Geçerli bir route_id kullanın.",
+                    format!("to_route_id '{tri}' is not defined in routes.txt."),
+                    "Use a valid route_id from routes.txt for to_route_id.",
                 ));
             }
         }
@@ -2294,10 +2587,10 @@ fn check_transfers(
                 None,
                 Some("both trip_id values are required for type 4/5".to_string()),
                 format!(
-                    "transfer_type={} için from_trip_id ve to_trip_id zorunludur.",
+                    "from_trip_id and to_trip_id are required for transfer_type={}.",
                     ttype.unwrap()
                 ),
-                "Linked-trip transfer için her iki trip_id alanını doldurun.",
+                "Fill in both from_trip_id and to_trip_id for linked-trip transfers.",
             ));
         }
 
@@ -2314,8 +2607,8 @@ fn check_transfers(
                             ctr, "TRF_014", EntityType::Transfer,
                             None, None, "transfers.txt", Some(rec.line), Some(field),
                             Some(tid.clone()), None,
-                            format!("{field} '{tid}' trips.txt'te mevcut ancak stop_times.txt'te hiç kaydı yok; in-seat aktarma gerçekleşemez."),
-                            "İlgili seferin stop_times.txt kayıtlarını ekleyin.",
+                            format!("{field} '{tid}' exists in trips.txt but has no record in stop_times.txt; an in-seat transfer cannot happen."),
+                            "Add stop_times records for the referenced trip.",
                         ));
                     }
                 }
@@ -2346,7 +2639,7 @@ fn check_transfers(
                             format!(
                                 "In-seat aktarma: from_trip_id '{fti}' route_type={fr}, to_trip_id '{tti}' route_type={tr} — uyumsuz."
                             ),
-                            "In-seat aktarma yapan seferler aynı route_type'a sahip olmalıdır.",
+                            "Ensure both trips in an in-seat transfer use the same route_type.",
                         ));
                     }
                 }
@@ -2363,10 +2656,10 @@ fn check_transfers(
                         Some(fri.clone()),
                         Some(ti_trf.route_id(&records.trips[tidx]).to_string()),
                         format!(
-                            "from_trip_id '{fti}' route_id '{}' ile ilişkili, ancak from_route_id '{fri}' belirtilmiş.",
+                            "from_trip_id '{fti}' belongs to route_id '{}', but from_route_id '{fri}' is given.",
                             ti_trf.route_id(&records.trips[tidx])
                         ),
-                        "from_route_id'yi ilgili seferin route_id'siyle eşleştirin.",
+                        "Match from_route_id to the route_id of the related trip.",
                     ));
                 }
             }
@@ -2380,10 +2673,10 @@ fn check_transfers(
                         Some(tri.clone()),
                         Some(ti_trf.route_id(&records.trips[tidx]).to_string()),
                         format!(
-                            "to_trip_id '{tti}' route_id '{}' ile ilişkili, ancak to_route_id '{tri}' belirtilmiş.",
+                            "to_trip_id '{tti}' belongs to route_id '{}', but to_route_id '{tri}' is given.",
                             ti_trf.route_id(&records.trips[tidx])
                         ),
-                        "to_route_id'yi ilgili seferin route_id'siyle eşleştirin.",
+                        "Match to_route_id to the route_id of the related trip.",
                     ));
                 }
             }
@@ -2406,8 +2699,8 @@ fn check_transfers(
                         ctr, "XFL_021", EntityType::Transfer,
                         None, None, "transfers.txt", Some(rec.line), Some("from_stop_id"),
                         Some(fsid.to_string()), None,
-                        format!("from_stop_id '{fsid}', from_trip_id '{fti}' seferinin stop_times kayıtlarında yer almıyor."),
-                        "from_stop_id'yi from_trip_id'nin gerçekten geçtiği bir durak ile değiştirin.",
+                        format!("from_stop_id '{fsid}' is not in the stop_times records of from_trip_id '{fti}'."),
+                        "Replace from_stop_id with a stop that from_trip_id actually serves.",
                     ));
                 }
             }
@@ -2428,8 +2721,8 @@ fn check_transfers(
                         ctr, "XFL_021", EntityType::Transfer,
                         None, None, "transfers.txt", Some(rec.line), Some("to_stop_id"),
                         Some(tsid.to_string()), None,
-                        format!("to_stop_id '{tsid}', to_trip_id '{tti}' seferinin stop_times kayıtlarında yer almıyor."),
-                        "to_stop_id'yi to_trip_id'nin gerçekten geçtiği bir durak ile değiştirin.",
+                        format!("to_stop_id '{tsid}' is not in the stop_times records of to_trip_id '{tti}'."),
+                        "Replace to_stop_id with a stop that to_trip_id actually serves.",
                     ));
                 }
             }
@@ -2459,10 +2752,10 @@ fn check_transfers(
                             None, None, "transfers.txt", Some(rec.line), Some(route_field),
                             Some(rid.clone()), Some(actual_route.to_string()),
                             format!(
-                                "{trip_field} '{tid}' seferinin gerçek hattı '{}', ancak {route_field} '{rid}' belirtilmiş.",
+                                "The actual route of {trip_field} '{tid}' is '{}', but {route_field} '{rid}' is given.",
                                 actual_route
                             ),
-                            "Aktarma kaydındaki route_id'yi ilgili seferin gerçek hat kodu ile güncelleyin.",
+                            "Correct the (from_trip_id/to_trip_id, route_id) pair so the route matches the referenced trip.",
                         ));
                     }
                 }
@@ -2491,9 +2784,9 @@ fn check_transfers(
                     None, None, "transfers.txt", Some(rec.line), Some(field),
                     Some(stop_id.to_string()), Some("location_type 0 or 1".to_string()),
                     format!(
-                        "{field} '{stop_id}' location_type={lt}; aktarma yalnızca durak (0) veya istasyon (1) referansı alabilir.",
+                        "{field} '{stop_id}' has location_type={lt}; a transfer can only refer to a stop (0) or a station (1).",
                     ),
-                    "transfers.txt'te giriş/çıkış, ara düğüm veya biniş alanı yerine durak ya da istasyon referansı kullanın.",
+                    "Reference a stop or a station in transfers.txt instead of an entrance, generic node or boarding area.",
                 ));
             }
         }
@@ -2518,14 +2811,15 @@ fn check_transfers(
                             Some(stop_id.to_string()),
                             Some("location_type != 1".to_string()),
                             format!(
-                                "{field} '{stop_id}' bir istasyon (location_type=1); linked-trip transfer'da durak (0) olmalı.",
+                                "{field} '{stop_id}' is a station (location_type=1); it must be a stop (0) in a linked-trip transfer.",
                             ),
-                            "Linked-trip transfer için durak (location_type=0) referansı kullanın.",
+                            "Use a regular stop (location_type=0) for linked-trip transfers, not a station or entrance.",
                         ));
                     }
                 }
             }
         }
+        add_transfer_context(&mut notices[first_notice..], rec, None);
     }
 
     // TRF_016: conflicting transfer records at exact specificity.
@@ -2569,10 +2863,12 @@ fn check_transfers(
                     Some(key.clone()),
                     None,
                     format!(
-                        "Aynı (from_stop, to_stop, trip, route) kombinasyonunda çakışan transfer kaydı (ilk görünüm: satır {prev_line}); öncelik belirsiz.",
+                        "A conflicting transfer record for the same (from_stop, to_stop, trip, route) combination (first seen: line {prev_line}); the priority is unclear.",
                     ),
-                    "Çakışan transfer satırlarından birini kaldırın veya alanları farklılaştırın.",
+                    "Remove or modify one of the conflicting transfer conditions.",
                 ));
+                let last = notices.len() - 1;
+                add_transfer_context(&mut notices[last..], rec, Some(prev_line));
             } else {
                 seen_keys.insert(key, rec.line);
             }
@@ -2605,11 +2901,13 @@ fn check_transfers(
                     Some(format!("{}|{}", rec.from_stop_id, rec.to_stop_id)),
                     None,
                     format!(
-                        "'{}' → '{}' aktarma çifti yineleniyor (ilk görünüm: satır {prev_line}).",
+                        "The transfer pair '{}' → '{}' repeats (first seen: line {prev_line}).",
                         rec.from_stop_id, rec.to_stop_id
                     ),
-                    "Yinelenen aktarma satırını kaldırın.",
+                    "Remove the duplicate transfer record.",
                 ));
+                let last = notices.len() - 1;
+                add_transfer_context(&mut notices[last..], rec, Some(prev_line));
             } else {
                 seen_stops.insert(key, rec.line);
             }
@@ -2646,8 +2944,8 @@ fn check_fare_attributes(
                         Some("agency_id"),
                         Some(aid.clone()),
                         None,
-                        format!("'{}' işletici kodu agency.txt'te tanımlı değil.", aid),
-                        "Geçerli bir agency_id kullanın.",
+                        format!("Agency code '{}' is not defined in agency.txt.", aid),
+                        "Use a valid agency_id from agency.txt.",
                     ));
                 }
             }
@@ -2675,9 +2973,9 @@ fn check_fare_attributes(
                     None,
                     Some("agency_id"),
                     Some(format!("{missing} missing records")),
-                    Some("dolu".to_string()),
-                    format!("{missing} ücret tarifesinde agency_id eksik; tek kuruluşta önerilir."),
-                    "agency_id sütununu ücret tarifeleri için doldurun.",
+                    Some("non-empty".to_string()),
+                    format!("agency_id is missing on {missing} fare records; it is recommended with a single agency."),
+                    "Fill in agency_id in fare_attributes.txt to clarify which agency each fare belongs to.",
                 ));
             }
         }
@@ -2687,12 +2985,56 @@ fn check_fare_attributes(
 
 // ── FRL_001-005: fare_rules cross-ref ─────────────────────────────────────────
 
+/// Fare pairs named by the FAR_010 summary.
+const FAR010_EXAMPLES: usize = 5;
+
+/// Planner context on a fare rule finding: what the rule row restricts (route, zones) and, when
+/// its fare is defined, the fare's price and currency. Only `details` keys are added.
+fn fare_rule_context(
+    finding: Option<&mut Notice>,
+    rec: &crate::k2::fare_rules::FareRuleRecord,
+    records: &EntityRecords,
+    map: &EntityMap,
+) {
+    let Some(finding) = finding else { return };
+    let details = finding.details.get_or_insert_with(Default::default);
+    for (key, value) in [
+        ("route_id", &rec.route_id),
+        ("origin_id", &rec.origin_id),
+        ("destination_id", &rec.destination_id),
+        ("contains_id", &rec.contains_id),
+    ] {
+        if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+            details.insert(key.to_string(), value.to_string());
+        }
+    }
+    let fare = map
+        .fare_attrs
+        .get(rec.fare_id.as_str())
+        .and_then(|&i| records.fare_attributes.get(i));
+    if let Some(fare) = fare {
+        if let Some(price) = fare.price {
+            details.insert("price".to_string(), price.to_string());
+        }
+        if !fare.currency_type.is_empty() {
+            details.insert("currency_type".to_string(), fare.currency_type.clone());
+        }
+    }
+}
+
 fn check_fare_rules(
     records: &EntityRecords,
     map: &EntityMap,
     notices: &mut Vec<Notice>,
     ctr: &mut u32,
+    suppress_whitespace_derivatives: bool,
+    whitespace_suppressions: &mut WhitespaceSuppressions,
 ) {
+    // K7 drops an FRL_002 that is only a whitespace symptom when fare_rules.txt has a DQ_016
+    // root. With that root known here, the same test decides now and the notice is only
+    // counted: mdb-992 padded every value and built 1.1M FRL_002 (1.2 GB) that K7 then dropped.
+    let whitespace_references = suppress_whitespace_derivatives
+        .then(|| crate::k7_reporting::WhitespaceReferences::from_records(records));
     // FRL_006: fare_attributes is defined but has no fare_rules records.
     if records.fare_rules.is_empty() && !records.fare_attributes.is_empty() {
         notices.push(notice(
@@ -2707,10 +3049,10 @@ fn check_fare_rules(
             None,
             None,
             format!(
-                "fare_attributes.txt'te {} ücret tarifesi tanımlı ama fare_rules.txt kaydı yok.",
+                "fare_attributes.txt defines {} fares but fare_rules.txt has no records.",
                 records.fare_attributes.len()
             ),
-            "fare_rules.txt'e ücret kuralları ekleyin veya ücret tarifelerini kaldırın.",
+            "If fares should be restricted to routes or zones, add the corresponding rules to fare_rules.txt; a general fare model may leave the file empty.",
         ));
     }
 
@@ -2738,7 +3080,7 @@ fn check_fare_rules(
         // FRL_002: route_id reference (when present).
         if let Some(ref rid) = rec.route_id {
             if !map.routes.contains_key(rid.as_str()) {
-                notices.push(notice(
+                let n002 = notice(
                     ctr,
                     "FRL_002",
                     EntityType::Fare,
@@ -2749,9 +3091,17 @@ fn check_fare_rules(
                     Some("route_id"),
                     Some(rid.clone()),
                     None,
-                    format!("'{}' hattı routes.txt'te tanımlı değil.", rid),
-                    "Geçerli bir route_id kullanın.",
-                ));
+                    format!("Route '{}' is not defined in routes.txt.", rid),
+                    "Use a valid route_id.",
+                );
+                if whitespace_references.as_ref().is_some_and(|references| {
+                    crate::k7_reporting::is_whitespace_derivative(&n002, references)
+                }) {
+                    whitespace_suppressions.record("fare_rules.txt", "FRL_002");
+                } else {
+                    notices.push(n002);
+                    fare_rule_context(notices.last_mut(), rec, records, map);
+                }
             }
         }
 
@@ -2790,11 +3140,12 @@ fn check_fare_rules(
                 None,
                 None,
                 format!(
-                    "'{}' ücret kuralı için route_id, origin_id, destination_id ve contains_id alanlarının tümü boş; bu kural tüm seyahatlere uygulanır.",
+                    "Fare rule '{}' has route_id, origin_id, destination_id and contains_id all empty; this rule applies to every journey.",
                     rec.fare_id
                 ),
-                "En az bir ayrıştırıcı kriter (route_id, origin_id, destination_id veya contains_id) belirtin.",
+                "Review fare rule logic; ensure the zone combination is consistent and non-contradictory.",
             ));
+            fare_rule_context(notices.last_mut(), rec, records, map);
         }
     }
 
@@ -2804,6 +3155,14 @@ fn check_fare_rules(
     // 🔴 Do NOT append a count to observed. K7 whitespace suppression treats observed as an ID;
     // FRL derivatives were never suppressed because `"ADR  (14 rows)"` was in no set
     // (17 September counterexample: 7 feeds, 20,452 Critical·Spec findings, 7 publication decisions).
+    // Each aggregated finding names its first row; index rows by line once (large fare_rules
+    // files have millions of rows), and only when there is something to name.
+    let rule_by_line: HashMap<u64, &crate::k2::fare_rules::FareRuleRecord> =
+        if frl001_bad.is_empty() && frl_zone_bad.is_empty() {
+            HashMap::new()
+        } else {
+            records.fare_rules.iter().map(|r| (r.line, r)).collect()
+        };
     let with_rows = |mut n: Notice, rows: u64| {
         n.details
             .get_or_insert_with(Default::default)
@@ -2816,18 +3175,24 @@ fn check_fare_rules(
             ctr, "FRL_001", EntityType::Fare, eid.clone(), eid,
             "fare_rules.txt", Some(*line), Some("fare_id"),
             Some((*fare_id).to_string()), None,
-            format!("'{fare_id}' ücret tarifesi fare_attributes.txt'te tanımlı değil ({rows} fare_rules satırında kullanılıyor)."),
-            "Geçerli bir fare_id kullanın ya da fare_attributes.txt'e tanımını ekleyin.",
+            format!("Fare '{fare_id}' is not defined in fare_attributes.txt (used in {rows} fare_rules rows)."),
+            "Use a valid fare_id.",
         ), *rows));
+        if let Some(rec) = rule_by_line.get(line) {
+            fare_rule_context(notices.last_mut(), rec, records, map);
+        }
     }
     for ((rule, field, zid), (fare_id, line, rows)) in &frl_zone_bad {
         notices.push(with_rows(notice(
             ctr, rule, EntityType::Fare, Some(fare_id.clone()), Some(fare_id.clone()),
             "fare_rules.txt", Some(*line), Some(field),
             Some((*zid).to_string()), None,
-            format!("{field} '{zid}' stops.txt'te tanımlı bir zone_id değil ({rows} fare_rules satırında kullanılıyor)."),
-            "Geçerli bir zone_id kullanın.",
+            format!("{field} '{zid}' is not a zone_id defined in stops.txt (used in {rows} fare_rules rows)."),
+            "Use a valid zone_id.",
         ), *rows));
+        if let Some(rec) = rule_by_line.get(line) {
+            fare_rule_context(notices.last_mut(), rec, records, map);
+        }
     }
 
     // FRL_008: the fare system is route-based, but some routes are out of scope.
@@ -2859,10 +3224,10 @@ fn check_fare_rules(
                     Some(uncovered.join(", ")),
                     None,
                     format!(
-                        "Şu hatlar için fare_rules.txt'te ücret kuralı tanımlı değil: {}.",
+                        "fare_rules.txt has no fare rule for these routes: {}.",
                         uncovered.join(", ")
                     ),
-                    "Tüm hatlar için fare_rules.txt'e kapsayan kurallar ekleyin veya zone tabanlı ücretlendirmeye geçin.",
+                    "Add fare rules covering all routes or define a catch-all fare.",
                 ));
             }
         }
@@ -2878,47 +3243,77 @@ fn check_fare_rules(
 
     // FAR_010: multiple fare_id values for the same (route_id, origin_id, destination_id, contains_id) combination.
     {
-        type FareRuleKey<'a> = (
-            Option<&'a str>,
-            Option<&'a str>,
-            Option<&'a str>,
-            Option<&'a str>,
-        );
-        type FareRuleByKey<'a> = HashMap<FareRuleKey<'a>, &'a str>;
-        let mut rule_key_to_fare: FareRuleByKey<'_> = HashMap::new();
-        for rec in &records.fare_rules {
+        // Row conditions as numbers (0 = empty field): the four texts took 81 bytes per slot, 1 GB
+        // on mdb-2595.
+        let mut numbers: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut rule_key_to_fare: FxHashMap<[u32; 4], u32> = FxHashMap::default();
+        // One feed summary. Its count, examples and agencies are collected here: a notice per row
+        // reached 1.1 million on mdb-2837 and was then folded into one.
+        let mut first: Option<usize> = None;
+        let mut affected_rows = 0u64;
+        let mut examples: BTreeSet<String> = BTreeSet::new();
+        let mut agencies = gtfs_core::agency::AgencyDistribution::new();
+        let resolver = std::cell::OnceCell::new();
+        for (index, rec) in records.fare_rules.iter().enumerate() {
             if rec.fare_id.is_empty() {
                 continue;
             }
-            let key = (
-                rec.route_id.as_deref(),
-                rec.origin_id.as_deref(),
-                rec.destination_id.as_deref(),
-                rec.contains_id.as_deref(),
-            );
-            if let Some(&prev_fare) = rule_key_to_fare.get(&key) {
+            let key = [&rec.route_id, &rec.origin_id, &rec.destination_id, &rec.contains_id].map(|v| {
+                let next = numbers.len() as u32 + 1;
+                v.as_deref().map_or(0, |text| *numbers.entry(text).or_insert(next))
+            });
+            if let Some(&prev) = rule_key_to_fare.get(&key) {
+                let prev_fare = records.fare_rules[prev as usize].fare_id.as_str();
                 if prev_fare != rec.fare_id.as_str() {
+                    affected_rows += 1;
+                    let resolver =
+                        resolver.get_or_init(|| crate::agency_attribution::AgencyResolver::new(records));
+                    *agencies.entry(resolver.attribute_fare(&rec.fare_id)).or_default() += 1;
+                    let example = format!("{} ↔ {prev_fare}", rec.fare_id);
+                    if examples.len() < FAR010_EXAMPLES || examples.last().is_some_and(|l| example < *l) {
+                        examples.insert(example);
+                        if examples.len() > FAR010_EXAMPLES {
+                            examples.pop_last();
+                        }
+                    }
+                    if first.is_some() {
+                        // The id the row's own notice would take: later ids stay the same.
+                        *ctr += 1;
+                        continue;
+                    }
+                    first = Some(notices.len());
+                    // Count and message are written once all rows are read.
                     notices.push(notice(
                         ctr,
                         "FAR_010",
-                        EntityType::Fare,
-                        Some(rec.fare_id.clone()),
-                        Some(rec.fare_id.clone()),
+                        EntityType::Feed,
+                        None,
+                        None,
                         "fare_rules.txt",
-                        Some(rec.line),
+                        None,
                         Some("fare_id"),
-                        Some(rec.fare_id.clone()),
-                        Some(prev_fare.to_string()),
-                        format!(
-                            "Ücret tarifesi '{}' için tanımlanan kural, '{}' ile çakışıyor — aynı koşul kümesine birden fazla tarife uygulanıyor.",
-                            rec.fare_id, prev_fare
-                        ),
-                        "Her (route_id, origin_id, destination_id, contains_id) kombinasyonu için yalnızca bir ücret tarifesi tanımlayın.",
+                        None,
+                        None,
+                        String::new(),
+                        "Review fare rules to remove overlapping origin/destination/zone combinations.",
                     ));
                 }
             } else {
-                rule_key_to_fare.insert(key, rec.fare_id.as_str());
+                rule_key_to_fare.insert(key, index as u32);
             }
+        }
+        if let Some(summary) = first.map(|index| &mut notices[index]) {
+            summary.agency_distribution = Some(Box::new(agencies));
+            summary.observed_value = Some(affected_rows.to_string());
+            summary.message = format!(
+                "In fare_rules.txt, {affected_rows} rules define the same set of conditions in a way that conflicts with another fare."
+            );
+            let details = summary.details.get_or_insert_with(Default::default);
+            details.insert("affected_rows".to_string(), affected_rows.to_string());
+            details.insert(
+                "example_fares".to_string(),
+                examples.into_iter().collect::<Vec<_>>().join(", "),
+            );
         }
     }
 }
@@ -3106,15 +3501,22 @@ fn check_fare_origin_destination_coverage(
         Some(missing_pairs.len().to_string()),
         Some("0".to_string()),
         format!(
-            "Seferlerin gerçekten bağladığı {} kalkış-varış bölge çifti için ücret kuralı yok (örnekler: {examples}).",
+            "There is no fare rule for {} origin-destination zone pairs that trips really connect (examples: {examples}).",
             missing_pairs.len()
         ),
-        "Her kalkış-varış bölge çifti için fare_rules.txt satırı ekleyin ya da ücreti hat bazında tek fiyat veya tüm seferleri kapsayan ücret olarak tanımlayın.",
+        "Add fare_rules.txt entries for every served origin/destination zone pair, or model the fare as a route-uniform or catch-all fare.",
     );
-    finding.details = Some(BTreeMap::from([
+    let mut details = BTreeMap::from([
         ("missing_pairs".to_string(), missing_pairs.len().to_string()),
         ("example_pairs".to_string(), examples),
-    ]).into());
+    ]);
+    // Planner context: the same examples as separate route and zone values.
+    for (i, (route, origin, destination)) in missing_pairs.iter().take(5).enumerate() {
+        details.insert(format!("example_{i}_route_id"), route.to_string());
+        details.insert(format!("example_{i}_origin_id"), origin.to_string());
+        details.insert(format!("example_{i}_destination_id"), destination.to_string());
+    }
+    finding.details = Some(details.into());
     notices.push(finding);
 }
 
@@ -3128,6 +3530,7 @@ fn check_fares_v2(
 ) {
     // FPD_004/005: fare_products foreign keys
     for rec in &records.fare_products {
+        let first_notice = notices.len();
         if let Some(ref fmid) = rec.fare_media_id {
             if !map.fare_media_ids.contains_key(fmid.as_str()) {
                 notices.push(notice(
@@ -3141,8 +3544,8 @@ fn check_fares_v2(
                     Some("fare_media_id"),
                     Some(fmid.clone()),
                     None,
-                    format!("'{}' odeme araci fare_media.txt te tanimli degil.", fmid),
-                    "Gecerli bir fare_media_id kullanin.",
+                    format!("Fare media '{}' is not defined in fare_media.txt.", fmid),
+                    "Use a valid fare_media_id.",
                 ));
             }
         }
@@ -3160,13 +3563,18 @@ fn check_fares_v2(
                     Some(rcid.clone()),
                     None,
                     format!(
-                        "'{}' yolcu kategorisi rider_categories.txt te tanimli degil.",
+                        "Rider category '{}' is not defined in rider_categories.txt.",
                         rcid
                     ),
-                    "Gecerli bir rider_category_id kullanin.",
+                    "Use a valid rider_category_id.",
                 ));
             }
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::fare_products::FARE_PRODUCT_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 
     // RCT_006: if a fare_product has multiple eligible rider_category values, exactly one
@@ -3242,11 +3650,11 @@ fn check_fares_v2(
             let n = violations.len();
             let message = if resolving.is_empty() {
                 format!(
-                    "Feed'de hicbir rider_category varsayilan degil: {n} ucret urununun her birinde tam olarak 1 varsayilan kategori olmali. Tek bir kategoriyi varsayilan yapmak yetmez; urunlerin uygunluk kumeleri ortusmuyor."
+                    "No rider_category in the feed is the default: each of the {n} fare products must have exactly 1 default category. Making one category the default is not enough; the products' eligibility sets do not overlap."
                 )
             } else {
                 format!(
-                    "Feed'de hicbir rider_category varsayilan degil: {} ucret urununun her birinde tam olarak 1 varsayilan kategori olmali. Su kategorilerden BIRINI is_default_fare_category=1 yapmak bulgularin tamamini kapatir: {}.",
+                    "No rider_category in the feed is the default: each of the {} fare products must have exactly 1 default category. Setting is_default_fare_category=1 on ONE of these categories resolves every finding: {}.",
                     n,
                     resolving.join(", ")
                 )
@@ -3257,7 +3665,7 @@ fn check_fares_v2(
                 "rider_categories.txt", None, Some("is_default_fare_category"),
                 Some(n.to_string()), None,
                 message,
-                "Bir fare_product_id icin uygun rider_category'lerden yalnizca biri is_default_fare_category=1 olmali.",
+                "Ensure each fare_product has exactly one eligible rider_category with is_default_fare_category=1.",
             );
             let mut details: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
@@ -3283,12 +3691,12 @@ fn check_fares_v2(
                     .expect("fare product rows are indexed together");
                 let message = if default_count == 0 {
                     format!(
-                        "'{}' ucret urununde {} uygun yolcu kategorisi var ancak hicbiri varsayilan degil; tam olarak 1 olmali.",
+                        "Fare product '{}' has {} eligible rider categories but none is the default; there must be exactly 1.",
                         fpid, eligible.len()
                     )
                 } else {
                     format!(
-                        "'{}' ucret urunu {} varsayilan yolcu kategorisine bagli; en fazla 1 olmali.",
+                        "Fare product '{}' is linked to {} default rider categories; there must be at most 1.",
                         fpid, default_count
                     )
                 };
@@ -3298,7 +3706,7 @@ fn check_fares_v2(
                     "fare_products.txt", lines.first().copied(), None,
                     Some(default_count.to_string()), Some("1".to_string()),
                     message,
-                    "Bir fare_product_id icin uygun rider_category'lerden yalnizca biri is_default_fare_category=1 olmali.",
+                    "Ensure each fare_product has exactly one eligible rider_category with is_default_fare_category=1.",
                 ));
             }
         }
@@ -3306,6 +3714,7 @@ fn check_fares_v2(
 
     // FLG_001-006: fare_leg_rules cross-ref
     for rec in &records.fare_leg_rules {
+        let first_notice = notices.len();
         // FLG_008: `fare_product_id` is EMPTY. The FK check below guards with `!is_empty()`
         // — correctly, because an empty value is not "not found". But that guard left the
         // empty case unowned: all seven FLG rules are FK or enum checks, and none measures
@@ -3316,8 +3725,8 @@ fn check_fares_v2(
                 ctr, "FLG_008", EntityType::Row, eid.clone(), eid.clone(),
                 "fare_leg_rules.txt", Some(rec.line), Some("fare_product_id"),
                 Some(String::new()), None,
-                "fare_product_id zorunludur.".to_string(),
-                "fare_leg_rules.txt'teki her satıra fare_products.txt'te tanımlı bir fare_product_id yazın.",
+                "fare_product_id is required.".to_string(),
+                "Give every row in fare_leg_rules.txt a fare_product_id defined in fare_products.txt.",
             ));
         }
         if !rec.fare_product_id.is_empty()
@@ -3338,10 +3747,10 @@ fn check_fares_v2(
                 Some(rec.fare_product_id.clone()),
                 None,
                 format!(
-                    "'{}' ucret urunu fare_products.txt te tanimli degil.",
+                    "Fare product '{}' is not defined in fare_products.txt.",
                     rec.fare_product_id
                 ),
-                "Gecerli bir fare_product_id kullanin.",
+                "Use a valid fare_product_id.",
             ));
         }
         if let Some(ref nid) = rec.network_id {
@@ -3351,8 +3760,8 @@ fn check_fares_v2(
                     ctr, "FLG_002", EntityType::Row, eid.clone(), eid.clone(),
                     "fare_leg_rules.txt", Some(rec.line), Some("network_id"),
                     Some(nid.clone()), None,
-                    format!("'{}' ag kodu networks.txt/routes.txt/route_networks.txt te tanimli degil.", nid),
-                    "Gecerli bir network_id kullanin (networks.txt, routes.txt veya route_networks.txt).",
+                    format!("Network code '{}' is not defined in networks.txt/routes.txt/route_networks.txt.", nid),
+                    "Use a valid network_id.",
                 ));
             }
         }
@@ -3370,8 +3779,8 @@ fn check_fares_v2(
                     Some("from_area_id"),
                     Some(aid.clone()),
                     None,
-                    format!("'{}' alan kodu areas.txt te tanimli degil.", aid),
-                    "Gecerli bir from_area_id kullanin.",
+                    format!("Area code '{}' is not defined in areas.txt.", aid),
+                    "Use a valid from_area_id.",
                 ));
             }
         }
@@ -3389,8 +3798,8 @@ fn check_fares_v2(
                     Some("to_area_id"),
                     Some(aid.clone()),
                     None,
-                    format!("'{}' alan kodu areas.txt te tanimli degil.", aid),
-                    "Gecerli bir to_area_id kullanin.",
+                    format!("Area code '{}' is not defined in areas.txt.", aid),
+                    "Use a valid to_area_id.",
                 ));
             }
         }
@@ -3408,8 +3817,8 @@ fn check_fares_v2(
                     Some("from_timeframe_group_id"),
                     Some(tfid.clone()),
                     None,
-                    format!("'{}' zaman dilimi timeframes.txt te tanimli degil.", tfid),
-                    "Gecerli bir from_timeframe_group_id kullanin.",
+                    format!("Timeframe '{}' is not defined in timeframes.txt.", tfid),
+                    "Use a valid from_timeframe_group_id.",
                 ));
             }
         }
@@ -3427,15 +3836,21 @@ fn check_fares_v2(
                     Some("to_timeframe_group_id"),
                     Some(tfid.clone()),
                     None,
-                    format!("'{}' zaman dilimi timeframes.txt te tanimli degil.", tfid),
-                    "Gecerli bir to_timeframe_group_id kullanin.",
+                    format!("Timeframe '{}' is not defined in timeframes.txt.", tfid),
+                    "Use a valid to_timeframe_group_id.",
                 ));
             }
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::fare_leg_rules::FARE_LEG_RULE_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 
     // FTR_002-004: fare_transfer_rules cross-ref
     for rec in &records.fare_transfer_rules {
+        let first_notice = notices.len();
         if let Some(ref lgid) = rec.from_leg_group_id {
             if !map.leg_group_ids.contains(lgid.as_str()) {
                 notices.push(notice(
@@ -3450,10 +3865,10 @@ fn check_fares_v2(
                     Some(lgid.clone()),
                     None,
                     format!(
-                        "'{}' bacak grubu fare_leg_rules.txt te tanimli degil.",
+                        "Leg group '{}' is not defined in fare_leg_rules.txt.",
                         lgid
                     ),
-                    "Gecerli bir from_leg_group_id kullanin.",
+                    "Use a valid from_leg_group_id.",
                 ));
             }
         }
@@ -3471,10 +3886,10 @@ fn check_fares_v2(
                     Some(lgid.clone()),
                     None,
                     format!(
-                        "'{}' bacak grubu fare_leg_rules.txt te tanimli degil.",
+                        "Leg group '{}' is not defined in fare_leg_rules.txt.",
                         lgid
                     ),
-                    "Gecerli bir to_leg_group_id kullanin.",
+                    "Use a valid to_leg_group_id.",
                 ));
             }
         }
@@ -3491,15 +3906,20 @@ fn check_fares_v2(
                     Some("fare_product_id"),
                     Some(fpid.clone()),
                     None,
-                    format!("'{}' ucret urunu fare_products.txt te tanimli degil.", fpid),
-                    "Gecerli bir fare_product_id kullanin.",
+                    format!("Fare product '{}' is not defined in fare_products.txt.", fpid),
+                    "Use a valid fare_product_id.",
                 ));
             }
         }
+        crate::k2::fare_transfer_rules::add_transfer_rule_context(
+            &rec.row,
+            &mut notices[first_notice..],
+        );
     }
 
     // SAR_001-002: stop_areas cross-ref
     for rec in &records.stop_areas {
+        let first_notice = notices.len();
         if !rec.area_id.is_empty() && !map.areas.contains_key(rec.area_id.as_str()) {
             notices.push(notice(
                 ctr,
@@ -3512,8 +3932,8 @@ fn check_fares_v2(
                 Some("area_id"),
                 Some(rec.area_id.clone()),
                 None,
-                format!("'{}' alan kodu areas.txt te tanimli degil.", rec.area_id),
-                "Gecerli bir area_id kullanin.",
+                format!("Area code '{}' is not defined in areas.txt.", rec.area_id),
+                "Use a valid area_id.",
             ));
         }
         if !rec.stop_id.is_empty() && !map.stops.contains_key(rec.stop_id.as_str()) {
@@ -3528,10 +3948,15 @@ fn check_fares_v2(
                 Some("stop_id"),
                 Some(rec.stop_id.clone()),
                 None,
-                format!("'{}' durak stops.txt te tanimli degil.", rec.stop_id),
-                "Gecerli bir stop_id kullanin.",
+                format!("Stop '{}' is not defined in stops.txt.", rec.stop_id),
+                "Use a valid stop_id.",
             ));
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::stop_areas::STOP_AREA_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 
     // XFL_022-023: location_group_stops cross-ref (GTFS-Flex)
@@ -3546,9 +3971,17 @@ fn check_fares_v2(
                 Some(rec.location_group_id.clone()), Some(rec.location_group_id.clone()),
                 "location_group_stops.txt", Some(rec.line), Some("location_group_id"),
                 Some(rec.location_group_id.clone()), None,
-                format!("'{}' konum grubu location_groups.txt'te tanimli degil.", rec.location_group_id),
-                "Gecerli bir location_group_id kullanin veya grubu location_groups.txt'te tanimlayin.",
+                format!("Location group '{}' is not defined in location_groups.txt.", rec.location_group_id),
+                "Use a valid location_group_id or define the group in location_groups.txt.",
             ));
+            // Planner context: the stop the row puts in the missing group.
+            if !rec.stop_id.is_empty() {
+                if let Some(last) = notices.last_mut() {
+                    last.details
+                        .get_or_insert_with(Default::default)
+                        .insert("stop_id".to_string(), rec.stop_id.clone());
+                }
+            }
         }
         if !rec.stop_id.is_empty() && !map.stops.contains_key(rec.stop_id.as_str()) {
             notices.push(notice(
@@ -3562,9 +3995,18 @@ fn check_fares_v2(
                 Some("stop_id"),
                 Some(rec.stop_id.clone()),
                 None,
-                format!("'{}' durak stops.txt'te tanimli degil.", rec.stop_id),
-                "Gecerli bir stop_id kullanin.",
+                format!("Stop '{}' is not defined in stops.txt.", rec.stop_id),
+                "Use a valid stop_id.",
             ));
+            // Planner context: the group the missing stop is listed in.
+            if !rec.location_group_id.is_empty() {
+                if let Some(last) = notices.last_mut() {
+                    last.details.get_or_insert_with(Default::default).insert(
+                        "location_group_id".to_string(),
+                        rec.location_group_id.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -3582,9 +4024,15 @@ fn check_fares_v2(
                 Some("service_id"),
                 Some(rec.service_id.clone()),
                 None,
-                format!("'{}' servis takvimi tanimli degil.", rec.service_id),
-                "Gecerli bir service_id kullanin.",
+                format!("Service calendar '{}' is not defined.", rec.service_id),
+                "Use a valid service_id.",
             ));
+            let at = notices.len() - 1;
+            crate::k2::common::add_row_fields(
+                &rec.row,
+                crate::k2::timeframes::TIMEFRAME_FIELDS,
+                &mut notices[at..],
+            );
         }
     }
 }
@@ -3604,6 +4052,7 @@ fn check_levels(
         .collect();
 
     for rec in &records.levels {
+        let first_notice = notices.len();
         if rec.level_id.is_empty() {
             continue;
         }
@@ -3620,12 +4069,17 @@ fn check_levels(
                 Some(rec.level_id.clone()),
                 None,
                 format!(
-                    "level_id '{}' hiçbir durak tarafından referans edilmiyor.",
+                    "level_id '{}' is not referenced by any stop.",
                     rec.level_id
                 ),
-                "Kullanılmayan level'ı silin veya bir durağın level_id'sini bu değere ayarlayın.",
+                "Remove the unused level or assign it to a stop.",
             ));
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::levels::LEVEL_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 }
 
@@ -3755,9 +4209,9 @@ fn check_translations(
                 Some("record_sub_id"),
                 rec.record_sub_id.clone(),
                 Some("stop_sequence".to_string()),
-                "record_sub_id, record_id ile belirlenen trip içindeki geçerli bir stop_sequence değil."
+                "record_sub_id is not a valid stop_sequence in the trip identified by record_id."
                     .to_string(),
-                "record_sub_id değerini ilgili trip içindeki stop_sequence değerine ayarlayın.",
+                "Set record_sub_id to the stop_sequence value.",
             ));
         }
 
@@ -3784,10 +4238,10 @@ fn check_translations(
                     Some(rid.clone()),
                     None,
                     format!(
-                        "record_id '{rid}' table_name='{}' tablosunda bulunamadı.",
+                        "record_id '{rid}' was not found in table table_name='{}'.",
                         rec.table_name
                     ),
-                    "Mevcut bir kaydın ID'sini kullanın ya da satırı kaldırın.",
+                    "Use a record_id that exists in the referenced table.",
                 ));
             }
         }
@@ -3806,10 +4260,10 @@ fn check_translations(
                 Some(rec.language.clone()),
                 Some(format!("≠ {feed_lang}")),
                 format!(
-                    "Çeviri dili '{}' feed_lang '{}' ile aynı — orijinal dilde çeviri gereksiz.",
+                    "Translation language '{}' is the same as feed_lang '{}' — a translation into the original language is unnecessary.",
                     rec.language, feed_lang
                 ),
-                "Çevirileri yalnızca feed_lang'dan farklı diller için ekleyin.",
+                "Add translations only for languages other than feed_lang.",
             ));
         }
 
@@ -3861,10 +4315,10 @@ fn check_translations(
                     Some(format!("{}/{}/{}", rec.table_name, rec.field_name, rec.language)),
                     None,
                     format!(
-                        "table_name='{}', field_name='{}', language='{}' için aynı çeviri değeri ('{}') birden çok satırda tekrarlanıyor.",
+                        "For table_name='{}', field_name='{}', language='{}' the same translation value ('{}') repeats on several rows.",
                         rec.table_name, rec.field_name, rec.language, rec.translation
                     ),
-                    "Yinelenen çeviri satırını kaldırın.",
+                    "Use the ID of an existing record or remove the translation row.",
                 ));
             }
             Some(_) => {
@@ -3882,10 +4336,10 @@ fn check_translations(
                     Some(format!("{}/{}/{}", rec.table_name, rec.field_name, rec.language)),
                     None,
                     format!(
-                        "table_name='{}', field_name='{}', language='{}' kombinasyonu farklı çeviri değerleriyle tekrarlanıyor; hangisinin geçerli olduğu belirsiz.",
+                        "The combination table_name='{}', field_name='{}', language='{}' repeats with different translation values; it is unclear which one applies.",
                         rec.table_name, rec.field_name, rec.language
                     ),
-                    "Aynı kayıt için aynı dilde yalnızca bir çeviri tanımlayın.",
+                    "Define only one translation per record for the same language.",
                 ));
             }
         }
@@ -3906,8 +4360,8 @@ fn check_translations(
             Some("language"),
             Some(n.to_string()),
             Some(format!("≠ {feed_lang}")),
-            format!("Feed genelinde {n} çeviri satırı feed_lang ('{feed_lang}') ile aynı dilde — orijinal dilde çeviri gereksiz."),
-            "feed_lang ile aynı dildeki çeviri satırlarını translations.txt'ten kaldırın.",
+            format!("Across the feed, {n} translation rows are in the same language as feed_lang ('{feed_lang}') — a translation into the original language is unnecessary."),
+            "Remove translation rows in the feed_lang language from translations.txt.",
         ));
     } else {
         notices.append(&mut trn007_pending);
@@ -3933,12 +4387,17 @@ fn has_japanese(s: &str) -> bool {
 
 /// A `ja-Hrkt` value must contain an actual reading. Kanji identifies Japanese
 /// source text, but does not by itself provide the Hiragana/Katakana reading.
+/// At least one kana letter is required: the middle dot 「・」, the long vowel
+/// mark 「ー」/「ｰ」, voicing marks and iteration marks are not a reading alone.
 fn has_kana_reading(s: &str) -> bool {
     s.chars().any(|c| {
         matches!(c,
-            '\u{3040}'..='\u{309F}'   // Hiragana
-            | '\u{30A0}'..='\u{30FF}' // Katakana
-            | '\u{FF66}'..='\u{FF9D}' // Half-width Katakana
+            '\u{3041}'..='\u{3096}'   // Hiragana letters
+            | '\u{309F}'               // ゟ
+            | '\u{30A1}'..='\u{30FA}' // Katakana letters
+            | '\u{30FF}'               // ヿ
+            | '\u{FF66}'..='\u{FF6F}' // Half-width ｦ and small letters
+            | '\u{FF71}'..='\u{FF9D}' // Half-width letters (ｰ excluded)
         )
     })
 }
@@ -4155,8 +4614,8 @@ impl<'a> JpMissingReadings<'a> {
                 ctr, "JPN_029", EntityType::Feed, None, None,
                 &file, first_line, Some(field),
                 Some(source.to_string()), Some("ja-Hrkt".to_string()),
-                format!("GTFS-JP V4: {table}.{field} = '{source}' için önerilen ja-Hrkt okuması eksik — {} satırı etkiliyor. Örnekler: {examples}.", group.count),
-                "translations.txt'e bu kaynak değeri kapsayan field_value çevirisi veya eksik kayıtların çevirilerini ekleyin.",
+                format!("GTFS-JP V4: the recommended ja-Hrkt reading for {table}.{field} = '{source}' is missing — {} rows affected. Examples: {examples}.", group.count),
+                "Add the recommended matching language=ja-Hrkt translation row.",
             );
             finding.details = Some(BTreeMap::from([
                 ("message_variant".to_string(), "aggregate".to_string()),
@@ -4180,24 +4639,24 @@ impl<'a> JpMissingReadings<'a> {
                         "JPN_028",
                         "aggregate_both",
                         "ja-Hrkt,ja",
-                        format!("GTFS-JP V3: {table}.{field} = '{source}' için zorunlu ja-Hrkt ve language=ja çevirileri eksik — {} satırı etkiliyor. Örnekler: {examples}.", group.count),
-                        "translations.txt'e bu kaynak değeri kapsayan ja-Hrkt ve language=ja çevirilerini ekleyin.",
+                        format!("GTFS-JP V3: the required ja-Hrkt and language=ja translations for {table}.{field} = '{source}' are missing — {} rows affected. Examples: {examples}.", group.count),
+                        "Add the matching ja-Hrkt and language=ja translation rows.",
                     )
             } else if group.missing_kana {
                 (
                         "JPN_028",
                         "aggregate",
                         "ja-Hrkt",
-                        format!("GTFS-JP V3: {table}.{field} = '{source}' için zorunlu ja-Hrkt çevirisi eksik — {} satırı etkiliyor. Örnekler: {examples}.", group.count),
-                        "translations.txt'e bu kaynak değeri kapsayan ja-Hrkt çevirisini ekleyin.",
+                        format!("GTFS-JP V3: the required ja-Hrkt translation for {table}.{field} = '{source}' is missing — {} rows affected. Examples: {examples}.", group.count),
+                        "Add the matching language=ja-Hrkt translation row.",
                     )
             } else {
                 (
                         "JPN_030",
                         "aggregate",
                         "ja",
-                        format!("GTFS-JP V3: {table}.{field} = '{source}' için zorunlu language=ja çevirisi eksik — {} satırı etkiliyor. Örnekler: {examples}.", group.count),
-                        "translations.txt'e bu kaynak değeri kapsayan language=ja çevirisini ekleyin.",
+                        format!("GTFS-JP V3: the required language=ja translation for {table}.{field} = '{source}' is missing — {} rows affected. Examples: {examples}.", group.count),
+                        "Add the matching language=ja translation row.",
                     )
             };
             let mut finding = notice(
@@ -4391,8 +4850,8 @@ fn check_jp_fare_zones(
             ctr, "JPN_031", EntityType::Stop,
             Some(stop_id.to_string()), Some(stop_id.to_string()),
             "stops.txt", Some(stop.line), Some("zone_id"), None, Some("zone_id".to_string()),
-            format!("GTFS-JP: '{stop_id}' durağı bölgeye bağlı ücret kullanılan hatlarda ({route_examples}) hizmet görüyor ancak zone_id eksik."),
-            "Bu durağın zone_id değerini ilgili hattın fare_rules bölge tanımlarıyla eşleştirin.",
+            format!("GTFS-JP: stop '{stop_id}' serves routes with zone-based fares ({route_examples}) but has no zone_id."),
+            "Set this stop's zone_id consistently with the fare_rules zones for the affected routes.",
         );
         finding.details = Some(BTreeMap::from([(
             "example_route_ids".to_string(),
@@ -4447,6 +4906,90 @@ fn collect_kana<'a>(
     (recs, vals)
 }
 
+/// JPN_044: does feed_version contain a real calendar date? Accepts 20260401,
+/// 2026-04-01, 2026/4/1, 2025年4月1日 (any separators, spaces included; MLIT's own
+/// example is "2025 年 4 月 1 日改正ダイヤ"), and Japanese era dates 令和7年4月1日,
+/// 令和元年, R7.4.1, 平成31年4月1日, H31.4.1. Full-width digits count as digits.
+fn feed_version_has_date(version: &str) -> bool {
+    let text: String = version
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect::<String>()
+        .replace("元年", "1年");
+    let real = |y: u32, m: u32, d: u32| y >= 1990 && valid_gtfs_jp_date(&format!("{y:04}{m:02}{d:02}"));
+    // Contiguous 8 digits.
+    let contiguous = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| run.len() >= 8)
+        .any(|run| {
+            run.as_bytes().windows(8).any(|w| {
+                let w = std::str::from_utf8(w).unwrap_or("");
+                real(
+                    w[0..4].parse().unwrap_or(0),
+                    w[4..6].parse().unwrap_or(0),
+                    w[6..8].parse().unwrap_or(0),
+                )
+            })
+        });
+    if contiguous {
+        return true;
+    }
+    // Digit runs separated by anything: (year, month, day) or (era, year, month, day).
+    let mut runs: Vec<(usize, &str)> = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        match (c.is_ascii_digit(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(st)) => {
+                runs.push((st, &text[st..i]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = start {
+        runs.push((st, &text[st..]));
+    }
+    let short = |r: &str| (1..=2).contains(&r.len());
+    // Between year, month and day only date separators may stand: "2026年10月版Ver1.1"
+    // is a year and month followed by a version number, not a date.
+    let date_sep = |from: usize, to: usize| {
+        let sep = &text[from..to];
+        !sep.is_empty()
+            && sep.chars().all(|c| matches!(c, ' ' | '\u{3000}' | '-' | '/' | '.' | '_' | '年' | '月' | '－' | '／' | '．'))
+    };
+    runs.windows(3).any(|w| {
+        if !date_sep(w[0].0 + w[0].1.len(), w[1].0) || !date_sep(w[1].0 + w[1].1.len(), w[2].0) {
+            return false;
+        }
+        let (y, m, d) = (w[0].1, w[1].1, w[2].1);
+        let (Ok(mo), Ok(da)) = (m.parse::<u32>(), d.parse::<u32>()) else {
+            return false;
+        };
+        if !short(m) || !short(d) {
+            return false;
+        }
+        if y.len() == 4 {
+            return real(y.parse().unwrap_or(0), mo, da);
+        }
+        if !short(y) {
+            return false;
+        }
+        let before = text[..w[0].0].trim_end();
+        let base = if before.ends_with("令和") || before.ends_with('R') {
+            2018
+        } else if before.ends_with("平成") || before.ends_with('H') {
+            1988
+        } else {
+            return false;
+        };
+        real(base + y.parse::<u32>().unwrap_or(0), mo, da)
+    })
+}
+
 fn valid_gtfs_jp_date(raw: &str) -> bool {
     if raw.len() != 8 || !raw.chars().all(|c| c.is_ascii_digit()) {
         return false;
@@ -4477,6 +5020,21 @@ fn valid_v3_agency_id(raw: &str) -> bool {
     base.len() == 13
         && base.bytes().all(|byte| byte.is_ascii_digit())
         && suffix.is_none_or(|value| !value.is_empty())
+}
+
+/// 法人番号 check digit (National Tax Agency): the first digit equals
+/// 9 - (Σ Pn×Qn mod 9), where Pn is the n-th digit of the 12-digit base counted
+/// from the right and Qn is 1 for odd n, 2 for even n. Callers pass an id that
+/// already satisfies `valid_v3_agency_id`.
+fn corporate_number_check_digit_ok(raw: &str) -> bool {
+    let base = raw.split_once('_').map_or(raw, |(base, _)| base).as_bytes();
+    let sum: u32 = base[1..]
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| u32::from(b - b'0') * if i % 2 == 0 { 1 } else { 2 })
+        .sum();
+    u32::from(base[0] - b'0') == 9 - sum % 9
 }
 
 /// Enforces MLIT's reserved namespace rule for custom GTFS-JP files and fields.
@@ -4597,10 +5155,28 @@ fn check_gtfs_jp(
     // Namespace findings use only the independent JP detection signal above;
     // JPN_033 itself is never a detection input.
     check_gtfs_jp_namespace(records, notices, ctr);
+    check_jp_quality_hints(records, notices, ctr);
+    let flex_files: Vec<&str> = [
+        ("locations.geojson", false),
+        ("location_groups.txt", !records.location_groups.is_empty()),
+        ("location_group_stops.txt", !records.location_group_stops.is_empty()),
+        ("booking_rules.txt", !records.booking_rules.is_empty()),
+    ]
+    .into_iter()
+    .filter(|(name, typed)| {
+        if availability.has_inventory() {
+            availability.present(name)
+        } else {
+            *typed
+        }
+    })
+    .map(|(name, _)| name)
+    .collect();
+    check_jp_profile_hints(records, notices, ctr, &flex_files);
     let kana_requirement = match records.gtfs_jp_profile {
-        GtfsJpProfile::V3 => "zorunlu",
-        GtfsJpProfile::V4 => "önerilen",
-        GtfsJpProfile::Auto => "beklenen",
+        GtfsJpProfile::V3 => "required",
+        GtfsJpProfile::V4 => "recommended",
+        GtfsJpProfile::Auto => "expected",
     };
     // GTFS-JP v4 keeps the Japanese translation and core GTFS checks, but
     // moves agency_jp/office_jp/pattern_jp out of the main standard. The
@@ -4628,7 +5204,6 @@ fn check_gtfs_jp(
             let location_type_in_scope = match stop
                 .row
                 .get("location_type")
-                .map(String::as_str)
                 .map(str::trim)
             {
                 None | Some("") => true,
@@ -4662,9 +5237,9 @@ fn check_gtfs_jp(
                 Some("stop_name"),
                 None,
                 Some("ja-Hrkt".to_string()),
-                format!("'{}' durağının adı ('{}') için kana (ja-Hrkt) okuması eksik — GTFS-JP'de zorunlu.",
+                format!("Stop '{}': the kana (ja-Hrkt) reading of its name ('{}') is missing — required in GTFS-JP.",
                     stop.stop_id, name),
-                "translations.txt'e bu durak için language=ja-Hrkt (かな) çevirisi ekleyin.",
+                "Add a language=ja-Hrkt (kana) translation for this stop in translations.txt.",
             ));
         }
 
@@ -4672,6 +5247,9 @@ fn check_gtfs_jp(
         // Both Japanese names are independently translatable fields.
         let (krl_rec, krl_val) = collect_kana(&records.translations, "routes", "route_long_name");
         let (krs_rec, krs_val) = collect_kana(&records.translations, "routes", "route_short_name");
+        // One finding per (field, distinct value): a single value-based translation
+        // row covers every route that carries it (2026-12-06).
+        let mut route_groups: BTreeMap<(&str, &str), (u64, &str, Vec<String>)> = BTreeMap::new();
         for route in &records.routes {
             for (field, name, kr_rec, kr_val) in [
                 (
@@ -4693,19 +5271,40 @@ fn check_gtfs_jp(
                 if kr_rec.contains(route.route_id.as_str()) || kr_val.contains(name) {
                     continue;
                 }
-                notices.push(notice(
-                    ctr, "JPN_008", EntityType::Route,
-                    Some(route.route_id.clone()), Some(route.route_id.clone()),
-                    "routes.txt", Some(route.line), Some(field),
-                    None, Some("ja-Hrkt".to_string()),
-                    format!("'{}' hattının {} değeri ('{}') için kana (ja-Hrkt) okuması eksik — seçilen GTFS-JP profilinde {kana_requirement}.", route.route_id, field, name),
-                    "translations.txt'e bu hat için language=ja-Hrkt (route adı) çevirisi ekleyin.",
-                ));
+                let g = route_groups
+                    .entry((field, name))
+                    .or_insert((route.line, route.route_id.as_str(), Vec::new()));
+                if g.2.len() < 5 {
+                    g.2.push(route.route_id.clone());
+                } else {
+                    g.2.push(String::new());
+                }
             }
+        }
+        for ((field, name), (line, first_id, ids)) in route_groups {
+            let count = ids.len();
+            let examples = ids.iter().filter(|i| !i.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+            let mut finding = notice(
+                ctr, "JPN_008", EntityType::Route,
+                Some(first_id.to_string()), Some(first_id.to_string()),
+                "routes.txt", Some(line), Some(field),
+                Some(name.to_string()), Some("ja-Hrkt".to_string()),
+                format!("Route '{first_id}': the kana (ja-Hrkt) reading of its {field} value ('{name}') is missing — {kana_requirement} in the selected GTFS-JP profile. Routes with this value: {count}."),
+                "Add a language=ja-Hrkt translation of this route name field (route_long_name or route_short_name) in translations.txt; one row with field_value covers every route with this value.",
+            );
+            finding.details = Some(BTreeMap::from([
+                ("source_value".to_string(), name.to_string()),
+                ("affected_records".to_string(), count.to_string()),
+                ("example_record_ids".to_string(), examples),
+            ]).into());
+            notices.push(finding);
         }
 
         // ── JPN_009: trip_headsign kana (ja-Hrkt) — GTFS-JP _headsign fields are required ──
         let (kt_rec, kt_val) = collect_kana(&records.translations, "trips", "trip_headsign");
+        // One finding per distinct headsign, like JPN_029: a value-based translation
+        // row covers every trip with that headsign (2026-12-06).
+        let mut trip_groups: BTreeMap<&str, (u64, String, u64, Vec<String>)> = BTreeMap::new();
         for trip in &records.trips {
             let hs = match ti_jpn.headsign(trip) {
                 Some(h) if has_japanese(h) => h,
@@ -4714,14 +5313,29 @@ fn check_gtfs_jp(
             if kt_rec.contains(trip.trip_id.as_str()) || kt_val.contains(hs) {
                 continue;
             }
-            notices.push(notice(
+            let g = trip_groups
+                .entry(hs)
+                .or_insert_with(|| (trip.line, trip.trip_id.to_string(), 0, Vec::new()));
+            g.2 += 1;
+            if g.3.len() < 5 {
+                g.3.push(trip.trip_id.to_string());
+            }
+        }
+        for (hs, (line, first_id, count, ids)) in trip_groups {
+            let mut finding = notice(
                 ctr, "JPN_009", EntityType::Trip,
-                Some(trip.trip_id.to_string()), Some(trip.trip_id.to_string()),
-                "trips.txt", Some(trip.line), Some("trip_headsign"),
-                None, Some("ja-Hrkt".to_string()),
-                format!("'{}' seferinin trip_headsign'ı ('{}') için kana (ja-Hrkt) okuması eksik — seçilen GTFS-JP profilinde {kana_requirement}.", trip.trip_id, hs),
-                "translations.txt'e bu sefer için language=ja-Hrkt (trip_headsign) çevirisi ekleyin.",
-            ));
+                Some(first_id.clone()), Some(first_id.clone()),
+                "trips.txt", Some(line), Some("trip_headsign"),
+                Some(hs.to_string()), Some("ja-Hrkt".to_string()),
+                format!("Trip '{first_id}': the kana (ja-Hrkt) reading of its trip_headsign ('{hs}') is missing — {kana_requirement} in the selected GTFS-JP profile. Trips with this headsign: {count}."),
+                "Add a language=ja-Hrkt translation of trip_headsign in translations.txt; one row with field_value covers every trip with this headsign.",
+            );
+            finding.details = Some(BTreeMap::from([
+                ("source_value".to_string(), hs.to_string()),
+                ("affected_records".to_string(), count.to_string()),
+                ("example_record_ids".to_string(), ids.join(", ")),
+            ]).into());
+            notices.push(finding);
         }
 
         // ── JPN_010: agency_name kana (ja-Hrkt) — GTFS-JP _name fields are required ──
@@ -4745,8 +5359,8 @@ fn check_gtfs_jp(
                 Some(eid.clone()), Some(eid),
                 "agency.txt", Some(ag.line), Some("agency_name"),
                 None, Some("ja-Hrkt".to_string()),
-                format!("'{}' işleticisinin adı için kana (ja-Hrkt) okuması eksik — seçilen GTFS-JP profilinde {kana_requirement}.", ag.agency_name),
-                "translations.txt'e bu işletici için language=ja-Hrkt (agency_name) çevirisi ekleyin.",
+                format!("The kana (ja-Hrkt) reading of the name of agency '{}' is missing — {kana_requirement} in the selected GTFS-JP profile.", ag.agency_name),
+                "Add a language=ja-Hrkt translation of agency_name for this agency in translations.txt.",
             ));
         }
     }
@@ -4779,9 +5393,9 @@ fn check_gtfs_jp(
                     Some("jp_office_id"),
                     Some(oid.to_string()),
                     None,
-                    format!("'{}' seferindeki jp_office_id ('{}') office_jp.txt'te tanımlı değil.",
+                    format!("Trip '{}' has a jp_office_id ('{}') that is not defined in office_jp.txt.",
                         trip.trip_id, oid),
-                    "jp_office_id değerini office_jp.txt'te tanımlı bir office_id ile eşleştirin.",
+                    "Point jp_office_id at an office_id defined in office_jp.txt.",
                 ));
                 }
             }
@@ -4805,9 +5419,9 @@ fn check_gtfs_jp(
                     Some("jp_office_id"),
                     Some(oid.to_string()),
                     None,
-                    format!("'{}' hattındaki jp_office_id ('{}') office_jp.txt'te tanımlı değil.",
+                    format!("Route '{}' has a jp_office_id ('{}') that is not defined in office_jp.txt.",
                         route.route_id, oid),
-                    "jp_office_id değerini office_jp.txt'te tanımlı bir office_id ile eşleştirin.",
+                    "Point jp_office_id at an office_id defined in office_jp.txt.",
                 ));
                 }
             }
@@ -4839,8 +5453,8 @@ fn check_gtfs_jp(
                     Some("agency_id"),
                     Some(aid.to_string()),
                     None,
-                    format!("agency_jp.txt'teki agency_id ('{}') agency.txt'te tanımlı değil.", aid),
-                    "agency_jp.txt'teki agency_id değerini agency.txt'te tanımlı bir agency_id ile eşleştirin.",
+                    format!("The agency_id ('{}') in agency_jp.txt is not defined in agency.txt.", aid),
+                    "Point the agency_jp.txt agency_id at an agency_id defined in agency.txt.",
                 ));
                 }
             }
@@ -4863,8 +5477,8 @@ fn check_gtfs_jp(
             Some("translations"),
             None,
             None,
-            "GTFS-JP feed'inde translations.txt eksik — profil bunu (özellikle stop_name kana/ja-Hrkt okumaları için) zorunlu kılar.".to_string(),
-            "translations.txt ekleyin ve en azından stop_name için language=ja-Hrkt (かな) çevirileri sağlayın.",
+            "translations.txt is missing — GTFS-JP requires it, especially for stop_name kana (ja-Hrkt) readings.".to_string(),
+            "Add translations.txt with at least language=ja-Hrkt (kana) readings for stop_name.",
         ));
     }
 
@@ -4888,9 +5502,9 @@ fn check_gtfs_jp(
                 None,
                 Some("agency_id"),
                 Some(format!("{missing}")),
-                Some("dolu".to_string()),
-                format!("GTFS-JP: {missing} işleticide agency_id eksik — JP profilinde tek işletici olsa bile agency_id zorunludur."),
-                "agency.txt'teki her satıra benzersiz bir agency_id girin.",
+                Some("non-empty".to_string()),
+                format!("GTFS-JP: agency_id is missing on {missing} agencies — agency_id is required in the JP profile even with a single agency."),
+                "Enter a unique agency_id on every row of agency.txt.",
             ));
         }
         let missing_routes = records
@@ -4914,11 +5528,11 @@ fn check_gtfs_jp(
                 None,
                 Some("agency_id"),
                 Some(missing_routes.to_string()),
-                Some("dolu".to_string()),
+                Some("non-empty".to_string()),
                 format!(
-                    "GTFS-JP: {missing_routes} hatta agency_id eksik; JP profilinde routes.agency_id zorunludur."
+                    "GTFS-JP: agency_id is missing on {missing_routes} routes; routes.agency_id is required in the JP profile."
                 ),
-                "routes.txt'teki her hatta agency.txt'te tanımlı bir agency_id girin.",
+                "Enter an agency_id defined in agency.txt on every route in routes.txt.",
             ));
         }
 
@@ -4931,7 +5545,11 @@ fn check_gtfs_jp(
                 let Some(agency_id) = agency.agency_id.as_deref() else {
                     continue; // JPN_011 owns missing IDs.
                 };
-                if agency_id.trim().is_empty() || valid_v3_agency_id(agency_id) {
+                if agency_id.trim().is_empty() {
+                    continue;
+                }
+                let format_ok = valid_v3_agency_id(agency_id);
+                if format_ok && corporate_number_check_digit_ok(agency_id) {
                     continue;
                 }
                 let entity_id = Some(
@@ -4940,7 +5558,7 @@ fn check_gtfs_jp(
                         .clone()
                         .unwrap_or_else(|| agency.agency_name.clone()),
                 );
-                notices.push(notice(
+                let mut finding = notice(
                     ctr,
                     "JPN_032",
                     EntityType::Agency,
@@ -4950,11 +5568,62 @@ fn check_gtfs_jp(
                     Some(agency.line),
                     Some("agency_id"),
                     Some(agency_id.to_string()),
-                    Some("13 ASCII digits, optionally followed by '_' and a non-empty branch id".to_string()),
-                    format!("GTFS-JP V3'te agency_id法人番号 biçiminde olmalı: '{agency_id}' 13 haneli ASCII gövdeyi karşılamıyor."),
-                    "agency_id'yi 13 haneli ASCII Corporate Number olarak yazın; gerekiyorsa '_' ile boş olmayan dal kimliği ekleyin.",
-                ));
+                    Some(if format_ok {
+                        "13-digit 法人番号 with a valid check digit".to_string()
+                    } else {
+                        "13 ASCII digits, optionally followed by '_' and a non-empty branch id".to_string()
+                    }),
+                    if format_ok {
+                        format!("In GTFS-JP V3 agency_id must be a 法人番号: the check digit of '{agency_id}' is wrong.")
+                    } else {
+                        format!("In GTFS-JP V3 agency_id must be in 法人番号 form: '{agency_id}' does not meet the 13-digit ASCII body.")
+                    },
+                    if format_ok {
+                        "Check the 法人番号 against the National Tax Agency register; one digit is mistyped."
+                    } else {
+                        "Use 13 ASCII digits for agency_id; append an underscore and non-empty branch id only when needed."
+                    },
+                );
+                if format_ok {
+                    finding.details = Some(
+                        BTreeMap::from([(
+                            "message_variant".to_string(),
+                            "check_digit".to_string(),
+                        )])
+                        .into(),
+                    );
+                }
+                notices.push(finding);
             }
+        }
+    }
+
+    // ── JPN_038: 法人番号 check digit outside V3 ──────────────────────────────
+    // V4 only recommends the 法人番号 and allows any agency_id, so JPN_032 is silent there.
+    // A 13-digit id is still almost certainly meant as one; a wrong check digit means a
+    // mistyped digit. Quality hint, never a conformance finding.
+    if !matches!(records.gtfs_jp_profile, GtfsJpProfile::V3) {
+        for agency in &records.agencies {
+            let Some(agency_id) = agency.agency_id.as_deref() else {
+                continue;
+            };
+            if !valid_v3_agency_id(agency_id) || corporate_number_check_digit_ok(agency_id) {
+                continue;
+            }
+            notices.push(notice(
+                ctr,
+                "JPN_038",
+                EntityType::Agency,
+                Some(agency_id.to_string()),
+                Some(agency_id.to_string()),
+                "agency.txt",
+                Some(agency.line),
+                Some("agency_id"),
+                Some(agency_id.to_string()),
+                Some("13-digit 法人番号 with a valid check digit".to_string()),
+                format!("agency_id '{agency_id}' looks like a 法人番号 but its check digit is wrong."),
+                "Check the 法人番号 against the National Tax Agency register; one digit is mistyped.",
+            ));
         }
     }
 
@@ -4981,8 +5650,8 @@ fn check_gtfs_jp(
                     Some("agency_lang"),
                     None,
                     None,
-                    "GTFS-JP v4'te agency_lang zorunludur ancak değer eksik.".to_string(),
-                    "agency.txt'teki agency_lang alanını doldurun.",
+                    "agency_lang is required in GTFS-JP v4 but the value is missing.".to_string(),
+                    "Fill in agency_lang in agency.txt.",
                 ));
             }
         }
@@ -4990,7 +5659,7 @@ fn check_gtfs_jp(
         // V4 requires the column but explicitly accepts 0 OR blank as a stop.
         // Invalid values remain owned by STP_008.
         for stop in &records.stops {
-            let raw_location_type = stop.row.get("location_type").map(String::as_str);
+            let raw_location_type = stop.row.get("location_type");
             if raw_location_type.is_none() {
                 jpn022_pending.push(notice(
                     ctr,
@@ -5003,8 +5672,8 @@ fn check_gtfs_jp(
                     Some("location_type"),
                     None,
                     None,
-                    "GTFS-JP v4'te location_type sütunu zorunludur ancak sütun eksik.".to_string(),
-                    "stops.txt'e location_type sütununu ekleyin; normal durak için 0 veya boş hücre geçerlidir.",
+                    "The location_type column is required in GTFS-JP v4 but the column is missing.".to_string(),
+                    "Add the location_type column to stops.txt; 0 or an empty cell is valid for an ordinary stop.",
                 ));
             }
         }
@@ -5039,8 +5708,8 @@ fn check_gtfs_jp(
                         Some(field),
                         None,
                         None,
-                        format!("GTFS-JP v4'te {field} zorunludur ancak değer eksik."),
-                        "feed_info.txt'teki ilgili zorunlu alanı doldurun.",
+                        format!("{field} is required in GTFS-JP v4 but the value is missing."),
+                        "Fill in the required field in feed_info.txt.",
                     ));
                 }
             }
@@ -5065,8 +5734,8 @@ fn check_gtfs_jp(
                     Some("feed_lang"),
                     Some(value.to_string()),
                     Some("ja".to_string()),
-                    "Açık GTFS-JP profilinde feed_lang değeri 'ja' olmalıdır.".to_string(),
-                    "feed_info.txt içindeki feed_lang değerini ja yapın.",
+                    "The selected GTFS-JP profile requires feed_lang to be 'ja'.".to_string(),
+                    "Set feed_info.feed_lang to ja.",
                 ));
             }
         }
@@ -5088,8 +5757,8 @@ fn check_gtfs_jp(
                         Some("agency_lang"),
                         Some(value.to_string()),
                         Some("ja".to_string()),
-                        "Açık GTFS-JP profilinde agency_lang değeri 'ja' olmalıdır.".to_string(),
-                        "agency.txt içindeki agency_lang değerini ja yapın.",
+                        "The selected GTFS-JP profile requires agency_lang to be 'ja'.".to_string(),
+                        "Set each non-empty agency_lang value to ja.",
                     ));
                 }
             }
@@ -5106,9 +5775,9 @@ fn check_gtfs_jp(
                     Some("agency_timezone"),
                     Some(timezone.to_string()),
                     Some("Asia/Tokyo".to_string()),
-                    "Açık GTFS-JP profilinde agency_timezone değeri Asia/Tokyo olmalıdır."
+                    "The selected GTFS-JP profile requires agency_timezone to be Asia/Tokyo."
                         .to_string(),
-                    "agency.txt içindeki agency_timezone değerini Asia/Tokyo yapın.",
+                    "Set agency_timezone to Asia/Tokyo.",
                 ));
             }
         }
@@ -5143,10 +5812,10 @@ fn check_gtfs_jp(
                 Some(currency.to_string()),
                 Some("JPY".to_string()),
                 format!(
-                    "Açık GTFS-JP profilinde currency_type değeri JPY olmalıdır; {count} ücret kaydı '{currency}' kullanıyor. Örnekler: {}.",
+                    "The selected GTFS-JP profile requires currency_type JPY; {count} fare records use '{currency}'. Examples: {}.",
                     examples.join(", ")
                 ),
-                "fare_attributes.txt içindeki currency_type değerini JPY yapın.",
+                "Set fare_attributes.currency_type to JPY.",
             );
             finding.details = Some(BTreeMap::from([
                 ("message_variant".to_string(), "aggregate".to_string()),
@@ -5203,10 +5872,10 @@ fn check_gtfs_jp(
                 Some(route_type.to_string()),
                 Some("3".to_string()),
                 format!(
-                    "GTFS-JP V3 otobüs profilinde route_type={route_type} kullanan {count} hat var; 3 olmalıdır. Örnekler: {}.",
+                    "The GTFS-JP V3 bus profile has {count} routes using route_type={route_type}; it must be 3. Examples: {}.",
                     examples.join(", ")
                 ),
-                "Açık V3 profilinde routes.txt içindeki route_type değerlerini 3 yapın.",
+                "Use route_type=3 for the V3 bus profile, or select the profile appropriate for multimodal data.",
             );
             finding.details = Some(BTreeMap::from([
                 ("message_variant".to_string(), "aggregate".to_string()),
@@ -5419,8 +6088,8 @@ fn check_gtfs_jp(
                 Some("office_name"),
                 None,
                 None,
-                format!("office_jp.txt'teki '{}' ofisinin office_name değeri boş — GTFS-JP'de zorunludur.", oj.office_id),
-                "office_jp.txt'te her office_id için office_name değerini doldurun.",
+                format!("The office_name of office '{}' in office_jp.txt is empty — required in GTFS-JP.", oj.office_id),
+                "Fill in office_name for every office_id in office_jp.txt.",
             ));
             }
         }
@@ -5462,21 +6131,21 @@ fn check_gtfs_jp(
         let fare_file_missing =
             availability.has_inventory() && !availability.present("fare_attributes.txt");
         let message = if fare_file_missing && matches!(records.gtfs_jp_profile, GtfsJpProfile::V4) {
-            "GTFS-JP V4'te fare_attributes.txt normalde zorunludur; ücretlerin tamamı bu formatta temsil edilemeyen karmaşık tarifelerden oluşuyorsa dosya dışarıda bırakılabilir. Elle inceleme gerekir; bu bilgi bulgusu puan düşürmez."
+            "fare_attributes.txt is normally required in GTFS-JP V4; it may be omitted when all fares are complex tariffs this format cannot represent. Manual review is needed; this informational finding does not lower the score."
         } else if fare_attributes_unusable {
             match records.gtfs_jp_profile {
                 GtfsJpProfile::V3 => {
-                    "GTFS-JP V3'te fare_attributes.txt zorunludur ancak dosya eksik, boş veya kullanılabilir kayıt içermiyor."
+                    "fare_attributes.txt is required in GTFS-JP V3 but the file is missing, empty or has no usable records."
                 }
                 GtfsJpProfile::V4 => {
-                    "GTFS-JP V4 ücret dosyası mevcut olsa da kullanılabilir fare_attributes kaydı içermiyor; karmaşık ücret istisnası boş veya bozuk dosyayı kapsamaz."
+                    "The GTFS-JP V4 fare file is present but has no usable fare_attributes records; the complex-fare exception does not cover an empty or broken file."
                 }
                 GtfsJpProfile::Auto => {
-                    "GTFS-JP ücret kapsamı için fare_attributes.txt eksik, boş veya kullanılabilir kayıt içermiyor."
+                    "fare_attributes.txt is missing, empty or has no usable records for GTFS-JP fare coverage."
                 }
             }
         } else {
-            "GTFS-JP feed'inde farklı ücret profilleri var ancak fare_rules.txt bunları hat veya bölgelere eşlemiyor."
+            "The GTFS-JP feed has different fare profiles but fare_rules.txt does not map them to routes or areas."
         };
         let missing_review = fare_file_missing && records.gtfs_jp_profile == GtfsJpProfile::V4;
         let unusable = fare_attributes_unusable;
@@ -5497,11 +6166,11 @@ fn check_gtfs_jp(
             None,
             None,
             message.to_string(),
-            "fare_attributes.txt'i ekleyin; hatlara/alanlara göre farklı ücret profilleri varsa fare_rules.txt ile bunları eşleyin.",
+            "Add fare_attributes.txt; when fare profiles differ by route or area, add fare_rules.txt to map them.",
         );
         if missing_review {
             finding.severity = gtfs_core::Severity::Bilgi;
-            finding.remediation = "Ücret tarifesinin MLIT karmaşık ücret istisnasına uyduğunu elle doğrulayın; uymuyorsa fare_attributes.txt ekleyin.".to_string().into();
+            finding.remediation = "Check manually that the fares meet the MLIT complex-fare exception; otherwise add fare_attributes.txt.".to_string().into();
         }
         finding.details = Some(BTreeMap::from([
             (
@@ -5533,8 +6202,8 @@ fn check_gtfs_jp(
             Some("feed_info"),
             None,
             None,
-            "GTFS-JP feed'inde feed_info.txt eksik — profil bunu (feed_lang=ja, yayıncı bilgisi) zorunlu kılar.".to_string(),
-            "feed_info.txt ekleyin ve feed_lang=ja ile yayıncı bilgilerini doldurun.",
+            "feed_info.txt is missing — GTFS-JP requires it (feed_lang=ja and publisher information).".to_string(),
+            "Add feed_info.txt with feed_lang=ja and publisher information.",
         ));
     }
 
@@ -5549,16 +6218,16 @@ fn check_gtfs_jp(
                 notices.push(notice(
                 ctr, "JPN_012", EntityType::Agency, None, None,
                 "agency_jp.txt", Some(aj.line), Some("agency_id"),
-                Some(String::new()), Some("dolu".to_string()),
-                "agency_jp.txt satırında agency_id eksik — GTFS-JP bu alanı zorunlu kılar.".to_string(),
-                "agency_jp.txt'teki her satırı agency.txt'te tanımlı bir agency_id ile eşleştirin.",
+                Some(String::new()), Some("non-empty".to_string()),
+                "agency_jp.txt row is missing agency_id.".to_string(),
+                "Set agency_jp.txt agency_id to an agency_id defined in agency.txt.",
             ));
             }
         }
 
         // ── JPN_013: agency_zip_number format ────────────────────────────────────
         for aj in &records.agency_jp {
-            let Some(raw) = aj.row.get("agency_zip_number").map(String::as_str) else {
+            let Some(raw) = aj.row.get("agency_zip_number") else {
                 continue;
             };
             let raw = raw.trim();
@@ -5567,9 +6236,9 @@ fn check_gtfs_jp(
                 ctr, "JPN_013", EntityType::Agency,
                 aj.agency_id.clone(), aj.agency_id.clone(),
                 "agency_jp.txt", Some(aj.line), Some("agency_zip_number"),
-                Some(raw.to_string()), Some("7 ASCII rakam".to_string()),
-                format!("agency_zip_number '{}' geçersiz; GTFS-JP posta kodunu tire olmadan 7 rakam olarak ister.", raw),
-                "agency_zip_number değerini tire olmadan 7 ASCII rakam olarak girin.",
+                Some(raw.to_string()), Some("7 ASCII digits".to_string()),
+                format!("agency_zip_number '{}' is invalid; GTFS-JP wants the postal code as 7 digits without a hyphen.", raw),
+                "Enter agency_zip_number as 7 ASCII digits without a hyphen.",
             ));
             }
         }
@@ -5583,10 +6252,11 @@ fn check_gtfs_jp(
                     notices.push(notice(
                     ctr, "JPN_014", EntityType::Agency, None, None,
                     "office_jp.txt", Some(office.line), Some("office_id"),
-                    Some(String::new()), Some("dolu ve tekil".to_string()),
-                    "office_jp.txt satırında office_id eksik — her ofis kaydı benzersiz bir kimlik taşımalıdır.".to_string(),
-                    "office_jp.txt'teki her satıra benzersiz bir office_id girin.",
+                    Some(String::new()), Some("non-empty and unique".to_string()),
+                    "office_jp.txt row is missing office_id — every office record must carry a unique identifier.".to_string(),
+                    "Enter a unique office_id on every row of office_jp.txt.",
                 ));
+                    jp_record_issue(notices.last_mut(), "empty", None);
                     continue;
                 }
                 if let Some(first_line) = office_ids.insert(office_id, office.line) {
@@ -5602,11 +6272,12 @@ fn check_gtfs_jp(
                         Some(office_id.to_string()),
                         Some("unique".to_string()),
                         format!(
-                            "office_id '{}' tekrarlanıyor (ilk görünüm: satır {}).",
+                            "office_id '{}' repeats (first seen: line {}).",
                             office_id, first_line
                         ),
-                        "Her ofis kaydı için benzersiz bir office_id kullanın.",
+                        "Use a unique office_id for each office record.",
                     ));
+                    jp_record_issue(notices.last_mut(), "duplicate", Some(first_line));
                 }
             }
         }
@@ -5635,10 +6306,11 @@ fn check_gtfs_jp(
                         Some(route.line),
                         Some("route_id"),
                         Some(String::new()),
-                        Some("routes.txt'te tanımlı route_id".to_string()),
-                        "routes_jp.txt satırında route_id eksik.".to_string(),
-                        "routes_jp.txt'te routes.txt'te tanımlı bir route_id kullanın.",
+                        Some("route_id defined in routes.txt".to_string()),
+                        "routes_jp.txt row is missing route_id.".to_string(),
+                        "Use a route_id in routes_jp.txt that is defined in routes.txt.",
                     ));
+                    jp_record_issue(notices.last_mut(), "empty", None);
                     continue;
                 }
                 if let Some(first_line) = jp_route_ids.insert(route_id, route.line) {
@@ -5654,11 +6326,12 @@ fn check_gtfs_jp(
                         Some(route_id.to_string()),
                         Some("unique".to_string()),
                         format!(
-                            "routes_jp.txt route_id '{}' tekrarlanıyor (ilk görünüm: satır {}).",
+                            "routes_jp.txt route_id '{}' repeats (first seen: line {}).",
                             route_id, first_line
                         ),
-                        "Her routes_jp kaydı için benzersiz bir route_id kullanın.",
+                        "Use a unique route_id for each routes_jp record.",
                     ));
+                    jp_record_issue(notices.last_mut(), "duplicate", Some(first_line));
                 }
                 if !route_ids.contains(route_id) {
                     notices.push(notice(
@@ -5673,11 +6346,12 @@ fn check_gtfs_jp(
                         Some(route_id.to_string()),
                         None,
                         format!(
-                            "routes_jp.txt route_id '{}' routes.txt'te tanımlı değil.",
+                            "routes_jp.txt route_id '{}' is not defined in routes.txt.",
                             route_id
                         ),
-                        "route_id değerini routes.txt'te tanımlı bir rota ile eşleştirin.",
+                        "Match route_id to a route defined in routes.txt.",
                     ));
+                    jp_record_issue(notices.last_mut(), "undefined", None);
                 }
             }
         }
@@ -5701,10 +6375,10 @@ fn check_gtfs_jp(
                         Some(date.to_string()),
                         Some("YYYYMMDD".to_string()),
                         format!(
-                            "pattern_jp.txt route_update_date '{}' geçerli bir tarih değil.",
+                            "pattern_jp.txt route_update_date '{}' is not a valid date.",
                             date
                         ),
-                        "route_update_date değerini geçerli bir YYYYMMDD tarihi olarak girin.",
+                        "Set route_update_date in pattern_jp.txt, or in a legacy routes_jp.txt feed, to a valid YYYYMMDD date.",
                     ));
                 }
             }
@@ -5725,10 +6399,10 @@ fn check_gtfs_jp(
                             Some(date.to_string()),
                             Some("YYYYMMDD".to_string()),
                             format!(
-                                "routes_jp.txt route_update_date '{}' geçerli bir tarih değil.",
+                                "routes_jp.txt route_update_date '{}' is not a valid date.",
                                 date
                             ),
-                            "route_update_date değerini geçerli bir YYYYMMDD tarihi olarak girin.",
+                            "Set route_update_date in pattern_jp.txt, or in a legacy routes_jp.txt feed, to a valid YYYYMMDD date.",
                         ));
                     }
                 }
@@ -5744,10 +6418,11 @@ fn check_gtfs_jp(
                     notices.push(notice(
                     ctr, "JPN_017", EntityType::Row, None, None,
                     "pattern_jp.txt", Some(pattern.line), Some("jp_pattern_id"),
-                    Some(String::new()), Some("dolu ve tekil".to_string()),
-                    "pattern_jp.txt satırında jp_pattern_id eksik — dosya mevcutsa bu alan zorunludur.".to_string(),
-                    "pattern_jp.txt'teki her satıra benzersiz bir jp_pattern_id girin.",
+                    Some(String::new()), Some("non-empty and unique".to_string()),
+                    "pattern_jp.txt row is missing jp_pattern_id — the field is required when the file is present.".to_string(),
+                    "Enter a unique jp_pattern_id on every row of pattern_jp.txt.",
                 ));
+                    jp_record_issue(notices.last_mut(), "empty", None);
                     continue;
                 }
                 if let Some(first_line) = pattern_ids.insert(pattern_id, pattern.line) {
@@ -5763,11 +6438,12 @@ fn check_gtfs_jp(
                         Some(pattern_id.to_string()),
                         Some("unique".to_string()),
                         format!(
-                            "jp_pattern_id '{}' tekrarlanıyor (ilk görünüm: satır {}).",
+                            "jp_pattern_id '{}' repeats (first seen: line {}).",
                             pattern_id, first_line
                         ),
-                        "Her duruş paterni için benzersiz bir jp_pattern_id kullanın.",
+                        "Use a unique jp_pattern_id for each stop pattern.",
                     ));
+                    jp_record_issue(notices.last_mut(), "duplicate", Some(first_line));
                 }
             }
         }
@@ -5801,10 +6477,10 @@ fn check_gtfs_jp(
                         Some(pattern_id.to_string()),
                         None,
                         format!(
-                            "'{}' seferindeki jp_pattern_id '{}' pattern_jp.txt'te tanımlı değil.",
+                            "The jp_pattern_id of trip '{}', '{}', is not defined in pattern_jp.txt.",
                             trip.trip_id, pattern_id
                         ),
-                        "jp_pattern_id değerini pattern_jp.txt'te tanımlı bir paterne bağlayın.",
+                        "Point trips.jp_pattern_id to a jp_pattern_id defined in pattern_jp.txt.",
                     ));
                 }
             }
@@ -5934,9 +6610,10 @@ fn check_gtfs_jp(
                     "translations.txt", Some(translation.line), Some("record_id|record_sub_id|field_name"),
                     translation.record_id.clone().or_else(|| translation.field_value.clone()).or_else(|| Some(translation.field_name.clone())),
                     None,
-                    "ja-Hrkt çevirisi geçerli bir tablo alanını veya mevcut GTFS kaydını göstermiyor.".to_string(),
-                    "table_name, field_name, record_id ve stop_times için record_sub_id değerlerini kaynak GTFS kayıtlarıyla eşleştirin.",
+                    "GTFS-JP kana translation points to an invalid field, record, or sub-record.".to_string(),
+                    "Correct the ja-Hrkt translation table, field, record_id, and record_sub_id references.",
                 ));
+                jp_translation_target(notices.last_mut(), translation, "invalid_target", None);
             }
         }
     }
@@ -5947,7 +6624,6 @@ fn check_gtfs_jp(
             if let Some(url) = office
                 .row
                 .get("office_url")
-                .map(String::as_str)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
@@ -5962,19 +6638,18 @@ fn check_gtfs_jp(
                         Some(office.line),
                         Some("office_url"),
                         Some(url.to_string()),
-                        Some("http:// veya https:// URL".to_string()),
+                        Some("http:// or https:// URL".to_string()),
                         format!(
-                            "office_url '{}' geçerli bir http/https URL'si gibi görünmüyor.",
+                            "office_url '{}' does not look like a valid http/https URL.",
                             url
                         ),
-                        "office_url için geçerli bir http/https URL'si kullanın.",
+                        "Use a valid http/https URL for office_url.",
                     ));
                 }
             }
             if let Some(phone) = office
                 .row
                 .get("office_phone")
-                .map(String::as_str)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
@@ -5993,12 +6668,12 @@ fn check_gtfs_jp(
                         Some(office.line),
                         Some("office_phone"),
                         Some(phone.to_string()),
-                        Some("telefon numarası".to_string()),
+                        Some("phone number".to_string()),
                         format!(
-                            "office_phone '{}' geçerli bir telefon numarası gibi görünmüyor.",
+                            "office_phone '{}' does not look like a valid phone number.",
                             phone
                         ),
-                        "office_phone alanına aranabilir bir telefon numarası girin.",
+                        "Enter a callable phone number in office_phone.",
                     ));
                 }
             }
@@ -6024,10 +6699,11 @@ fn check_gtfs_jp(
                     Some(translation.line),
                     Some("translation"),
                     Some(translation.translation.clone()),
-                    Some("dolu Japonca kana".to_string()),
-                    "GTFS-JP ja-Hrkt çevirisi boş.".to_string(),
-                    "ja-Hrkt translation alanını Hiragana veya Katakana okumasıyla doldurun.",
+                    Some("non-empty Japanese kana".to_string()),
+                    "The GTFS-JP ja-Hrkt translation is empty.".to_string(),
+                    "Fill in the ja-Hrkt translation with a Hiragana or Katakana reading.",
                 ));
+                jp_translation_target(notices.last_mut(), translation, "empty", None);
                 continue;
             }
             let key = format!(
@@ -6052,11 +6728,17 @@ fn check_gtfs_jp(
                         Some(translation.translation.clone()),
                         Some(previous.clone()),
                         format!(
-                            "Aynı ja-Hrkt çeviri hedefi ilk satır {} ile çelişiyor.",
+                            "The same ja-Hrkt translation target conflicts with the first row {}.",
                             first_line
                         ),
-                        "Aynı çeviri hedefi için tek ve tutarlı bir kana değeri bırakın.",
+                        "Keep one consistent kana value for the same translation target.",
                     ));
+                    jp_translation_target(
+                        notices.last_mut(),
+                        translation,
+                        "conflict",
+                        Some(*first_line),
+                    );
                 }
             } else {
                 seen.insert(key, (translation.translation.clone(), translation.line));
@@ -6073,9 +6755,10 @@ fn check_gtfs_jp(
                     Some("translation"),
                     Some(translation.translation.clone()),
                     Some("Hiragana/Katakana".to_string()),
-                    "ja-Hrkt çevirisi Hiragana veya Katakana içermiyor; yalnız Kanji yeterli değildir.".to_string(),
-                    "ja-Hrkt translation alanına Japonca okunuşu yazın.",
+                    "The ja-Hrkt translation contains no Hiragana or Katakana; Kanji alone is not enough.".to_string(),
+                    "Write the Japanese reading in the ja-Hrkt translation.",
                 ));
+                jp_translation_target(notices.last_mut(), translation, "no_kana", None);
             }
         }
     }
@@ -6092,6 +6775,45 @@ fn check_gtfs_jp(
                     records.gtfs_jp_profile.as_str().to_string(),
                 );
         }
+    }
+}
+
+/// JPN_014/015/017 planner context: empty, duplicate (with the first row) or undefined.
+/// The engine had these only in its Turkish message; this only adds `details` keys.
+fn jp_record_issue(finding: Option<&mut Notice>, issue: &str, first_line: Option<u64>) {
+    let Some(finding) = finding else { return };
+    let details = finding.details.get_or_insert_with(Default::default);
+    details.insert("issue".to_string(), issue.to_string());
+    if let Some(line) = first_line {
+        details.insert("first_line".to_string(), line.to_string());
+    }
+}
+
+/// JPN_019/JPN_021 planner context: which translated name the kana row belongs to (table,
+/// field, record or source text) and, for a conflict, the line of the other reading.
+/// Only adds `details` keys; the finding itself is unchanged.
+fn jp_translation_target(
+    finding: Option<&mut Notice>,
+    translation: &crate::k2::translations::TranslationRecord,
+    issue: &str,
+    other_line: Option<u64>,
+) {
+    let Some(finding) = finding else { return };
+    let details = finding.details.get_or_insert_with(Default::default);
+    details.insert("issue".to_string(), issue.to_string());
+    details.insert("table_name".to_string(), translation.table_name.clone());
+    details.insert("field_name".to_string(), translation.field_name.clone());
+    for (key, value) in [
+        ("record_id", &translation.record_id),
+        ("record_sub_id", &translation.record_sub_id),
+        ("field_value", &translation.field_value),
+    ] {
+        if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+            details.insert(key.to_string(), value.to_string());
+        }
+    }
+    if let Some(line) = other_line {
+        details.insert("other_line".to_string(), line.to_string());
     }
 }
 
@@ -6115,6 +6837,7 @@ fn check_fare_leg_join_rules(
     }
 
     for rec in &records.fare_leg_join_rules {
+        let first_notice = notices.len();
         // ── Network fields: unconditionally Required + FK ────────────────────
         for (value, field, rule) in [
             (&rec.from_network_id, "from_network_id", "FLJ_001"),
@@ -6132,8 +6855,8 @@ fn check_fare_leg_join_rules(
                     Some(field),
                     Some(String::new()),
                     None,
-                    format!("fare_leg_join_rules.txt satırında {field} zorunludur."),
-                    "networks.txt veya routes.network_id içinde tanımlı bir ağ kodu girin.",
+                    format!("{field} is required on a fare_leg_join_rules.txt row."),
+                    "Enter a network id defined in networks.txt or routes.network_id.",
                 ));
             } else if !map.network_ids.contains(value.as_str()) {
                 notices.push(notice(
@@ -6147,8 +6870,8 @@ fn check_fare_leg_join_rules(
                     Some(field),
                     Some(value.clone()),
                     None,
-                    format!("'{value}' ağ kodu networks.txt/routes.txt içinde tanımlı değil."),
-                    "networks.txt veya routes.network_id içinde tanımlı bir ağ kodu kullanın.",
+                    format!("Network code '{value}' is not defined in networks.txt/routes.txt."),
+                    "Use a network id defined in networks.txt or routes.network_id.",
                 ));
             }
         }
@@ -6184,8 +6907,8 @@ fn check_fare_leg_join_rules(
                         Some(field),
                         Some(String::new()),
                         None,
-                        format!("{other_field} tanımlıyken {field} da zorunludur."),
-                        "İki durak alanını birlikte doldurun ya da ikisini de boş bırakın.",
+                        format!("{field} is also required when {other_field} is set."),
+                        "Fill in both stop fields or leave both empty.",
                     ));
                 }
                 continue;
@@ -6206,8 +6929,8 @@ fn check_fare_leg_join_rules(
                     Some(field),
                     Some(value.clone()),
                     None,
-                    format!("'{value}' durağı stops.txt'te tanımlı değil."),
-                    "stops.txt'te tanımlı bir stop_id kullanın.",
+                    format!("Stop '{value}' is not defined in stops.txt."),
+                    "Use a stop_id defined in stops.txt.",
                 )),
                 Some(stop) if !matches!(stop.location_type.unwrap_or(0), 0 | 1) => {
                     notices.push(notice(
@@ -6222,15 +6945,20 @@ fn check_fare_leg_join_rules(
                         Some(value.clone()),
                         Some("location_type 0 or 1".to_string()),
                         format!(
-                            "'{value}' bir durak veya istasyon değil (location_type={}).",
+                            "'{value}' is not a stop or station (location_type={}).",
                             stop.location_type.unwrap_or(0)
                         ),
-                        "Durak (location_type 0/boş) veya istasyon (location_type=1) gösterin.",
+                        "Point at a stop (location_type 0/empty) or a station (location_type=1).",
                     ));
                 }
                 Some(_) => {}
             }
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::fare_leg_join_rules::FARE_LEG_JOIN_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 }
 
@@ -6257,6 +6985,7 @@ fn check_route_networks(
         .collect();
 
     for rec in &records.route_networks {
+        let first_notice = notices.len();
         let eid = Some(rec.route_id.clone()).filter(|s| !s.is_empty());
 
         // NET_002: network_id — Required + must be defined in networks.txt.
@@ -6272,8 +7001,8 @@ fn check_route_networks(
                 Some("network_id"),
                 Some(String::new()),
                 None,
-                "route_networks.txt satırında network_id zorunludur.".to_string(),
-                "networks.txt'te tanımlı bir network_id girin.",
+                "network_id is required on a route_networks.txt row.".to_string(),
+                "Enter a network_id defined in networks.txt.",
             ));
         } else if !declared.contains(rec.network_id.as_str()) {
             notices.push(notice(
@@ -6288,10 +7017,10 @@ fn check_route_networks(
                 Some(rec.network_id.clone()),
                 None,
                 format!(
-                    "'{}' ağ kodu networks.txt'te tanımlı değil.",
+                    "Network code '{}' is not defined in networks.txt.",
                     rec.network_id
                 ),
-                "networks.txt'te tanımlı bir network_id kullanın.",
+                "Use a network_id defined in networks.txt.",
             ));
         }
 
@@ -6308,8 +7037,8 @@ fn check_route_networks(
                 Some("route_id"),
                 Some(String::new()),
                 None,
-                "route_networks.txt satırında route_id zorunludur.".to_string(),
-                "routes.txt'te tanımlı bir route_id girin.",
+                "route_id is required on a route_networks.txt row.".to_string(),
+                "Enter a route_id defined in routes.txt.",
             ));
         } else if !map.routes.contains_key(rec.route_id.as_str()) {
             notices.push(notice(
@@ -6323,10 +7052,15 @@ fn check_route_networks(
                 Some("route_id"),
                 Some(rec.route_id.clone()),
                 None,
-                format!("'{}' hattı routes.txt'te tanımlı değil.", rec.route_id),
-                "routes.txt'te tanımlı bir route_id kullanın.",
+                format!("Route '{}' is not defined in routes.txt.", rec.route_id),
+                "Use a route_id defined in routes.txt.",
             ));
         }
+        crate::k2::common::add_row_fields(
+            &rec.row,
+            crate::k2::route_networks::ROUTE_NETWORK_FIELDS,
+            &mut notices[first_notice..],
+        );
     }
 }
 
@@ -6343,9 +7077,11 @@ fn check_attributions(
     // notices across 5 feeds and none said how many rows were affected.
     let mut both_refs_count: u64 = 0;
     let mut both_refs_first: Option<u64> = None;
+    let mut both_refs_org: Option<String> = None;
 
     for rec in &records.attributions {
         let eid = rec.attribution_id.clone();
+        let first_notice = notices.len();
 
         // ATR_010: agency_id cross-reference — attribution's agency_id was not found in agency.txt.
         if let Some(ref aid) = rec.agency_id {
@@ -6361,8 +7097,8 @@ fn check_attributions(
                     Some("agency_id"),
                     Some(aid.clone()),
                     None,
-                    format!("'{}' işletici kodu agency.txt'te tanımlı değil.", aid),
-                    "Geçerli bir agency_id kullanın.",
+                    format!("Agency code '{}' is not defined in agency.txt.", aid),
+                    "Use an agency_id that exists in agency.txt.",
                 ));
             }
         }
@@ -6381,8 +7117,8 @@ fn check_attributions(
                     Some("route_id"),
                     Some(rid.clone()),
                     None,
-                    format!("'{}' hattı routes.txt'te tanımlı değil.", rid),
-                    "Geçerli bir route_id kullanın.",
+                    format!("Route '{}' is not defined in routes.txt.", rid),
+                    "Use a route_id that exists in routes.txt.",
                 ));
             }
         }
@@ -6401,8 +7137,8 @@ fn check_attributions(
                     Some("trip_id"),
                     Some(tid.clone()),
                     None,
-                    format!("'{}' sefer kodu trips.txt'te tanımlı değil.", tid),
-                    "Geçerli bir trip_id kullanın.",
+                    format!("Trip code '{}' is not defined in trips.txt.", tid),
+                    "Use a trip_id that exists in trips.txt.",
                 ));
             }
         }
@@ -6416,6 +7152,16 @@ fn check_attributions(
             both_refs_count += 1;
             if both_refs_first.is_none() {
                 both_refs_first = Some(rec.line);
+                both_refs_org = Some(rec.organization_name.clone()).filter(|v| !v.is_empty());
+            }
+        }
+        // Planner context (ATR_010-012): whose attribution points at the missing record.
+        if !rec.organization_name.is_empty() {
+            for finding in &mut notices[first_notice..] {
+                finding.details.get_or_insert_with(Default::default).insert(
+                    "organization_name".to_string(),
+                    rec.organization_name.clone(),
+                );
             }
         }
     }
@@ -6434,11 +7180,15 @@ fn check_attributions(
             Some(format!("{both_refs_count} rows")),
             Some("at most one may be set (agency_id/route_id/trip_id)".to_string()),
             format!(
-                "attributions.txt dosyasındaki {both_refs_count} kayıtta agency_id, route_id ve \
-                 trip_id alanlarından birden fazlası dolu (ör. satır {first})."
+                "attributions.txt has {both_refs_count} records with more than one of agency_id, route_id and trip_id set (e.g. line {first})."
             ),
-            "Bu alanlardan yalnızca birini doldurun.",
+            "Fill in only one of these attribution reference fields.",
         ));
+        if let (Some(org), Some(last)) = (both_refs_org, notices.last_mut()) {
+            last.details
+                .get_or_insert_with(Default::default)
+                .insert("example_organization".to_string(), org);
+        }
     }
 }
 
@@ -6472,15 +7222,24 @@ fn check_xfl(
                     Some("trip_id"),
                     Some(rec.trip_id.to_string()),
                     None,
-                    format!("'{}' hattının{} seferi tanımlanmış ama çalışma saatleri girilmemiş (stop_times.txt'te kayıt yok).",
+                    format!("Route '{}' trip{} is defined but has no running times (no record in stop_times.txt).",
                         ti_xfl.route_id(rec),
                         ti_xfl.headsign(rec)
                             .filter(|h| !h.is_empty())
-                            .map(|h| format!(" '{}' istikametli", h))
+                            .map(|h| format!(" towards '{}'", h))
                             .unwrap_or_default(),
                     ),
-                    "Bu sefer için stop_times kayıtları ekleyin.",
+                    "Add stop_times records for this trip.",
                 ));
+                // Planner context: a trip without times is found by its route, headsign and
+                // calendar (details only).
+                let service = ti_xfl.service_id(rec);
+                if let (Some(finding), false) = (notices.last_mut(), service.is_empty()) {
+                    finding
+                        .details
+                        .get_or_insert_with(Default::default)
+                        .insert("service_id".to_string(), service.to_string());
+                }
             }
         }
     }
@@ -6498,7 +7257,7 @@ fn check_xfl(
                 .unwrap_or(0)
                 == 1
             {
-                notices.push(notice(
+                let mut n033 = notice(
                     ctr,
                     "STM_033",
                     EntityType::Trip,
@@ -6510,11 +7269,35 @@ fn check_xfl(
                     Some("1".to_string()),
                     Some("≥ 2".to_string()),
                     format!(
-                        "'{}' seferinin stop_times.txt'te yalnızca 1 durağı var; sefer kullanılamaz.",
+                        "Trip '{}' has only 1 stop in stop_times.txt; the trip cannot be used.",
                         rec.trip_id
                     ),
-                    "Sefere en az iki durak durağı ekleyin.",
-                ));
+                    "Add at least two stops to the trip in stop_times.txt.",
+                );
+                // Planner context: the trip's only stop and its time.
+                if let Some(row) = records
+                    .stop_times_index
+                    .sorted_stops(&rec.trip_id)
+                    .and_then(|rows| rows.first())
+                {
+                    let mut d = BTreeMap::new();
+                    d.insert(
+                        "stop_id".to_string(),
+                        records.stop_times_index.stop_id_of(row).to_string(),
+                    );
+                    if let Some(seq) = row.stop_sequence() {
+                        d.insert("stop_sequence".to_string(), seq.to_string());
+                    }
+                    let hms = |(h, m, s): (u32, u32, u32)| format!("{h:02}:{m:02}:{s:02}");
+                    if let Some(t) = row.arrival_time() {
+                        d.insert("arrival".to_string(), hms(t));
+                    }
+                    if let Some(t) = row.departure_time() {
+                        d.insert("departure".to_string(), hms(t));
+                    }
+                    n033.details = Some(d.into());
+                }
+                notices.push(n033);
             }
         }
     }
@@ -6544,8 +7327,8 @@ fn check_xfl(
                         Some(field),
                         Some(stop_id.to_string()),
                         None,
-                        format!("{field} '{stop_id}' stops.txt'te tanımlı değil."),
-                        "Geçerli bir stop_id kullanın.",
+                        format!("{field} '{stop_id}' is not defined in stops.txt."),
+                        "Use a valid stop_id.",
                     ));
                 }
             }
@@ -6569,6 +7352,7 @@ fn check_xfl(
     {
         use crate::k2::common::require_nonempty;
         for r in &records.areas {
+            let first_notice = notices.len();
             require_nonempty(
                 &r.row,
                 "area_id",
@@ -6577,10 +7361,15 @@ fn check_xfl(
                 (!r.area_id.is_empty()).then(|| r.area_id.clone()),
                 "areas.txt",
                 r.line,
-                "areas.txt'te area_id zorunludur.".to_string(),
-                "Her alana benzersiz bir area_id verin.",
+                "area_id is required in areas.txt.".to_string(),
+                "Give every area a unique area_id.",
                 notices,
                 ctr,
+            );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::areas::AREA_FIELDS,
+                &mut notices[first_notice..],
             );
         }
         for r in &records.calendars {
@@ -6595,11 +7384,12 @@ fn check_xfl(
             ] {
                 require_nonempty(&r.row, day, "CAL_025", EntityType::Row,
                     (!r.service_id.is_empty()).then(|| r.service_id.clone()), "calendar.txt", r.line,
-                    format!("service_id '{}' için '{day}' alanı boş; gün alanları zorunludur (0 veya 1).", r.service_id),
-                    "Haftanın her günü için 0 ya da 1 girin.", notices, ctr);
+                    format!("The '{day}' field is empty for service_id '{}'; weekday fields are required (0 or 1).", r.service_id),
+                    "Enter 0 or 1 for every day of the week.", notices, ctr);
             }
         }
         for r in &records.fare_media {
+            let first_notice = notices.len();
             require_nonempty(
                 &r.row,
                 "fare_media_id",
@@ -6608,13 +7398,19 @@ fn check_xfl(
                 (!r.fare_media_id.is_empty()).then(|| r.fare_media_id.clone()),
                 "fare_media.txt",
                 r.line,
-                "fare_media_id zorunludur.".to_string(),
-                "Her ücret aracına benzersiz bir fare_media_id verin.",
+                "fare_media_id is required.".to_string(),
+                "Give every fare media a unique fare_media_id.",
                 notices,
                 ctr,
             );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::fare_media::FARE_MEDIA_FIELDS,
+                &mut notices[first_notice..],
+            );
         }
         for r in &records.networks {
+            let first_notice = notices.len();
             require_nonempty(
                 &r.row,
                 "network_id",
@@ -6623,13 +7419,19 @@ fn check_xfl(
                 (!r.network_id.is_empty()).then(|| r.network_id.clone()),
                 "networks.txt",
                 r.line,
-                "networks.txt'te network_id zorunludur.".to_string(),
-                "Her ağa benzersiz bir network_id verin.",
+                "network_id is required in networks.txt.".to_string(),
+                "Give every network a unique network_id.",
                 notices,
                 ctr,
             );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::networks::NETWORK_FIELDS,
+                &mut notices[first_notice..],
+            );
         }
         for r in &records.rider_categories {
+            let before = notices.len();
             require_nonempty(
                 &r.row,
                 "rider_category_id",
@@ -6638,10 +7440,15 @@ fn check_xfl(
                 (!r.rider_category_id.is_empty()).then(|| r.rider_category_id.clone()),
                 "rider_categories.txt",
                 r.line,
-                "rider_category_id zorunludur.".to_string(),
-                "Her yolcu kategorisine benzersiz bir rider_category_id verin.",
+                "rider_category_id is required.".to_string(),
+                "Give every rider category a unique rider_category_id.",
                 notices,
                 ctr,
+            );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::rider_categories::RIDER_CATEGORY_FIELDS,
+                &mut notices[before..],
             );
         }
         // These records do not retain raw rows; K2 therefore carries the file-level
@@ -6669,7 +7476,7 @@ fn check_xfl(
                     Some(line),
                     Some(field),
                     Some(String::new()),
-                    Some("(dolu)".to_string()),
+                    Some("(non-empty)".to_string()),
                     msg,
                     fix,
                 ));
@@ -6686,8 +7493,8 @@ fn check_xfl(
                     "location_groups.txt",
                     "location_group_id",
                     r.line,
-                    "location_groups.txt'te location_group_id zorunludur.".to_string(),
-                    "Her konum grubuna benzersiz bir location_group_id verin.",
+                    "location_group_id is required in location_groups.txt.".to_string(),
+                    "Give every location group a unique location_group_id.",
                     notices,
                     ctr,
                 );
@@ -6698,33 +7505,52 @@ fn check_xfl(
                 .location_group_stops_has_location_group_id
                 .unwrap_or(true)
             {
+                let before = notices.len();
                 emit_empty(
                     r.location_group_id.trim().is_empty(),
                     "XFL_033",
                     "location_group_stops.txt",
                     "location_group_id",
                     r.line,
-                    "location_group_stops.txt'te location_group_id zorunludur.".to_string(),
-                    "Satırı bir location_group_id'ye bağlayın.",
+                    "location_group_id is required in location_group_stops.txt.".to_string(),
+                    "Attach the row to a location_group_id.",
                     notices,
                     ctr,
                 );
+                // Planner context: the other side of the row.
+                if notices.len() > before && !r.stop_id.trim().is_empty() {
+                    if let Some(last) = notices.last_mut() {
+                        last.details
+                            .get_or_insert_with(Default::default)
+                            .insert("stop_id".to_string(), r.stop_id.clone());
+                    }
+                }
             }
             if records.location_group_stops_has_stop_id.unwrap_or(true) {
+                let before = notices.len();
                 emit_empty(
                     r.stop_id.trim().is_empty(),
                     "XFL_034",
                     "location_group_stops.txt",
                     "stop_id",
                     r.line,
-                    "location_group_stops.txt'te stop_id zorunludur.".to_string(),
-                    "Satırı bir stop_id'ye bağlayın.",
+                    "stop_id is required in location_group_stops.txt.".to_string(),
+                    "Attach the row to a stop_id.",
                     notices,
                     ctr,
                 );
+                // Planner context: the other side of the row.
+                if notices.len() > before && !r.location_group_id.trim().is_empty() {
+                    if let Some(last) = notices.last_mut() {
+                        last.details
+                            .get_or_insert_with(Default::default)
+                            .insert("location_group_id".to_string(), r.location_group_id.clone());
+                    }
+                }
             }
         }
         for r in &records.stop_areas {
+            let first_notice = notices.len();
             require_nonempty(
                 &r.row,
                 "area_id",
@@ -6733,8 +7559,8 @@ fn check_xfl(
                 None,
                 "stop_areas.txt",
                 r.line,
-                "stop_areas.txt'te area_id zorunludur.".to_string(),
-                "Satırı bir area_id'ye bağlayın.",
+                "area_id is required in stop_areas.txt.".to_string(),
+                "Attach the row to an area_id.",
                 notices,
                 ctr,
             );
@@ -6746,13 +7572,19 @@ fn check_xfl(
                 None,
                 "stop_areas.txt",
                 r.line,
-                "stop_areas.txt'te stop_id zorunludur.".to_string(),
-                "Satırı bir stop_id'ye bağlayın.",
+                "stop_id is required in stop_areas.txt.".to_string(),
+                "Attach the row to a stop_id.",
                 notices,
                 ctr,
             );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::stop_areas::STOP_AREA_FIELDS,
+                &mut notices[first_notice..],
+            );
         }
         for r in &records.timeframes {
+            let before = notices.len();
             require_nonempty(
                 &r.row,
                 "service_id",
@@ -6761,10 +7593,15 @@ fn check_xfl(
                 (!r.timeframe_group_id.is_empty()).then(|| r.timeframe_group_id.clone()),
                 "timeframes.txt",
                 r.line,
-                "timeframes.txt'te service_id zorunludur.".to_string(),
-                "Her zaman dilimini calendar'da tanımlı bir service_id'ye bağlayın.",
+                "service_id is required in timeframes.txt.".to_string(),
+                "Attach every timeframe to a service_id defined in the calendar.",
                 notices,
                 ctr,
+            );
+            crate::k2::common::add_row_fields(
+                &r.row,
+                crate::k2::timeframes::TIMEFRAME_FIELDS,
+                &mut notices[before..],
             );
         }
     }
@@ -6779,7 +7616,7 @@ fn check_xfl(
         let mut has_boarding_area: HashSet<&str> = HashSet::new();
         for rec in &records.stops {
             if rec.location_type == Some(4) {
-                if let Some(parent) = rec.row.get("parent_station").map(String::as_str) {
+                if let Some(parent) = rec.row.get("parent_station") {
                     if !parent.trim().is_empty() {
                         has_boarding_area.insert(parent.trim());
                     }
@@ -6801,11 +7638,10 @@ fn check_xfl(
                         "pathways.txt", Some(rec.line), Some(field),
                         Some(stop_id.to_string()), None,
                         format!(
-                            "pathway '{}' {field}='{stop_id}' platformuna bağlanıyor ama o platformun \
-                             boarding area'ları tanımlı — pathway'ler boarding area'lara bağlanmalıdır.",
+                            "pathway '{}' links to platform {field}='{stop_id}', but that platform has boarding areas — pathways must link to the boarding areas.",
                             rec.pathway_id
                         ),
-                        "Pathway'i platformun boarding area'sına (location_type=4) bağlayın.",
+                        "Connect the pathway to the platform's boarding area (location_type=4).",
                     ));
                 }
             }
@@ -6843,9 +7679,9 @@ fn check_xfl(
                         Some(stop_id.to_string()),
                         Some("stop_access ≠ 1".to_string()),
                         format!(
-                            "{field} '{stop_id}' stop_access=1 ile işaretli (sokaktan doğrudan erişilir); böyle bir durak pathway uç noktası olamaz.",
+                            "{field} '{stop_id}' is marked stop_access=1 (reached directly from the street); such a stop cannot be a pathway endpoint.",
                         ),
-                        "Durağın stop_access değerini 0 yapın ya da bu pathway kaydını kaldırın.",
+                        "Set the stop stop_access to 0, or remove this pathway record.",
                     ));
                 }
                 if stop.location_type == Some(1) {
@@ -6861,9 +7697,9 @@ fn check_xfl(
                         Some(stop_id.to_string()),
                         Some("location_type 0, 2, 3 or 4".to_string()),
                         format!(
-                            "{field} '{stop_id}' bir istasyon (location_type=1); pathway uç noktası peron, giriş/çıkış, ara düğüm veya biniş alanı olmalıdır.",
+                            "{field} '{stop_id}' is a station (location_type=1); a pathway endpoint must be a platform, entrance/exit, generic node or boarding area.",
                         ),
-                        "pathways.txt'te istasyon yerine peron (location_type=0), giriş/çıkış (2), ara düğüm (3) veya biniş alanı (4) referansı kullanın.",
+                        "Reference a platform (location_type=0), entrance/exit (2), generic node (3) or boarding area (4) instead of a station.",
                     ));
                 }
             }
@@ -6906,7 +7742,7 @@ fn check_xfl(
 
         for (shape_id, trip_count) in orphan_shapes {
             let line = first_line.get(shape_id).copied();
-            notices.push(notice(
+            let mut n019 = notice(
                 ctr,
                 "SHP_019",
                 EntityType::Shape,
@@ -6918,11 +7754,21 @@ fn check_xfl(
                 Some(format!("{trip_count}")),
                 None,
                 format!(
-                    "'{}' güzergah şekli {} sefer tarafından referans alınmış ama bu seferlerin hiçbirinde stop_times kaydı yok.",
+                    "Shape '{}' is referenced by {} trips but none of these trips has stop_times records.",
                     shape_id, trip_count
                 ),
-                "Seferlere stop_times ekleyin veya ilgili sefer ve güzergah şekli kayıtlarını kaldırın.",
-            ));
+                "Add stop_times records to the referenced trips or remove the shape and trip records.",
+            );
+            // Planner context: the trips without stop times (first few, sorted).
+            if let Some(trip_ids) = shape_to_trips.get(shape_id) {
+                let mut ids: Vec<&str> = trip_ids.to_vec();
+                ids.sort_unstable();
+                ids.truncate(SHP019_TRIPS);
+                n019.details
+                    .get_or_insert_with(Default::default)
+                    .insert("trip_ids".to_string(), ids.join(","));
+            }
+            notices.push(n019);
         }
     }
 
@@ -6967,10 +7813,10 @@ fn check_xfl(
                 Some(bad_list.join(", ")),
                 None,
                 format!(
-                    "calendar_dates.txt'te yalnızca exception_type=2 (iptal) kaydı olan ve calendar.txt'te tanımlı olmayan service_id'ler: {}. Bu servisler hiç aktif olamaz.",
+                    "service_ids that have only exception_type=2 (removed) records in calendar_dates.txt and are not defined in calendar.txt: {}. These services can never be active.",
                     bad_list.join(", ")
                 ),
-                "calendar.txt'e servis ekleyin veya exception_type=1 kaydı tanımlayın.",
+                "Add exception_type=1 records in calendar_dates.txt or define the service in calendar.txt.",
             ));
         }
     }
@@ -7004,10 +7850,10 @@ fn check_xfl(
                         Some(rec.route_id.clone()),
                         None,
                         format!(
-                            "route_id '{}' için tüm seferlerin stop_times.txt kaydı yok; rota fiilen hizmet vermiyor.",
+                            "No trip of route_id '{}' has stop_times.txt records; the route does not actually run.",
                             rec.route_id
                         ),
-                        "Bu rotanın seferlerine stop_times kayıtları ekleyin veya rotayı kaldırın.",
+                        "Add stop_times records to this route's trips or remove the route.",
                     ));
                 }
             }
@@ -7108,11 +7954,9 @@ fn check_xfl(
                 Some(shape_id.to_string()),
                 None,
                 format!(
-                    "shape_id '{shape_id}' hem gidiş (yön 0) hem dönüş (yön 1) seferlerinde kullanılıyor. \
-                     Gidiş → hat {fwd_routes}, takvim {fwd_services}, kalkış {fwd_deps}; \
-                     Dönüş → hat {bwd_routes}, takvim {bwd_services}, kalkış {bwd_deps}.",
+                    "shape_id '{shape_id}' is used by both outbound (direction 0) and inbound (direction 1) trips. Outbound → route {fwd_routes}, calendar {fwd_services}, departure {fwd_deps}; Inbound → route {bwd_routes}, calendar {bwd_services}, departure {bwd_deps}.",
                 ),
-                "Gidiş ve dönüş yönleri için ayrı shape_id tanımlayın.",
+                "Define a separate shape_id for each travel direction.",
             );
             n.details = Some(details.into());
             notices.push(n);
@@ -7176,11 +8020,9 @@ fn check_xfl(
                 Some(total.to_string()),
                 None,
                 format!(
-                    "{total} çeviri kaydının 'field_value' değeri hedef dosyada hiçbir satırla \
-                     eşleşmiyor — bu çeviriler uygulanmaz. Örnek: {examples}."
+                    "The 'field_value' of {total} translation records matches no row of the target file — these translations are not applied. Example: {examples}."
                 ),
-                "field_value değerlerini hedef alanın gerçek içeriğiyle birebir eşleştirin \
-                 (baştaki/sondaki boşluk ve büyük/küçük harf dahil).",
+                "Match field_value exactly to the real content of the target field, including leading/trailing spaces and letter case.",
             );
             // 🔴 EXAMPLES ALSO GO INTO `details` (run-17 review, 2026-09-12).
             // Localization keeps ONE template per rule and en/fr/ja templates printed only the
@@ -7228,10 +8070,10 @@ fn check_xfl(
                 Some(bad_list.join(", ")),
                 None,
                 format!(
-                    "translations.txt'te silinmiş veya tanımsız kayıtlara referans veren çeviriler: {}.",
+                    "Translations in translations.txt referring to deleted or undefined records: {}.",
                     bad_list.join(", ")
                 ),
-                "İlgili çeviri satırlarını kaldırın veya eksik entity'leri tekrar ekleyin.",
+                "Remove the translation rows or re-add the referenced records.",
             ));
         }
     }
@@ -7271,10 +8113,10 @@ fn check_xfl(
                 Some(bad_list.join(", ")),
                 None,
                 format!(
-                    "attributions.txt'te geçersiz referanslar: {}.",
+                    "Invalid references in attributions.txt: {}.",
                     bad_list.join(", ")
                 ),
-                "attributions.txt'teki agency_id, route_id ve trip_id referanslarını düzeltin.",
+                "Fix the agency_id, route_id and trip_id references in attributions.txt.",
             ));
         }
     }
@@ -7297,8 +8139,8 @@ fn check_xfl(
                 Some("table_name"),
                 Some("feed_info".to_string()),
                 None,
-                "translations.txt'te table_name='feed_info' kaydı var ama feed_info.txt dosyası yok.".to_string(),
-                "feed_info.txt ekleyin veya ilgili çeviri satırını kaldırın.",
+                "translations.txt has table_name='feed_info' records but feed_info.txt is missing.".to_string(),
+                "Add feed_info.txt or remove the translation rows referencing feed_info.",
             ));
         }
     }
@@ -7331,20 +8173,31 @@ fn check_xfl(
         }
         for gid in &map.geojson_location_ids {
             if stop_ids.contains(gid.as_str()) {
-                clashes.push((gid.clone(), "stops.stop_id (locations.geojson id ile)"));
+                clashes.push((gid.clone(), "stops.stop_id (with locations.geojson id)"));
             }
         }
         clashes.sort();
         clashes.dedup();
         for (id, other) in clashes {
+            let source = if other.starts_with("stops") {
+                "stop"
+            } else {
+                "location"
+            };
             notices.push(notice(
                 ctr, "XFL_031", EntityType::Row,
                 Some(id.clone()), Some(id.clone()),
                 "location_groups.txt", None, Some("location_group_id"),
                 Some(id.clone()), None,
-                format!("'{id}' kimliği '{other}' ile çakışıyor — stop_id, locations.geojson id ve location_group_id ortak bir isim alanını paylaşır."),
-                "Çakışan kimliklerden birini yeniden adlandırın; bu üç kaynak arasında her kimlik benzersiz olmalıdır.",
+                format!("ID '{id}' conflicts with '{other}' — stop_id, locations.geojson id and location_group_id share one namespace."),
+                "Rename one of the clashing IDs; every ID must be unique across these three sources.",
             ));
+            // Planner context: which kind of record shares the code.
+            if let Some(last) = notices.last_mut() {
+                last.details
+                    .get_or_insert_with(Default::default)
+                    .insert("clashes_with".to_string(), source.to_string());
+            }
         }
     }
 
@@ -7358,6 +8211,14 @@ fn check_xfl(
             .iter()
             .any(|r| r.network_id.as_deref().is_some_and(|n| !n.is_empty()));
         if has_route_network_id {
+            // Planner context: how many routes carry a network code, with the first few.
+            let mut with_network: Vec<&str> = records
+                .routes
+                .iter()
+                .filter(|r| r.network_id.as_deref().is_some_and(|n| !n.is_empty()))
+                .map(|r| r.route_id.as_str())
+                .collect();
+            with_network.sort_unstable();
             let other = if records.has_route_networks_file {
                 "route_networks.txt"
             } else {
@@ -7379,9 +8240,22 @@ fn check_xfl(
                 Some("network_id"),
                 None,
                 None,
-                format!("routes.txt'te network_id tanımlı VE {other} dosyası da mevcut — ağ tanımı iki yerde çakışıyor."),
-                "Ağ atamasını yalnızca bir yöntemle yapın: ya routes.txt'teki network_id sütununu kullanın ya da ayrı ağ dosyasını (networks.txt / route_networks.txt) kullanın.",
+                format!("routes.txt defines network_id AND the {other} file also exists — the network is defined in two places."),
+                "Define the network assignment in only one place: either routes.txt network_id or networks.txt/route_networks.txt.",
             ));
+            if let Some(last) = notices.last_mut() {
+                let d = last.details.get_or_insert_with(Default::default);
+                d.insert("route_count".to_string(), with_network.len().to_string());
+                d.insert(
+                    "example_routes".to_string(),
+                    with_network
+                        .iter()
+                        .take(10)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
         }
     }
 
@@ -7402,17 +8276,15 @@ fn translation_target_values<'a>(
 ) -> Option<HashSet<&'a str>> {
     fn from_rows<'b, T>(
         items: &'b [T],
-        row_of: impl Fn(&'b T) -> &'b crate::k2::common::RowMap,
+        row_of: impl Fn(&'b T) -> &'b RowMap,
         field: &str,
     ) -> Option<HashSet<&'b str>> {
         // Column presence is read from the first row; headers do not change per row.
-        if !row_of(items.first()?).contains_key(field) {
-            return None;
-        }
+        row_of(items.first()?).get(field)?;
         Some(
             items
                 .iter()
-                .filter_map(|it| row_of(it).get(field).map(String::as_str))
+                .filter_map(|it| row_of(it).get(field))
                 .collect(),
         )
     }
@@ -7482,7 +8354,8 @@ fn translation_target_values<'a>(
             }
             let mut values: HashSet<&str> = index
                 .stop_headsigns
-                .values()
+                .texts()
+                .iter()
                 .map(smol_str::SmolStr::as_str)
                 .collect();
             values.extend(
@@ -7497,84 +8370,6 @@ fn translation_target_values<'a>(
             Some(values)
         }
         _ => None, // unsupported table → silent
-    }
-}
-
-// ── STM_024: shape_dist_traveled unit inconsistency ─────────────────────────
-
-fn check_stm_shape_dist(records: &EntityRecords, notices: &mut Vec<Notice>, ctr: &mut u32) {
-    let ti_stm = &records.trip_interns;
-    // shape_id → maximum shape_dist_traveled for that shape.
-    let mut shape_max_dist: HashMap<&str, f64> = HashMap::new();
-    for sp in &records.shapes {
-        if let Some(d) = sp.shape_dist_traveled() {
-            let e = shape_max_dist
-                .entry(records.shape_interns.id(sp))
-                .or_insert(0.0_f64);
-            if d > *e {
-                *e = d;
-            }
-        }
-    }
-    if shape_max_dist.is_empty() {
-        return;
-    }
-
-    let mut flagged_shapes: HashSet<&str> = HashSet::new();
-
-    for rec in &records.trips {
-        if rec.trip_id.is_empty() {
-            continue;
-        }
-        let shape_id = match ti_stm.shape_id(rec) {
-            Some(s) if !s.is_empty() => s,
-            _ => continue,
-        };
-        let shape_max = match shape_max_dist.get(shape_id) {
-            Some(&d) if d > 0.0 => d,
-            _ => continue,
-        };
-        if flagged_shapes.contains(shape_id) {
-            continue;
-        }
-
-        let stm_max = records
-            .stop_times_index
-            .sorted_stops(&rec.trip_id)
-            .map(|stops| {
-                stops
-                    .iter()
-                    .filter_map(|s| s.shape_dist_traveled())
-                    .fold(f64::NEG_INFINITY, f64::max)
-            })
-            .unwrap_or(f64::NEG_INFINITY);
-
-        if stm_max <= 0.0 || stm_max.is_infinite() {
-            continue;
-        }
-
-        let ratio = stm_max / shape_max;
-        // Possible unit mismatches: feet/meters ≈ 3.28×, meters/km ≈ 1,000×, km/meters ≈ 0.001×.
-        if !(0.4..=2.5).contains(&ratio) {
-            flagged_shapes.insert(shape_id);
-            notices.push(notice(
-                ctr,
-                "STM_024",
-                EntityType::Trip,
-                Some(rec.trip_id.to_string()),
-                Some(rec.trip_id.to_string()),
-                "stop_times.txt",
-                None,
-                Some("shape_dist_traveled"),
-                Some(format!("{stm_max:.2}")),
-                Some(format!("{shape_max:.2}")),
-                format!(
-                    "'{}' seferinin stop_times.txt'teki shape_dist_traveled (max {stm_max:.2}) ile shape '{shape_id}' toplam mesafesi ({shape_max:.2}) arasındaki oran {ratio:.2}× — birim uyumsuzluğu (metre/ayak/km karışımı) olabilir.",
-                    rec.trip_id
-                ),
-                "stop_times.txt ve shapes.txt'teki shape_dist_traveled değerlerinin aynı birimi (metre, ayak veya kilometre) kullandığını doğrulayın.",
-            ));
-        }
     }
 }
 
@@ -7676,7 +8471,8 @@ fn check_flex_zone_overlap(
     if idx.flex_map.is_empty() {
         return;
     }
-    type FlexWindow<'a> = (&'a str, u32, u32, bool, bool, u64);
+    // (location_id, window start, window end, offers pickup, offers drop-off, line, stop_sequence)
+    type FlexWindow<'a> = (&'a str, u32, u32, bool, bool, u64, Option<u32>);
     type FlexWindowsByTrip<'a> = HashMap<&'a str, Vec<FlexWindow<'a>>>;
     let mut by_trip: FlexWindowsByTrip<'_> = HashMap::new();
     for (trip_id, stops) in idx.iter_trips() {
@@ -7700,6 +8496,7 @@ fn check_flex_zone_overlap(
                 f.pickup_type != Some(1),
                 f.drop_off_type != Some(1),
                 st.line_u64(),
+                st.stop_sequence(),
             ));
         }
     }
@@ -7712,11 +8509,11 @@ fn check_flex_zone_overlap(
         if rows.len() < 2 {
             continue;
         }
-        let mut found: Option<(&str, &str, u64)> = None;
+        let mut found: Option<(usize, usize)> = None;
         'pairs: for i in 0..rows.len() {
             for j in (i + 1)..rows.len() {
-                let (l1, s1, e1, p1, d1, _) = rows[i];
-                let (l2, s2, e2, p2, d2, line2) = rows[j];
+                let (l1, s1, e1, p1, d1, _, _) = rows[i];
+                let (l2, s2, e2, p2, d2, _, _) = rows[j];
                 if s1 >= e2 || s2 >= e1 {
                     continue; // time windows do not overlap
                 }
@@ -7738,27 +8535,1056 @@ fn check_flex_zone_overlap(
                 if !geoms_overlap(&map.geojson_geometries[l1], &map.geojson_geometries[l2]) {
                     continue; // regions are disjoint in space
                 }
-                found = Some((l1, l2, line2));
+                found = Some((i, j));
                 break 'pairs;
             }
         }
-        if let Some((l1, l2, line)) = found {
-            let zones = format!("'{l1}' ve '{l2}' bölgeleri");
-            notices.push(notice(
+        if let Some((i, j)) = found {
+            let (l1, l2, line) = (rows[i].0, rows[j].0, rows[j].5);
+            let zones = format!("zones '{l1}' and '{l2}'");
+            let mut n = notice(
                 ctr, "STM_060", EntityType::Trip,
                 Some(trip.to_string()), Some(trip.to_string()),
                 "stop_times.txt", Some(line), Some("location_id"),
                 Some(format!("location_ids={l1},{l2}")), None,
                 format!(
-                    "'{trip}' seferinde {zones} eşzamanlı örtüşüyor: geojson geometrileri kesişiyor, \
-                     pickup/drop-off pencereleri çakışıyor ve ikisi de aynı hizmeti sunuyor."
+                    "In trip '{trip}', {zones} overlap at the same time: the geojson geometries intersect, the pickup/drop-off windows overlap and both offer the same service."
                 ),
-                "Pencereleri ayırın, bölge geometrilerini çakışmayacak şekilde düzeltin ya da \
-                 kayıtlardan birinde pickup/drop_off tipini kapatın.",
-            ));
+                "Separate the time windows, redraw the zones so they do not intersect, or turn off pickup or drop-off on one of the records.",
+            );
+            n.details = Some(stm060_details(&rows[i], &rows[j], map).into());
+            notices.push(n);
         }
     }
 }
+
+/// STM_060 planner context: each record's zone, sequence, window and offered sides, which side
+/// overlaps, and each zone's outer ring (`lat,lon;…`, at most 64 points) so the map can draw it.
+fn stm060_details(
+    a: &(&str, u32, u32, bool, bool, u64, Option<u32>),
+    b: &(&str, u32, u32, bool, bool, u64, Option<u32>),
+    map: &EntityMap,
+) -> BTreeMap<String, String> {
+    let hms = |secs: u32| format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+    let mut d = BTreeMap::new();
+    for (prefix, row) in [("zone_a", a), ("zone_b", b)] {
+        let &(loc, start, end, pickup, drop_off, _, sequence) = row;
+        d.insert(format!("{prefix}_id"), loc.to_string());
+        if let Some(seq) = sequence {
+            d.insert(format!("{prefix}_stop_sequence"), seq.to_string());
+        }
+        d.insert(format!("{prefix}_window_start"), hms(start));
+        d.insert(format!("{prefix}_window_end"), hms(end));
+        d.insert(format!("{prefix}_pickup"), pickup.to_string());
+        d.insert(format!("{prefix}_drop_off"), drop_off.to_string());
+        if let Some(ring) = map
+            .geojson_geometries
+            .get(loc)
+            .and_then(|g| g.outer_rings.first())
+        {
+            let step = ring.len().div_ceil(64).max(1);
+            let points: Vec<String> = ring
+                .iter()
+                .step_by(step)
+                .map(|&(lon, lat)| format!("{lat:.5},{lon:.5}"))
+                .collect();
+            d.insert(format!("{prefix}_ring"), points.join(";"));
+        }
+    }
+    let overlap = match (a.3 && b.3, a.4 && b.4) {
+        (true, true) => "both",
+        (true, false) => "pickup",
+        _ => "drop_off",
+    };
+    d.insert("overlap".to_string(), overlap.to_string());
+    d.insert("window_overlap_start".to_string(), hms(a.1.max(b.1)));
+    d.insert("window_overlap_end".to_string(), hms(a.2.min(b.2)));
+    d
+}
+
+// ── JPN_034–JPN_037: GTFS-JP quality hints (2026-12-06) ──
+// Called only behind the JP detection gate (check_gtfs_jp). All four are Quality/Dusuk
+// hints, and each emits at most one finding per feed (JPN_036: one per stop name).
+
+/// Reading comparison key: no spaces, hiragana folded to katakana.
+fn jp_reading_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// English words that translate a Japanese stop-name word instead of romanizing it.
+/// Institution and facility words only, ordered by how often they were translated in 623
+/// GTFS-JP sample feeds (2026-12-06; each kept word appeared in 10+ feeds). Left out on
+/// purpose: 駅 and 空港 ("Station", "Airport" are the usual English forms) and place words
+/// (橋, 港, 浜, 川, 山), which official English signs commonly translate.
+const JPN037_WORDS: &[(&str, &[&str])] = &[
+    ("病院", &["hospital"]),
+    ("公園", &["park"]),
+    ("高校", &["high school"]),
+    ("小学校", &["elementary school", "primary school"]),
+    ("市役所", &["city hall", "city office"]),
+    ("郵便局", &["post office"]),
+    ("神社", &["shrine"]),
+    ("寺", &["temple"]),
+    ("警察", &["police", "police station"]),
+    ("中学校", &["junior high school", "middle school"]),
+    ("入口", &["entrance"]),
+    ("公民館", &["community center", "community centre", "public hall"]),
+    ("役場", &["town hall", "town office", "village office"]),
+    ("体育館", &["gymnasium", "gym"]),
+    ("温泉", &["hot spring", "hot springs"]),
+    ("保育園", &["nursery", "nursery school"]),
+    ("大学", &["university"]),
+    ("城", &["castle"]),
+    ("団地", &["housing complex", "apartments"]),
+    ("医院", &["clinic"]),
+    ("図書館", &["library"]),
+    ("支所", &["branch office"]),
+];
+
+/// Text outside (…) and （…）: "Shiyakusho-mae (City Hall)" gives the romaji first and
+/// explains it in brackets, which is the recommended form, so the brackets are not checked.
+fn outside_brackets(text: &str) -> String {
+    let mut depth = 0u32;
+    text.chars()
+        .filter(|c| match c {
+            '(' | '（' => {
+                depth += 1;
+                false
+            }
+            ')' | '）' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect()
+}
+
+fn contains_word_phrase(text: &str, phrase: &str) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let target: Vec<&str> = phrase.split(' ').collect();
+    words
+        .windows(target.len())
+        .any(|w| w.iter().zip(&target).all(|(a, b)| a == b))
+}
+
+fn check_jp_quality_hints(records: &EntityRecords, notices: &mut Vec<Notice>, ctr: &mut u32) {
+    check_jpn034_holidays(records, notices, ctr);
+
+    // JPN_035: a timetable symbol without the note that explains it.
+    let ti = &records.trip_interns;
+    if let Some((trip_id, symbol, line)) = ti.jp_symbol_without_desc_examples.first() {
+        let count = ti.jp_symbol_without_desc_count;
+        let examples = ti
+            .jp_symbol_without_desc_examples
+            .iter()
+            .map(|(t, s, _)| format!("{t} ({s})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut finding = notice(
+            ctr,
+            "JPN_035",
+            EntityType::Trip,
+            Some(trip_id.to_string()),
+            None,
+            "trips.txt",
+            Some(*line),
+            Some("jp_trip_desc_symbol"),
+            Some(symbol.to_string()),
+            None,
+            format!("{count} trips set jp_trip_desc_symbol but leave jp_trip_desc empty, so the symbol is not explained. Examples: {examples}."),
+            "Fill jp_trip_desc with the note the symbol stands for, or clear the symbol.",
+        );
+        finding.details = Some(
+            BTreeMap::from([
+                ("affected_records".to_string(), count.to_string()),
+                ("example_record_ids".to_string(), examples),
+            ])
+            .into(),
+        );
+        notices.push(finding);
+    }
+
+    // Stop-name translations, looked up by record_id first, then by field_value.
+    let mut by_record: HashMap<(&str, &str), &str> = HashMap::new();
+    let mut by_value: HashMap<(&str, &str), &str> = HashMap::new();
+    for t in &records.translations {
+        if t.table_name != "stops" || t.field_name != "stop_name" {
+            continue;
+        }
+        let lang = if t.language.eq_ignore_ascii_case("ja-Hrkt") {
+            "ja-Hrkt"
+        } else if t.language.eq_ignore_ascii_case("en") {
+            "en"
+        } else {
+            continue;
+        };
+        let value = t.translation.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(rid) = t.record_id.as_deref().filter(|v| !v.is_empty()) {
+            by_record.entry((lang, rid)).or_insert(value);
+        } else if let Some(fv) = t.field_value.as_deref().filter(|v| !v.is_empty()) {
+            by_value.entry((lang, fv)).or_insert(value);
+        }
+    }
+    let lookup = |lang: &'static str, stop_id: &str, name: &str| {
+        by_record
+            .get(&(lang, stop_id))
+            .or_else(|| by_value.get(&(lang, name)))
+            .copied()
+    };
+
+    // JPN_036: one stop name, several readings.
+    let mut readings: BTreeMap<&str, BTreeMap<String, (&str, &str, u64)>> = BTreeMap::new();
+    // JPN_037: translated instead of romanized.
+    let mut jpn037: Vec<(String, &str, u64)> = Vec::new();
+    let mut jpn037_count = 0u32;
+    for stop in &records.stops {
+        let Some(name) = stop.stop_name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        if let Some(reading) = lookup("ja-Hrkt", &stop.stop_id, name) {
+            readings
+                .entry(name)
+                .or_default()
+                .entry(jp_reading_key(reading))
+                .or_insert((reading, stop.stop_id.as_str(), stop.line));
+        }
+        if let Some(en_raw) = lookup("en", &stop.stop_id, name) {
+            let en = outside_brackets(en_raw);
+            let en = en.as_str();
+            let hit = JPN037_WORDS.iter().find(|(ja, words)| {
+                name.contains(ja) && words.iter().any(|w| contains_word_phrase(en, w))
+            });
+            if hit.is_some() {
+                jpn037_count += 1;
+                let example = format!("{name} → '{en_raw}'");
+                if jpn037.len() < 5 && !jpn037.iter().any(|(e, _, _)| *e == example) {
+                    jpn037.push((example, stop.stop_id.as_str(), stop.line));
+                }
+            }
+        }
+    }
+    for (name, variants) in &readings {
+        if variants.len() < 2 {
+            continue;
+        }
+        let n = variants.len();
+        let (_, first_stop, first_line) = variants.values().next().copied().expect("len >= 2");
+        let list = variants
+            .values()
+            .map(|(r, s, _)| format!("'{r}' ({s})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut finding = notice(
+            ctr,
+            "JPN_036",
+            EntityType::Stop,
+            Some(first_stop.to_string()),
+            Some(name.to_string()),
+            "translations.txt",
+            Some(first_line),
+            Some("stop_name"),
+            Some(name.to_string()),
+            None,
+            format!("Stop name '{name}' has {n} different ja-Hrkt readings: {list}."),
+            "Use one reading for the same stop name, unless the places really are read differently.",
+        );
+        finding.details = Some(
+            BTreeMap::from([("readings".to_string(), list)]).into(),
+        );
+        notices.push(finding);
+    }
+    if let Some((_, first_stop, first_line)) = jpn037.first() {
+        let examples = jpn037
+            .iter()
+            .map(|(e, _, _)| e.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut finding = notice(
+            ctr,
+            "JPN_037",
+            EntityType::Stop,
+            Some(first_stop.to_string()),
+            None,
+            "translations.txt",
+            Some(*first_line),
+            Some("translation"),
+            Some(jpn037_count.to_string()),
+            None,
+            format!("{jpn037_count} English stop names translate a word of the Japanese name instead of writing it in romaji. Examples: {examples}."),
+            "Write English stop names in the romaji used in announcements (for example Shiyakusho-mae), unless signs and announcements use the English words.",
+        );
+        finding.details = Some(
+            BTreeMap::from([
+                ("affected_records".to_string(), jpn037_count.to_string()),
+                ("example_record_ids".to_string(), examples),
+            ])
+            .into(),
+        );
+        notices.push(finding);
+    }
+}
+
+/// JPN_034: weekday national holidays on which weekday services run as usual
+/// and calendar_dates.txt has no row at all for that date.
+fn check_jpn034_holidays(records: &EntityRecords, notices: &mut Vec<Notice>, ctr: &mut u32) {
+    use chrono::{Datelike, NaiveDate};
+    let to_date = |(y, m, d): (u32, u32, u32)| NaiveDate::from_ymd_opt(y as i32, m, d);
+    let to_num = |d: NaiveDate| d.year() as u32 * 10_000 + d.month() * 100 + d.day();
+    let used: HashSet<&str> = records.trip_interns.service_ids.iter().map(SmolStr::as_str).collect();
+    let cd = &records.calendar_dates;
+    // Exceptions per (service_id, date): an exception on one service does not
+    // excuse another weekday service that runs as usual on the holiday (2026-12-06).
+    let has_exception = |service: &str, date: u32| {
+        [&cd.added, &cd.removed]
+            .iter()
+            .any(|m| m.get(service).is_some_and(|dates| dates.binary_search(&date).is_ok()))
+    };
+    let feed_window = records.feed_info.first().map(|f| {
+        (
+            f.feed_start_date.and_then(to_date),
+            f.feed_end_date.and_then(to_date),
+        )
+    });
+    // "Weekday" services: run on some Monday–Friday, never on Sunday.
+    let weekday_services: Vec<(&str, [bool; 7], NaiveDate, NaiveDate, u64)> = records
+        .calendars
+        .iter()
+        .filter(|c| used.contains(c.service_id.as_str()))
+        .filter_map(|c| {
+            let days = c.days.map(|d| d == Some(1));
+            if !days[..5].iter().any(|d| *d) || days[6] {
+                return None;
+            }
+            Some((
+                c.service_id.as_str(),
+                days,
+                to_date(c.start_date?)?,
+                to_date(c.end_date?)?,
+                c.line,
+            ))
+        })
+        .collect();
+    let (Some(first), Some(last)) = (
+        weekday_services.iter().map(|s| s.2).min(),
+        weekday_services.iter().map(|s| s.3).max(),
+    ) else {
+        return;
+    };
+    let mut missed: Vec<(NaiveDate, &str, u64)> = Vec::new();
+    let mut handled = 0u32;
+    // Some running weekday service has its own exception on some holiday: the
+    // producer handles holidays, so the `all` wording ("nothing handled") is wrong.
+    let mut any_service_handled = false;
+    // Every weekday service that runs as usual on a missed holiday (details only).
+    let mut affected_services: BTreeSet<&str> = BTreeSet::new();
+    for year in first.year()..=last.year() {
+        for day in crate::jp_holidays::holidays_of_year(year) {
+            let wd = day.weekday().num_days_from_monday() as usize;
+            if wd >= 5 || day < first || day > last {
+                continue;
+            }
+            if let Some((start, end)) = feed_window {
+                if start.is_some_and(|s| day < s) || end.is_some_and(|e| day > e) {
+                    continue;
+                }
+            }
+            // The first weekday service that runs on the holiday with no exception
+            // of its own for that date.
+            let date = to_num(day);
+            any_service_handled |= weekday_services
+                .iter()
+                .any(|s| s.1[wd] && s.2 <= day && day <= s.3 && has_exception(s.0, date));
+            let unhandled = |s: &&(&str, [bool; 7], NaiveDate, NaiveDate, u64)| {
+                s.1[wd] && s.2 <= day && day <= s.3 && !has_exception(s.0, date)
+            };
+            affected_services.extend(weekday_services.iter().filter(unhandled).map(|s| s.0));
+            let runs = weekday_services.iter().find(unhandled);
+            match runs {
+                Some(service) => missed.push((day, service.0, service.4)),
+                None => handled += 1,
+            }
+        }
+    }
+    let Some(&(_, first_service, first_line)) = missed.first() else {
+        return;
+    };
+    let count = missed.len();
+    let dates = missed
+        .iter()
+        .take(5)
+        .map(|(d, _, _)| format!("{:04}{:02}{:02}", d.year(), d.month(), d.day()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all = handled == 0 && !any_service_handled;
+    let message = if all {
+        format!("Weekday services run as usual on all {count} weekday national holidays in the service period, and calendar_dates.txt has no exception for that service on those dates. First dates: {dates}.")
+    } else {
+        format!("Weekday services run as usual on {count} weekday national holidays while other holidays or services are handled, and calendar_dates.txt has no exception for that service on those dates. First dates: {dates}.")
+    };
+    let mut finding = notice(
+        ctr,
+        "JPN_034",
+        EntityType::Service,
+        Some(first_service.to_string()),
+        None,
+        "calendar.txt",
+        Some(first_line),
+        Some("service_id"),
+        Some(dates.clone()),
+        None,
+        message,
+        "Add the holidays to calendar_dates.txt (remove the weekday service, add the holiday service), or keep them if the weekday timetable really runs on holidays.",
+    );
+    let mut details = BTreeMap::from([
+        ("affected_records".to_string(), count.to_string()),
+        ("example_dates".to_string(), dates),
+        ("affected_services".to_string(), affected_services.len().to_string()),
+        (
+            "example_service_ids".to_string(),
+            affected_services.iter().take(10).copied().collect::<Vec<_>>().join(", "),
+        ),
+    ]);
+    if all {
+        details.insert("message_variant".to_string(), "all".to_string());
+    }
+    finding.details = Some(details.into());
+    notices.push(finding);
+}
+
+// ── JPN_039–JPN_048: GTFS-JP v4 recommendations and Japanese-layer hints (2026-12-06) ──
+// Behind the JP detection gate. JPN_040/042/044/048 come from the V4 requirement table
+// (推奨 / 不要) and run only with the explicit V4 profile, like JPN_022/029. All are
+// Quality; one finding per feed, or per (file, field) for JPN_040/042.
+
+/// Japan's extent with a margin: 沖ノ鳥島 20.4°N … 択捉島 45.6°N, 与那国島 122.9°E … 南鳥島 154.0°E.
+fn inside_japan(lat: f64, lon: f64) -> bool {
+    (20.0..=46.0).contains(&lat) && (122.0..=154.5).contains(&lon)
+}
+
+/// Full-width letters/digits and enclosed alphanumerics (①, Ⓐ, ㉑), which route
+/// planners show differently from the half-width "1" the spec examples use.
+fn has_full_width_alnum(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c,
+            '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}'
+            | '\u{2460}'..='\u{24FF}' // ①–⓿, Ⓐ–ⓩ
+            | '\u{3251}'..='\u{325F}' | '\u{32B1}'..='\u{32BF}' // ㉑–㊿
+        )
+    })
+}
+
+/// First kanji, digit or Latin letter in a reading (kana, the long vowel mark,
+/// iteration marks, punctuation and spaces are fine).
+fn reading_non_kana_letter(s: &str) -> Option<char> {
+    s.chars().find(|c| {
+        (c.is_alphabetic() || c.is_numeric())
+            && !matches!(c,
+                '\u{3040}'..='\u{309F}'
+                | '\u{30A0}'..='\u{30FF}'
+                | '\u{31F0}'..='\u{31FF}'
+                | '\u{FF66}'..='\u{FF9F}'
+            )
+    })
+}
+
+/// GTFS-JP 4.13 form: half-width digits and hyphens, optionally a leading "+".
+fn phone_is_half_width_form(phone: &str) -> bool {
+    let body = phone.strip_prefix('+').unwrap_or(phone);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// A dash-like character right after a kana letter: the long vowel mark typed as a minus.
+fn reading_has_dash_for_long_vowel(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    chars.windows(2).any(|w| {
+        matches!(w[0], '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}')
+            && matches!(w[1], '-' | '\u{FF0D}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}')
+    })
+}
+
+fn has_half_width_katakana(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\u{FF65}'..='\u{FF9F}'))
+}
+
+/// Domestic number written as digits only: 0 + 9 or 10 digits (03-5253-8111 → 0352538111).
+fn phone_without_hyphen(raw: &str) -> bool {
+    let v = raw.trim();
+    v.starts_with('0') && (10..=11).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A platform number inside a stop name: 「1番のりば」「3番線」「のりばA」「２番乗り場」.
+fn stop_name_has_platform(name: &str) -> bool {
+    let is_id = |c: char| c.is_ascii_alphanumeric() || has_full_width_alnum(&c.to_string());
+    let chars: Vec<char> = name.chars().collect();
+    let text: String = chars.iter().collect();
+    for word in ["番線", "番のりば", "番乗り場", "番乗場"] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(word) {
+            let at = text[..from + pos].chars().count();
+            if at > 0 && is_id(chars[at - 1]) {
+                return true;
+            }
+            from += pos + word.len();
+        }
+    }
+    for word in ["のりば", "乗り場", "乗場"] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(word) {
+            let at = text[..from + pos].chars().count();
+            let after = text[..from + pos + word.len()].chars().count();
+            // 「のりばA」 and 「1のりば」 both name a platform.
+            if chars.get(after).is_some_and(|c| is_id(*c)) || (at > 0 && is_id(chars[at - 1])) {
+                return true;
+            }
+            from += pos + word.len();
+        }
+    }
+    false
+}
+
+/// Groups hits by file, keeping file order of first appearance. Each group carries the
+/// field of its first hit, up to five examples (with their lines) and the full count.
+#[allow(clippy::type_complexity)]
+fn jp_group_by_file<'a>(
+    hits: impl Iterator<Item = (&'a str, &'a str, String, u64)>,
+) -> Vec<(&'a str, &'a str, Vec<(String, u64)>, usize)> {
+    let mut groups: Vec<(&'a str, &'a str, Vec<(String, u64)>, usize)> = Vec::new();
+    for (file, field, example, line) in hits {
+        let i = match groups.iter().position(|g| g.0 == file) {
+            Some(i) => i,
+            None => {
+                groups.push((file, field, Vec::new(), 0));
+                groups.len() - 1
+            }
+        };
+        groups[i].3 += 1;
+        push_example(&mut groups[i].2, example, line);
+    }
+    groups
+}
+
+/// One aggregate finding: count, first five examples, first location.
+#[allow(clippy::too_many_arguments)]
+fn jp_aggregate(
+    notices: &mut Vec<Notice>,
+    ctr: &mut u32,
+    rule: &str,
+    entity_type: EntityType,
+    file: &str,
+    field: &str,
+    hits: &[(String, u64)],
+    count: usize,
+    message: String,
+    remediation: &str,
+) {
+    let Some((first, line)) = hits.first() else {
+        return;
+    };
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    let mut finding = notice(
+        ctr,
+        rule,
+        entity_type,
+        Some(first.clone()),
+        None,
+        file,
+        Some(*line),
+        Some(field),
+        Some(count.to_string()),
+        None,
+        message,
+        remediation,
+    );
+    finding.details = Some(
+        BTreeMap::from([
+            ("affected_records".to_string(), count.to_string()),
+            ("example_record_ids".to_string(), examples),
+            ("field".to_string(), field.to_string()),
+        ])
+        .into(),
+    );
+    notices.push(finding);
+}
+
+fn push_example(hits: &mut Vec<(String, u64)>, example: String, line: u64) {
+    if hits.len() < 5 && !hits.iter().any(|(e, _)| *e == example) {
+        hits.push((example, line));
+    }
+}
+
+fn check_jp_profile_hints(
+    records: &EntityRecords,
+    notices: &mut Vec<Notice>,
+    ctr: &mut u32,
+    flex_files: &[&str],
+) {
+    let v4 = matches!(records.gtfs_jp_profile, GtfsJpProfile::V4);
+    use crate::k2::common::get_trimmed_field;
+
+    // JPN_039: stop coordinates outside Japan.
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for stop in &records.stops {
+        if let (Some(lat), Some(lon)) = (stop.stop_lat, stop.stop_lon) {
+            if lat == 0.0 && lon == 0.0 {
+                continue; // STP rules own the 0,0 placeholder.
+            }
+            if !inside_japan(lat, lon) {
+                count += 1;
+                let swapped = if inside_japan(lon, lat) { ", lat/lon swapped?" } else { "" };
+                push_example(&mut hits, format!("{} ({lat}, {lon}{swapped})", stop.stop_id), stop.line);
+            }
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_039", EntityType::Stop, "stops.txt", "stop_lat", &hits, count,
+        format!("{count} stops lie outside Japan. Examples: {examples}."),
+        "Check the coordinates; latitude and longitude may be swapped or mistyped.");
+
+    // JPN_040: V4 推奨 fields missing or empty, one finding per (file, field).
+    if v4 {
+        let mut missing: Vec<JpFieldGap> = Vec::new();
+        let mut field = |file: &'static str, name: &'static str, rows: Vec<(bool, String, u64)>| {
+            let total = rows.len();
+            let (mut hits, mut count) = (Vec::new(), 0usize);
+            for (empty, id, line) in rows {
+                if empty {
+                    count += 1;
+                    push_example(&mut hits, id, line);
+                }
+            }
+            if count > 0 {
+                missing.push((file, name, hits, count, total));
+            }
+        };
+        let empty = |v: Option<&str>| v.is_none_or(|v| v.trim().is_empty());
+        let agency_id = |a: &crate::k2::agency::AgencyRecord| a.agency_id.clone().unwrap_or_else(|| a.agency_name.clone());
+        field("agency.txt", "agency_phone", records.agencies.iter().map(|a| (empty(a.agency_phone.as_deref()), agency_id(a), a.line)).collect());
+        field("agency.txt", "agency_fare_url", records.agencies.iter().map(|a| (empty(a.agency_fare_url.as_deref()), agency_id(a), a.line)).collect());
+        field("agency.txt", "agency_email", records.agencies.iter().map(|a| (empty(a.agency_email.as_deref()), agency_id(a), a.line)).collect());
+        field("feed_info.txt", "feed_contact_email", records.feed_info.iter().map(|f| (empty(f.feed_contact_email.as_deref()), f.feed_publisher_name.clone(), f.line)).collect());
+        field("feed_info.txt", "feed_contact_url", records.feed_info.iter().map(|f| (empty(f.feed_contact_url.as_deref()), f.feed_publisher_name.clone(), f.line)).collect());
+        field("routes.txt", "route_color", records.routes.iter().map(|r| (empty(r.route_color.as_deref()), r.route_id.clone(), r.line)).collect());
+        field("routes.txt", "route_text_color", records.routes.iter().map(|r| (empty(r.route_text_color.as_deref()), r.route_id.clone(), r.line)).collect());
+        // platform_code is 推奨 for platforms: stops that belong to a station.
+        field("stops.txt", "platform_code", records.stops.iter()
+            .filter(|s| matches!(s.location_type, None | Some(0)) && get_trimmed_field(&s.row, "parent_station").is_some_and(|v| !v.is_empty()))
+            .map(|s| (empty(get_trimmed_field(&s.row, "platform_code")), s.stop_id.clone(), s.line)).collect());
+        let ti = &records.trip_interns;
+        field("trips.txt", "trip_headsign", records.trips.iter().map(|t| (empty(ti.headsign(t)), t.trip_id.to_string(), 0)).collect());
+        field("trips.txt", "direction_id", records.trips.iter().map(|t| (t.direction_id.is_none(), t.trip_id.to_string(), 0)).collect());
+        let st = &records.stop_times_index;
+        if st.total_rows > 0 {
+            let filled = st.stop_headsigns.filled() as usize;
+            let count = st.total_rows.saturating_sub(filled);
+            if count > 0 {
+                missing.push(("stop_times.txt", "stop_headsign", Vec::new(), count, st.total_rows));
+            }
+        }
+        for (file, name, hits, count, total) in missing {
+            let list = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+            let message = if hits.is_empty() {
+                format!("GTFS-JP v4 recommends {name} in {file}; it is missing or empty in {count} of {total} rows.")
+            } else {
+                format!("GTFS-JP v4 recommends {name} in {file}; it is missing or empty in {count} of {total} rows. Examples: {list}.")
+            };
+            let line = hits.first().map(|(_, l)| *l).filter(|l| *l > 0);
+            let mut finding = notice(
+                ctr,
+                "JPN_040",
+                EntityType::Feed,
+                None,
+                None,
+                file,
+                line,
+                Some(name),
+                Some(format!("{count}/{total}")),
+                None,
+                message,
+                "Fill the recommended field where the information exists.",
+            );
+            finding.details = Some(
+                BTreeMap::from([
+                    ("affected_records".to_string(), count.to_string()),
+                    ("total_records".to_string(), total.to_string()),
+                    ("field".to_string(), name.to_string()),
+                    ("example_record_ids".to_string(), hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ")),
+                ])
+                .into(),
+            );
+            notices.push(finding);
+        }
+    }
+
+    // JPN_041: half-width katakana in ja-Hrkt readings.
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for t in &records.translations {
+        if t.language.eq_ignore_ascii_case("ja-Hrkt") && has_half_width_katakana(&t.translation) {
+            count += 1;
+            push_example(&mut hits, t.translation.trim().to_string(), t.line);
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_041", EntityType::Feed, "translations.txt", "translation", &hits, count,
+        format!("{count} ja-Hrkt readings use half-width katakana. Examples: {examples}."),
+        "Write readings in full-width kana (シヤクショ instead of ｼﾔｸｼｮ).");
+
+    // JPN_049: ja-Hrkt readings that still contain kanji, digits or Latin letters.
+    // Readings with no kana letter at all are JPN_021's; punctuation and spaces
+    // that mirror the written name are allowed.
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for t in &records.translations {
+        if t.language.eq_ignore_ascii_case("ja-Hrkt")
+            && has_kana_reading(&t.translation)
+            && reading_non_kana_letter(&t.translation).is_some()
+        {
+            count += 1;
+            push_example(&mut hits, t.translation.trim().to_string(), t.line);
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_049", EntityType::Feed, "translations.txt", "translation", &hits, count,
+        format!("{count} ja-Hrkt readings contain kanji, digits or Latin letters. Examples: {examples}."),
+        "Write the whole reading in kana, spelling out digits and letters as they are read (４ → よん, A → えー).");
+
+    // JPN_053: a dash written instead of the long vowel mark ー in a reading (ぶる－こまち).
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for t in &records.translations {
+        if t.language.eq_ignore_ascii_case("ja-Hrkt") && reading_has_dash_for_long_vowel(&t.translation) {
+            count += 1;
+            push_example(&mut hits, t.translation.trim().to_string(), t.line);
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_053", EntityType::Feed, "translations.txt", "translation", &hits, count,
+        format!("{count} ja-Hrkt readings use a dash where the long vowel mark ー belongs. Examples: {examples}."),
+        "Write the long vowel with ー (ぶるーこまち), not with a dash or minus sign.");
+
+    // JPN_042: V4 不要 fields that are filled.
+    if v4 {
+        let mut unneeded: Vec<JpFieldFill> = Vec::new();
+        let mut add = |file: &'static str, name: &'static str, rows: Vec<(String, u64)>| {
+            let count = rows.len();
+            let mut hits = Vec::new();
+            for (id, line) in rows {
+                push_example(&mut hits, id, line);
+            }
+            if count > 0 {
+                unneeded.push((file, name, hits, count));
+            }
+        };
+        add("feed_info.txt", "default_lang", records.feed_info.iter()
+            .filter(|f| get_trimmed_field(&f.row, "default_lang").is_some_and(|v| !v.is_empty()))
+            .map(|f| (f.feed_publisher_name.clone(), f.line)).collect());
+        add("stops.txt", "tts_stop_name", records.stops.iter()
+            .filter(|s| s.tts_stop_name.as_deref().is_some_and(|v| !v.trim().is_empty()))
+            .map(|s| (s.stop_id.clone(), s.line)).collect());
+        add("stops.txt", "stop_timezone", records.stops.iter()
+            .filter(|s| s.stop_timezone.as_deref().is_some_and(|v| !v.trim().is_empty()))
+            .map(|s| (s.stop_id.clone(), s.line)).collect());
+        for (file, name, hits, count) in unneeded {
+            let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+            let mut finding = notice(
+                ctr,
+                "JPN_042",
+                EntityType::Feed,
+                hits.first().map(|(e, _)| e.clone()),
+                None,
+                file,
+                hits.first().map(|(_, l)| *l),
+                Some(name),
+                Some(count.to_string()),
+                None,
+                format!("GTFS-JP v4 marks {name} in {file} as not needed for Japan; {count} rows fill it. Examples: {examples}."),
+                "The field can be left empty for a domestic feed; keep it only if a consumer needs it.",
+            );
+            finding.details = Some(
+                BTreeMap::from([
+                    ("affected_records".to_string(), count.to_string()),
+                    ("field".to_string(), name.to_string()),
+                    ("example_record_ids".to_string(), examples),
+                ])
+                .into(),
+            );
+            notices.push(finding);
+        }
+    }
+
+    // JPN_043: GTFS-Flex files in a GTFS-JP feed.
+    if let Some(first) = flex_files.first() {
+        let list = flex_files.join(", ");
+        let mut finding = notice(
+            ctr,
+            "JPN_043",
+            EntityType::Feed,
+            None,
+            None,
+            first,
+            None,
+            None,
+            Some(list.clone()),
+            None,
+            format!("The feed contains GTFS-Flex files ({list}); some journey planners do not read GTFS-Flex yet."),
+            "Check that the services you publish to accept GTFS-Flex; trips that use only Flex may not appear there.",
+        );
+        finding.details = Some(BTreeMap::from([("flex_files".to_string(), list)]).into());
+        notices.push(finding);
+    }
+
+    // JPN_044: V4 recommends a date in feed_version.
+    if v4 {
+        for f in &records.feed_info {
+            let Some(version) = f.feed_version.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+                continue; // FIN_007 owns a missing version.
+            };
+            let has_date = feed_version_has_date(version);
+            if !has_date {
+                notices.push(notice(
+                    ctr,
+                    "JPN_044",
+                    EntityType::Feed,
+                    None,
+                    None,
+                    "feed_info.txt",
+                    Some(f.line),
+                    Some("feed_version"),
+                    Some(version.to_string()),
+                    Some("a date, e.g. 20260401_1".to_string()),
+                    format!("feed_version '{version}' contains no date; GTFS-JP v4 recommends combining the timetable revision date with a number."),
+                    "Include the revision date in feed_version (for example 20260401_1).",
+                ));
+            }
+        }
+    }
+
+    // JPN_045 / JPN_050 / JPN_051: one finding per file, so file, field and line
+    // always belong together (2026-12-06; agency.txt and attributions.txt were merged).
+    let phones: Vec<(&str, &str, &str, u64)> = records
+        .agencies
+        .iter()
+        .filter_map(|a| a.agency_phone.as_deref().map(|p| ("agency.txt", "agency_phone", p.trim(), a.line)))
+        .chain(records.attributions.iter().filter_map(|a| {
+            get_trimmed_field(&a.row, "attribution_phone").map(|p| ("attributions.txt", "attribution_phone", p, a.line))
+        }))
+        .collect();
+
+    // JPN_045: phone numbers written as digits only.
+    for (file, field, hits, count) in jp_group_by_file(phones.iter().filter(|p| phone_without_hyphen(p.2)).map(|&(f, fd, v, l)| (f, fd, v.to_string(), l))) {
+        let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+        jp_aggregate(notices, ctr, "JPN_045", EntityType::Agency, file, field, &hits, count,
+            format!("{count} phone numbers are written as digits only; GTFS-JP asks for the hyphenated domestic form (03-5253-8111). Examples: {examples}."),
+            "Write phone numbers with hyphens, as dialled in Japan (03-5253-8111).");
+    }
+
+    // JPN_050: v4 4.13 — phone numbers are half-width digits with hyphens; notes,
+    // extensions (内線) or full-width digits do not belong in the field. A leading
+    // "+" for the international form is accepted; digits-only is JPN_045.
+    for (file, field, hits, count) in jp_group_by_file(phones.iter().filter(|p| !p.2.is_empty() && !phone_is_half_width_form(p.2)).map(|&(f, fd, v, l)| (f, fd, v.to_string(), l))) {
+        let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+        jp_aggregate(notices, ctr, "JPN_050", EntityType::Agency, file, field, &hits, count,
+            format!("{count} phone numbers contain characters other than half-width digits and hyphens. Examples: {examples}."),
+            "Keep only the number in half-width digits and hyphens (0574-25-2111); put extensions or opening hours elsewhere.");
+    }
+
+    // JPN_051: v4 4.10 — Japanese and other special characters in a URL must be
+    // encoded. GTFS itself accepts an IRI with a canonical ASCII form (#144), so
+    // this is a GTFS-JP hint, not a URL-type error.
+    let mut urls: Vec<(&str, &str, &str, u64)> = Vec::new();
+    for a in &records.agencies {
+        urls.push(("agency.txt", "agency_url", a.agency_url.as_str(), a.line));
+        if let Some(u) = a.agency_fare_url.as_deref() { urls.push(("agency.txt", "agency_fare_url", u, a.line)); }
+    }
+    for f in &records.feed_info {
+        urls.push(("feed_info.txt", "feed_publisher_url", f.feed_publisher_url.as_str(), f.line));
+        if let Some(u) = f.feed_contact_url.as_deref() { urls.push(("feed_info.txt", "feed_contact_url", u, f.line)); }
+    }
+    for r in &records.routes {
+        if let Some(u) = r.route_url.as_deref() { urls.push(("routes.txt", "route_url", u, r.line)); }
+    }
+    for st in &records.stops {
+        if let Some(u) = st.stop_url.as_deref() { urls.push(("stops.txt", "stop_url", u, st.line)); }
+    }
+    for a in &records.attributions {
+        if let Some(u) = a.attribution_url.as_deref() { urls.push(("attributions.txt", "attribution_url", u, a.line)); }
+    }
+    let bad_urls = urls.into_iter().filter_map(|(f, fd, u, l)| {
+        let u = u.trim();
+        (!u.is_empty() && !u.is_ascii()).then(|| (f, fd, format!("{fd}={u}"), l))
+    });
+    for (file, field, hits, count) in jp_group_by_file(bad_urls) {
+        let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+        jp_aggregate(notices, ctr, "JPN_051", EntityType::Feed, file, field, &hits, count,
+            format!("{count} URLs contain unencoded non-ASCII characters (full-width letters or Japanese). Examples: {examples}."),
+            "Write the host in half-width characters and percent-encode Japanese in the path.");
+    }
+
+    // JPN_052: v4 routes.txt [JP] — route_text_color is set exactly when route_color is.
+    // One finding per missing field, so the finding names the field that is empty.
+    let mut by_missing: [JpFieldHits; 2] =
+        [("route_text_color", Vec::new(), 0), ("route_color", Vec::new(), 0)];
+    for r in &records.routes {
+        let color = r.route_color.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let text = r.route_text_color.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if color != text {
+            let (which, g) = if color { ("route_text_color missing", &mut by_missing[0]) } else { ("route_color missing", &mut by_missing[1]) };
+            g.2 += 1;
+            push_example(&mut g.1, format!("{} ({which})", r.route_id), r.line);
+        }
+    }
+    for (field, hits, count) in by_missing {
+        let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+        jp_aggregate(notices, ctr, "JPN_052", EntityType::Route, "routes.txt", field, &hits, count,
+            format!("{count} routes set only one of route_color and route_text_color; GTFS-JP asks for both or neither. Examples: {examples}."),
+            "Set route_text_color whenever route_color is set, and leave both empty when the route has no colour.");
+    }
+
+    // JPN_046: full-width letters or digits in platform_code.
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for s in &records.stops {
+        if let Some(pc) = get_trimmed_field(&s.row, "platform_code").filter(|v| has_full_width_alnum(v)) {
+            count += 1;
+            push_example(&mut hits, format!("{} ({pc})", s.stop_id), s.line);
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_046", EntityType::Stop, "stops.txt", "platform_code", &hits, count,
+        format!("{count} platform_code values use full-width letters or digits. Examples: {examples}."),
+        "Write platform_code in half-width letters and digits (1, A).");
+
+    // JPN_047: a platform number inside the stop name of a platform.
+    let (mut hits, mut count) = (Vec::new(), 0usize);
+    for s in &records.stops {
+        if !matches!(s.location_type, None | Some(0)) {
+            continue;
+        }
+        if let Some(name) = s.stop_name.as_deref().filter(|n| stop_name_has_platform(n)) {
+            count += 1;
+            push_example(&mut hits, format!("{} ({name})", s.stop_id), s.line);
+        }
+    }
+    let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+    jp_aggregate(notices, ctr, "JPN_047", EntityType::Stop, "stops.txt", "stop_name", &hits, count,
+        format!("{count} stop names contain a platform number. Examples: {examples}."),
+        "Keep the stop name without the platform and put the platform number in platform_code.");
+
+    // JPN_048: V4 recommends English (en) translations for the ★ fields of the
+    // translations table (v4 補足2): agency_name, stop_name, route_short_name,
+    // route_long_name, trip_headsign, stop_headsign, organization_name.
+    // One finding per field; only Japanese source text is checked.
+    if v4 {
+        let mut by_record: HashSet<(&str, &str, &str)> = HashSet::new();
+        let mut by_value: HashSet<(&str, &str, &str)> = HashSet::new();
+        for t in &records.translations {
+            if !t.language.eq_ignore_ascii_case("en") || t.translation.trim().is_empty() {
+                continue;
+            }
+            let key = (t.table_name.as_str(), t.field_name.as_str());
+            if let Some(r) = t.record_id.as_deref().filter(|v| !v.is_empty()) {
+                by_record.insert((key.0, key.1, r));
+            } else if let Some(v) = t.field_value.as_deref() {
+                by_value.insert((key.0, key.1, v));
+            }
+        }
+        let ti = &records.trip_interns;
+        let mut fields: Vec<JpTranslatedField> = vec![
+            ("agency", "agency_name", records.agencies.iter()
+                .map(|a| (a.agency_id.clone().unwrap_or_default(), a.agency_name.clone(), a.line)).collect()),
+            ("stops", "stop_name", records.stops.iter()
+                .filter_map(|s| s.stop_name.clone().map(|n| (s.stop_id.clone(), n, s.line))).collect()),
+            ("routes", "route_short_name", records.routes.iter()
+                .filter_map(|r| r.route_short_name.clone().map(|n| (r.route_id.clone(), n, r.line))).collect()),
+            ("routes", "route_long_name", records.routes.iter()
+                .filter_map(|r| r.route_long_name.clone().map(|n| (r.route_id.clone(), n, r.line))).collect()),
+            ("trips", "trip_headsign", records.trips.iter()
+                .filter_map(|t| ti.headsign(t).map(|h| (t.trip_id.to_string(), h.to_string(), 0))).collect()),
+            ("attributions", "organization_name", records.attributions.iter()
+                .map(|a| (a.attribution_id.clone().unwrap_or_default(), a.organization_name.clone(), a.line)).collect()),
+        ];
+        // stop_headsign: stop_times keeps no raw rows. A row is covered by a value-based
+        // en translation or by a record-based one keyed on (trip_id, stop_sequence);
+        // distinct values of the uncovered rows are reported (2026-12-06: previously one
+        // record-based translation silenced the whole field).
+        let st_records: HashSet<(&str, u32)> = records
+            .translations
+            .iter()
+            .filter(|t| {
+                t.language.eq_ignore_ascii_case("en")
+                    && !t.translation.trim().is_empty()
+                    && t.table_name == "stop_times"
+                    && t.field_name == "stop_headsign"
+            })
+            .filter_map(|t| {
+                let r = t.record_id.as_deref().filter(|v| !v.is_empty())?;
+                // stop_sequence is a number: record_sub_id 001 names stop_sequence 1.
+                let seq = t.record_sub_id.as_deref().unwrap_or("").trim().parse::<u32>().ok()?;
+                Some((r, seq))
+            })
+            .collect();
+        let mut uncovered: BTreeMap<&str, u64> = BTreeMap::new();
+        for (trip_id, rows) in records.stop_times_index.iter_trips() {
+            for st in rows {
+                let Some(v) = records.stop_times_index.stop_headsign_of(st).map(SmolStr::as_str) else {
+                    continue;
+                };
+                if st_records.is_empty() || !st_records.contains(&(trip_id.as_str(), st.sequence)) {
+                    let line = u64::from(st.line);
+                    uncovered.entry(v).and_modify(|l| *l = (*l).min(line)).or_insert(line);
+                }
+            }
+        }
+        for st in &records.stop_times {
+            if let Some(v) = st.stop_headsign.as_deref() {
+                uncovered.entry(v).or_insert(0);
+            }
+        }
+        fields.push(("stop_times", "stop_headsign",
+            uncovered.into_iter().map(|(v, line)| (v.to_string(), v.to_string(), line)).collect()));
+        for (table, field, rows) in fields {
+            let (mut hits, mut count) = (Vec::new(), 0usize);
+            for (id, value, line) in rows {
+                let value = value.trim();
+                if !has_japanese(value) {
+                    continue;
+                }
+                let translated = (!id.is_empty() && by_record.contains(&(table, field, id.as_str())))
+                    || by_value.contains(&(table, field, value));
+                if !translated {
+                    count += 1;
+                    let example = if id == value { value.to_string() } else { format!("{id} ({value})") };
+                    push_example(&mut hits, example, line);
+                }
+            }
+            let name = format!("{table}.{field}");
+            let examples = hits.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ");
+            jp_aggregate(notices, ctr, "JPN_048", EntityType::Feed, "translations.txt", &name, &hits, count,
+                format!("{count} Japanese {name} values have no English (en) translation, which GTFS-JP v4 recommends. Examples: {examples}."),
+                "Add English translations in translations.txt; for stop names use the romaji used in announcements.");
+        }
+    }
+}
+
+/// JPN_040 row: (file, field, examples, missing rows, total rows).
+type JpFieldGap = (&'static str, &'static str, Vec<(String, u64)>, usize, usize);
+/// JPN_052 group: (field, examples with lines, count).
+type JpFieldHits = (&'static str, Vec<(String, u64)>, usize);
+/// JPN_048 field: (table, field, rows of (record id, value, line)).
+type JpTranslatedField = (&'static str, &'static str, Vec<(String, String, u64)>);
+/// JPN_042 row: (file, field, examples, filled rows).
+type JpFieldFill = (&'static str, &'static str, Vec<(String, u64)>, usize);
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -7991,7 +9817,7 @@ mod tests {
             "takvimler listelenmeli: {m}"
         );
         assert!(
-            m.contains("Gidiş") && m.contains("Dönüş"),
+            m.contains("Outbound") && m.contains("Inbound"),
             "yön etiketleri olmalı: {m}"
         );
         let d = xfl[0].details.as_ref().expect("details olmalı");
@@ -8313,7 +10139,7 @@ mod tests {
             ],
             start_date: None,
             end_date: None,
-            row: HashMap::from([("service_name".into(), "Weekday service".into())]),
+            row: RowMap::from([("service_name".into(), "Weekday service".into())]),
             line: 2,
         }];
         let mut ti = TripInternTable::new();
@@ -8485,6 +10311,55 @@ mod tests {
         }];
         let result = check(&recs, &map, 20260515);
         assert!(result.notices.iter().any(|n| n.rule_id == "TRF_020"));
+        // Planner context: both stops, the time and the distance (details only).
+        let d = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "TRF_020")
+            .and_then(|n| n.details.as_ref())
+            .expect("TRF_020 details");
+        assert_eq!(d.get("from_stop_id").map(String::as_str), Some("S1"));
+        assert_eq!(d.get("to_stop_id").map(String::as_str), Some("S2"));
+        assert_eq!(d.get("min_transfer_time").map(String::as_str), Some("60"));
+        assert_eq!(d.get("distance_m").map(String::as_str), Some("1112"));
+    }
+
+    #[test]
+    fn zero_transfer_time_is_reported_only_beyond_100_m() {
+        // min_transfer_time = 0: 56 m (same-platform style) stays silent, 1.1 km is reported.
+        let run = |lat2: f64| {
+            let (mut recs, mut map) = empty();
+            let mut a = stop("S1");
+            a.stop_lat = Some(41.0);
+            a.stop_lon = Some(29.0);
+            let mut b = stop("S2");
+            b.stop_lat = Some(lat2);
+            b.stop_lon = Some(29.0);
+            recs.stops = vec![a, b];
+            map.stops.insert("S1".into(), 0);
+            map.stops.insert("S2".into(), 1);
+            recs.transfers = vec![TransferRecord {
+                from_stop_id: "S1".into(),
+                to_stop_id: "S2".into(),
+                transfer_type: Some(2),
+                min_transfer_time: Some(0),
+                from_trip_id: None,
+                to_trip_id: None,
+                from_route_id: None,
+                to_route_id: None,
+                row: Default::default(),
+                line: 2,
+            }];
+            check(&recs, &map, 20260515)
+                .notices
+                .into_iter()
+                .filter(|n| n.rule_id == "TRF_020")
+                .collect::<Vec<_>>()
+        };
+        assert!(run(41.0005).is_empty(), "56 m with 0 s is not reported");
+        let hits = run(41.01);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].observed_value.as_deref(), Some("1112 m in 0 s"));
     }
 
     // ── TRF_013 ───────────────────────────────────────────────────────────────
@@ -8672,6 +10547,14 @@ mod tests {
         // stop_times is empty → no record for T1
         let result = check(&recs, &map, 20260515);
         assert!(result.notices.iter().any(|n| n.rule_id == "XFL_002"));
+        // Planner context: the trip's calendar (details only).
+        let service = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "XFL_002")
+            .and_then(|n| n.details.as_ref())
+            .and_then(|d| d.get("service_id").cloned());
+        assert!(service.is_some_and(|s| !s.is_empty()));
     }
 
     // ── XFL_008 ───────────────────────────────────────────────────────────────
@@ -10021,7 +11904,7 @@ mod tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         recs.shape_interns = shape_ti.clone();
         // no stop_times → SHP_019 should fire
         let result = check(&recs, &map, 20260515);
@@ -10051,7 +11934,7 @@ mod tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         recs.shape_interns = shape_ti.clone();
         recs.stop_times = vec![StopTimeRecord {
             trip_id: "T1".into(),
@@ -10081,7 +11964,7 @@ mod tests {
             Some(1),
             None,
             2,
-        )];
+        )].into();
         recs.shape_interns = shape_ti.clone();
         // No trips → SHP_018 fires, SHP_019 does not.
         let result = check(&recs, &map, 20260515);
@@ -10100,13 +11983,66 @@ mod tests {
         recs.fare_rules = vec![FareRuleRecord {
             fare_id: "F1".into(),
             route_id: Some("MISSING_ROUTE".into()),
-            origin_id: None,
+            origin_id: Some("Z1".into()),
             destination_id: None,
             contains_id: None,
             line: 2,
         }];
         let result = check(&recs, &map, 20260515);
         assert!(result.notices.iter().any(|n| n.rule_id == "FRL_002"));
+        // Planner context: what the rule row restricts (details only).
+        let d = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "FRL_002")
+            .and_then(|n| n.details.as_ref())
+            .expect("FRL_002 details");
+        assert_eq!(d.get("route_id").map(String::as_str), Some("MISSING_ROUTE"));
+        assert_eq!(d.get("origin_id").map(String::as_str), Some("Z1"));
+    }
+
+    #[test]
+    fn padded_frl_002_is_counted_not_built_when_fare_rules_has_a_whitespace_root() {
+        // ' R1' only misses routes.txt because of the padding: with a DQ_016 root on
+        // fare_rules.txt K7 would drop it, so K4 counts it instead. A route that is unknown
+        // even after trimming stays a finding, and without the root nothing changes.
+        let (mut recs, map) = empty();
+        recs.routes = vec![route("R1")];
+        let rule = |route: &str, line: u64| FareRuleRecord {
+            fare_id: "F1".into(),
+            route_id: Some(route.into()),
+            origin_id: None,
+            destination_id: None,
+            contains_id: None,
+            line,
+        };
+        recs.fare_rules = vec![rule(" R1", 2), rule(" NOPE", 3)];
+        let frl002 = |r: &K4Result| {
+            r.notices
+                .iter()
+                .filter(|n| n.rule_id == "FRL_002")
+                .map(|n| n.observed_value.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let roots: HashSet<String> = ["fare_rules.txt".to_string()].into();
+        let with_root = check_with_files_and_whitespace_roots(
+            &recs,
+            &map,
+            20260515,
+            &FileAvailability::complete(),
+            Some(&roots),
+        );
+        assert_eq!(frl002(&with_root), vec![" NOPE".to_string()]);
+        assert_eq!(
+            with_root.whitespace_suppressions.audit_for("fare_rules.txt"),
+            Some((1, ["FRL_002".to_string()].into()))
+        );
+        let without_root = check(&recs, &map, 20260515);
+        assert_eq!(frl002(&without_root).len(), 2);
+        assert!(without_root
+            .whitespace_suppressions
+            .audit_for("fare_rules.txt")
+            .is_none());
     }
 
     // ── XFL_006 ───────────────────────────────────────────────────────────────
@@ -10655,7 +12591,7 @@ mod tests {
             .collect();
         assert_eq!(hits.len(), 1);
         assert!(
-            hits[0].message.contains("ortusmuyor"),
+            hits[0].message.contains("do not overlap"),
             "{}",
             hits[0].message
         );
@@ -10692,7 +12628,7 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].entity_type, EntityType::Feed);
-        assert!(found[0].message.contains("2 ücret tarifesinde"));
+        assert!(found[0].message.contains("on 2 fare records"));
     }
     fn attributions_translation_fixture(
         attribution_id: &str,
@@ -10762,7 +12698,7 @@ mod tests {
         use crate::k2::translations::TranslationRecord;
         let (mut recs, _map) = empty();
         let mk = |id: &str, name: &str| {
-            let mut row = std::collections::HashMap::new();
+            let mut row = RowMap::default();
             row.insert("stop_id".to_string(), id.to_string());
             row.insert("stop_name".to_string(), name.to_string());
             StopRecord {
@@ -10814,7 +12750,7 @@ mod tests {
         use crate::k2::stops::StopRecord;
         use crate::k2::translations::TranslationRecord;
         let (mut recs, _map) = empty();
-        let mut row = std::collections::HashMap::new();
+        let mut row = RowMap::default();
         row.insert("stop_id".to_string(), "S1".to_string());
         row.insert("stop_name".to_string(), "Merkez".to_string());
         recs.stops = vec![StopRecord {
@@ -10930,7 +12866,7 @@ mod tests {
         use crate::k2::stops::StopRecord;
         let (mut recs, mut map) = empty();
         let stop = |id: &str, lt: Option<u32>, parent: &str| {
-            let mut row = std::collections::HashMap::new();
+            let mut row = RowMap::default();
             row.insert("stop_id".to_string(), id.to_string());
             row.insert("parent_station".to_string(), parent.to_string());
             StopRecord {
@@ -10997,7 +12933,7 @@ mod tests {
     #[test]
     fn jpn_013_reports_invalid_agency_zip_number() {
         let (mut recs, _map) = empty();
-        let mut row = std::collections::HashMap::new();
+        let mut row = RowMap::default();
         row.insert("agency_zip_number".to_string(), "123-4567".to_string());
         recs.agency_jp = vec![AgencyJpRecord {
             agency_id: Some("A1".into()),
@@ -11040,6 +12976,15 @@ mod tests {
                 .count(),
             2
         );
+        // Planner context: empty vs duplicate, and the first row of a duplicate (details only).
+        let issues: Vec<_> = result
+            .notices
+            .iter()
+            .filter(|n| n.rule_id == "JPN_014")
+            .filter_map(|n| n.details.as_ref())
+            .map(|d| (d.get("issue").cloned(), d.get("first_line").cloned()))
+            .collect();
+        assert!(issues.contains(&(Some("duplicate".into()), Some("3".into()))));
     }
 
     #[test]
@@ -11059,6 +13004,12 @@ mod tests {
         assert!(result.notices.iter().any(|n| n.rule_id == "JPN_015"
             && n.file.as_deref() == Some("routes_jp.txt")
             && n.line == Some(8)));
+        assert!(result.notices.iter().any(|n| n.rule_id == "JPN_015"
+            && n.details
+                .as_ref()
+                .and_then(|d| d.get("issue"))
+                .map(String::as_str)
+                == Some("undefined")));
     }
 
     #[test]
@@ -11561,7 +13512,7 @@ mod tests {
     #[test]
     fn jpn_020_reports_bad_office_url_and_phone() {
         let (mut recs, _map) = empty();
-        let mut row = std::collections::HashMap::new();
+        let mut row = RowMap::default();
         row.insert("office_url".to_string(), "not-a-url".to_string());
         row.insert("office_phone".to_string(), "x".to_string());
         recs.office_jp = vec![OfficeJpRecord {
@@ -11609,10 +13560,22 @@ mod tests {
             .find(|n| n.rule_id == "JPN_021" && n.line == Some(3))
             .expect("JPN_021 çelişki bulgusu");
         assert!(
-            conflict.message.contains("ilk satır 2"),
+            conflict.message.contains("the first row 2"),
             "ilk görülen satır korunmalı: {}",
             conflict.message
         );
+        // Planner context: the target and the other reading's line (details only).
+        let d = conflict.details.as_ref().expect("JPN_021 details");
+        assert_eq!(d.get("issue").map(String::as_str), Some("conflict"));
+        assert_eq!(d.get("other_line").map(String::as_str), Some("2"));
+        assert!(d.contains_key("table_name") && d.contains_key("field_name"));
+        let empty = result
+            .notices
+            .iter()
+            .find(|n| n.rule_id == "JPN_021" && n.line == Some(5))
+            .and_then(|n| n.details.as_ref())
+            .and_then(|d| d.get("issue").cloned());
+        assert_eq!(empty.as_deref(), Some("empty"));
         assert!(result
             .notices
             .iter()

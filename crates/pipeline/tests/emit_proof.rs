@@ -87,7 +87,26 @@ fn make_zip_with_modes(files: &[(String, Vec<u8>)], no_read: &[&str]) -> Vec<u8>
         zw.start_file(name, opts).unwrap();
         zw.write_all(data).unwrap();
     }
-    zw.finish().unwrap().into_inner()
+    patch_duplicate_marker(zw.finish().unwrap().into_inner())
+}
+
+/// ARC_038 fixture: the ZIP writer refuses duplicate names, so the fixture adds an
+/// entry named `DUP_MARKER` and its name bytes (local header and central directory)
+/// are rewritten to `routes.txt` after the archive is built.
+const DUP_MARKER: &str = "routes.tx_";
+
+fn patch_duplicate_marker(mut zip_bytes: Vec<u8>) -> Vec<u8> {
+    let (from, to) = (DUP_MARKER.as_bytes(), b"routes.txt");
+    let mut i = 0;
+    while i + from.len() <= zip_bytes.len() {
+        if &zip_bytes[i..i + from.len()] == from {
+            zip_bytes[i..i + from.len()].copy_from_slice(to);
+            i += from.len();
+        } else {
+            i += 1;
+        }
+    }
+    zip_bytes
 }
 
 /// ARC_027 fixture: writes the given files without read permission.
@@ -351,6 +370,15 @@ const STOP_NAME_STOPS: &str = "stop_id,stop_name,stop_lat,stop_lon,location_type
 /// rule_id → triggering fixture. Filled incrementally; every row is real runtime proof.
 fn fixtures() -> Vec<Fixture> {
     vec![
+        fx("LIC_001", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\nroutes,,\n")]),
+        fx("LIC_002", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\n,MIT,https://example.com/license\n")]),
+        fx("LIC_003", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\nstops.txt,MIT,\n")]),
+        fx("LIC_004", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\n,MIT,\n,CC0-1.0,\n")]),
+        fx("LIC_005", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\nshapes,MIT,\n")]),
+        fx("LIC_006", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\nroutes,MIT,\n")]),
+        fx("LIC_007", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\n,Not-A-Real-SPDX-ID,\n")]),
+        fx("LIC_008", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\nroutes,MIT,\nRoutes,CC0-1.0,\n")]),
+        fx("LIC_009", vec![("licenses.txt", "licensed_table_name,license_spdx_id,custom_license_url\n,,invalid-url\n")]),
         // ── #28 Grup 1: ham-byte (ARC_002/003) + config-override (OPR_021/022/023) ──
         fx_raw("ARC_002", vec![("feed_info.txt", BAD_UTF8_FEED_INFO)]),
         fx_raw("ARC_003", vec![("feed_info.txt", BAD_UTF8_FEED_INFO)]),
@@ -375,7 +403,10 @@ fn fixtures() -> Vec<Fixture> {
         fx("AGN_002", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone\n1,,https://x.example,UTC\n")]),
         fx("AGN_003", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone\n1,Test,notaurl,UTC\n")]),
         fx("AGN_004", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone\n1,Test,https://x.example,NotAZone\n")]),
+        // AGN_019: stops at longitude 29 (≈UTC+2) with America/Los_Angeles.
+        fx("AGN_019", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone\n1,Test,https://x.example,America/Los_Angeles\n")]),
         fx("AGN_006", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_lang\n1,Test,https://x.example,UTC,!!bad\n")]),
+        fx("AGN_020", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_phone\n1,Test,https://x.example,America/New_York,503-238-7433 INFO\n")]),
         fx("AGN_007", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_phone\n1,Test,https://x.example,UTC,12\n")]),
         fx("AGN_008", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_fare_url\n1,Test,https://x.example,UTC,notaurl\n")]),
         fx("AGN_009", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_email\n1,Test,https://x.example,UTC,notanemail\n")]),
@@ -619,6 +650,10 @@ fn fixtures() -> Vec<Fixture> {
         fx("ARC_032", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Ana<br>Durak,41.0,29.0\n")]),
         fx("AGN_018", vec![("agency.txt", "agency_id,agency_name,agency_url,agency_timezone\n,Test,http://test.example,UTC\n"), ("routes.txt", "route_id,route_short_name,route_type\nR1,101,3\n")]),
         fx("STP_045", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,platform_code\nS1,Stop1,41.0,29.0,1\nS2,Stop2,41.1,29.1,\n")]),
+        // STP_046: S2 has no parent_station and lies ~1 m from station ST.
+        fx("STP_046", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\nS1,Stop1,41.1,29.1,,\nST,Gar,41.0,29.0,1,\nS2,Gar Peron,41.000009,29.0,,\n")]),
+        // STP_047: stations A and B ~30 m apart; A's platform P sits on B.
+        fx("STP_047", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\nA,Pepiniere,41.0,29.0,1,\nB,Pépinière,41.00027,29.0,1,\nP,Pepiniere 1,41.00027,29.0,,A\n")]),
         fx("ARC_037", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,41.0,29.0\nS2,Stop2,41.1,29.1\nSüd,Stop3,41.2,29.2\n")]),
         fx("ARS_002", vec![("areas.txt","area_id,area_name\n,Bolge\n")]),
         // ⚠️ SEVEN SEPARATE SERVICES ARE REQUIRED. Clearing all seven days in one row is
@@ -783,6 +818,8 @@ fn fixtures() -> Vec<Fixture> {
         // The central directory remains sound — the archive opens, and only the stream view is
         // inconsistent. Real counterpart: `tdg-81618` (active feed, MD therefore crashes).
         fx_stream_flag("ARC_036"),
+        // ARC_038: routes.txt twice in the central directory (see DUP_MARKER).
+        fx_raw("ARC_038", vec![(DUP_MARKER, b"route_id,agency_id,route_short_name,route_type\nRX,A1,X,3\n")]),
         // STM_061: a distant NON-CONSECUTIVE pair. A→C is ~60 km as the crow flies, covered
         // in 6 minutes (600 km/h, bus threshold 120). The intermediate stop B has a late time.
         fx("STM_061", vec![
@@ -1051,6 +1088,104 @@ fn fixtures() -> Vec<Fixture> {
             ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
         ]),
 
+        // JPN_034: the baseline weekday service runs on Japanese national holidays.
+        fx("JPN_034", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,0,0,20260101,20261231\n"),
+        ]),
+        // JPN_035: jp_trip_desc_symbol is set while jp_trip_desc is empty.
+        fx("JPN_035", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("trips.txt", "route_id,service_id,trip_id,jp_trip_desc,jp_trip_desc_symbol\nR1,SVC1,T1,,▲\n"),
+        ]),
+        // JPN_036: one stop name, two different kana readings.
+        fx("JPN_036", vec![
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,市役所前,41.0,29.0\nS2,市役所前,41.1,29.1\n"),
+            ("translations.txt", "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,しやくしょまえ,S1\nstops,stop_name,ja-Hrkt,いちやくしょまえ,S2\n"),
+        ]),
+        // JPN_037: an English stop name translates 市役所 instead of romanizing it.
+        fx("JPN_037", vec![
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,市役所前,41.0,29.0\nS2,渋谷駅,41.1,29.1\n"),
+            ("translations.txt", "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,しやくしょまえ,S1\nstops,stop_name,en,City Hall,S1\n"),
+        ]),
+
+        // JPN_038: a 13-digit agency_id whose 法人番号 check digit is wrong (V4).
+        fx_v4("JPN_038", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_lang\n3000123456789,Agency,http://test.example,Asia/Tokyo,ja\n"),
+            ("routes.txt", "route_id,agency_id,route_short_name,route_type\nR1,3000123456789,101,3\n"),
+        ]),
+
+        // JPN_039: a stop outside Japan in a GTFS-JP feed.
+        fx("JPN_039", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,35.0,139.0\nS2,Stop2,139.1,35.1\n"),
+        ]),
+        // JPN_040: V4 recommended agency_phone missing.
+        fx_v4("JPN_040", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_lang\n1,Agency,http://test.example,Asia/Tokyo,ja\n"),
+        ]),
+        // JPN_041: half-width katakana reading.
+        fx("JPN_041", vec![
+            ("translations.txt", "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,ｽﾄｯﾌﾟ,S1\n"),
+        ]),
+        // JPN_049: digit in a kana reading.
+        fx("JPN_049", vec![
+            ("translations.txt", "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,すとっぷ４,S1\n"),
+        ]),
+        // JPN_050: extension in a phone number.
+        fx("JPN_050", vec![
+            ("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_lang,agency_phone\n1,Agency,http://test.example,Asia/Tokyo,ja,0574-25-2111(内線249)\n"),
+        ]),
+        // JPN_051: full-width host in a URL.
+        fx("JPN_051", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://ｗｗｗ.x.example,ja\n"),
+        ]),
+        // JPN_052: route_color without route_text_color.
+        fx("JPN_052", vec![
+            ("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_lang\n1,Agency,http://test.example,Asia/Tokyo,ja\n"),
+            ("routes.txt", "route_id,agency_id,route_short_name,route_type,route_color\nR1,1,1,3,FF0000\n"),
+        ]),
+        // JPN_053: dash instead of the long vowel mark.
+        fx("JPN_053", vec![
+            ("translations.txt", "table_name,field_name,language,translation,record_id\nstops,stop_name,ja-Hrkt,すと－ぷ,S1\n"),
+        ]),
+        // JPN_042: V4 marks tts_stop_name as not needed.
+        fx_v4("JPN_042", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,tts_stop_name\nS1,Stop1,35.0,139.0,ストップ\nS2,Stop2,35.1,139.1,\n"),
+        ]),
+        // JPN_043: a GTFS-Flex file in a GTFS-JP feed.
+        fx("JPN_043", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("location_groups.txt", "location_group_id,location_group_name\nG1,Zone\n"),
+        ]),
+        // JPN_044: V4 feed_version without a date.
+        fx_v4("JPN_044", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang,feed_version\nPub,https://x.example,ja,v3\n"),
+        ]),
+        // JPN_045: phone number written as digits only.
+        fx("JPN_045", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("agency.txt", "agency_id,agency_name,agency_url,agency_timezone,agency_phone\n1,Agency,http://test.example,Asia/Tokyo,0352538111\n"),
+        ]),
+        // JPN_046: full-width platform_code.
+        fx("JPN_046", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,platform_code\nS1,Stop1,35.0,139.0,１\nS2,Stop2,35.1,139.1,\n"),
+        ]),
+        // JPN_047: platform number inside the stop name.
+        fx("JPN_047", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,東西駅 1番のりば,35.0,139.0\nS2,Stop2,35.1,139.1\n"),
+        ]),
+        // JPN_048: V4 Japanese stop name without English translation.
+        fx_v4("JPN_048", vec![
+            ("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang\nPub,https://x.example,ja\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,東西駅,35.0,139.0\nS2,南北,35.1,139.1\n"),
+        ]),
+
         // ── LOC group (locations.geojson; k1_parse::validate_locations_geojson) ─
         // LOC_001: feature geometry type is unsupported (Point). ⚠️ The fixture changed on
         // 2026-09-11: it used to be "not valid json", but that path now belongs to LOC_012 —
@@ -1228,14 +1363,14 @@ fn fixtures() -> Vec<Fixture> {
         fx("OPR_019", vec![
             ("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,1,1,20260518,20260524\nSVC2,1,1,1,1,1,1,1,20260518,20260524\n"),
             ("trips.txt", "route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC2,T2\n"),
-            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT2,08:00:00,08:00:00,S1,1\nT2,08:10:00,08:10:00,S2,2\n"),
+            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT2,08:00:00,08:00:00,S1,1\nT2,08:12:00,08:12:00,S2,2\n"),
         ]),
         // OPR_020: >1 active service on a route on an exception day (override collision).
         fx("OPR_020", vec![
             ("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,1,1,1,1,1,1,1,20260518,20260518\n"),
             ("calendar_dates.txt", "service_id,date,exception_type\nSVC2,20260518,1\n"),
             ("trips.txt", "route_id,service_id,trip_id\nR1,SVC1,T1\nR1,SVC2,T2\n"),
-            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT2,08:00:00,08:00:00,S1,1\nT2,08:10:00,08:10:00,S2,2\n"),
+            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT2,08:00:00,08:00:00,S1,1\nT2,08:12:00,08:12:00,S2,2\n"),
         ]),
         // OPR_025: average trip duration in the feed < 60 s (5 trips, 10 s each).
         fx("OPR_025", vec![
@@ -1366,6 +1501,8 @@ fn fixtures() -> Vec<Fixture> {
         fx("CAL_018", vec![("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC1,0,0,0,0,0,0,0,20250101,20271231\n")]),
         // CAL_020: feed validity window > 5 years.
         fx("CAL_020", vec![("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date\nPub,https://x.example,en,20200101,20271231\n")]),
+        // CAL_026: feed_end_date a year past the base calendar (ends 2027-12-31).
+        fx("CAL_026", vec![("feed_info.txt", "feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date\nPub,https://x.example,en,20250101,20290101\n")]),
         // CAL_021: covers today but has no active day in the next 7 days.
         fx_rm("CAL_021", vec![("calendar_dates.txt", "service_id,date,exception_type\nSVC1,20260101,1\nSVC1,20261231,1\n")], vec!["calendar.txt"]),
         // CAL_023: end_date >= today_year+3 (including the boundary year; e.g. 2026+3=2029
@@ -1758,12 +1895,14 @@ fn fixtures() -> Vec<Fixture> {
             ("trips.txt", "route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\n"),
             ("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,40.0,40.5,1\nSH1,40.0,40.25,2\nSH1,40.0,40.0,3\n"),
         ]),
-        // SHP_017: stop order conflicts with shape projection (decreasing sdt) (k6).
+        // SHP_017: stop order conflicts with the shape projection (k6). Geometric path only: a trip
+        // with shape_dist_traveled is STM_056's (2026-11-18). S3 projects ~13 km behind S2 and the
+        // trip does not recover.
         fx("SHP_017", vec![
-            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,40.0,40.0\nS2,Stop2,40.0,40.1\n"),
+            ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,40.0,40.0\nS2,Stop2,40.0,40.2\nS3,Stop3,40.0,40.05\n"),
             ("trips.txt", "route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\n"),
-            ("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,40.0,40.0,1\nSH1,40.0,40.1,2\nSH1,40.0,40.2,3\n"),
-            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\nT1,08:00:00,08:00:00,S1,1,1000\nT1,08:10:00,08:10:00,S2,2,500\n"),
+            ("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,40.0,40.0,1\nSH1,40.0,40.1,2\nSH1,40.0,40.2,3\nSH1,40.0,40.3,4\n"),
+            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\nT1,08:20:00,08:20:00,S3,3\n"),
         ]),
         // SHP_018: shape referenced by no trip (k5).
         fx("SHP_018", vec![("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,40.0,40.0,1\nSH1,40.001,40.001,2\nSH1,40.002,40.002,3\n")]),
@@ -1847,7 +1986,7 @@ fn fixtures() -> Vec<Fixture> {
             ("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Stop1,40.0,40.0\nS2,Stop2,40.0,40.0\n"),
             ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n"),
         ]),
-        // STM_024: shape_dist_traveled unit mismatch (10× ratio) (k4).
+        // STM_024: shape_dist_traveled unit mismatch (10× ratio) (k6).
         fx("STM_024", vec![
             ("trips.txt", "route_id,service_id,trip_id,shape_id\nR1,SVC1,T1,SH1\n"),
             ("shapes.txt", "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\nSH1,41.0,29.0,1,0\nSH1,41.1,29.1,2,100\n"),
@@ -1986,6 +2125,16 @@ fn fixtures() -> Vec<Fixture> {
             ("routes.txt", "route_id,agency_id,route_short_name,route_type\nR1,1,101,3\nR2,1,102,0\n"),
             ("trips.txt", "route_id,service_id,trip_id\nR1,SVC1,T1\nR2,SVC1,T2\n"),
             ("transfers.txt", "from_stop_id,to_stop_id,transfer_type,from_trip_id,to_trip_id\nS1,S2,4,T1,T2\n"),
+        ]),
+
+        // TRP_036: two trips with the same service_id, stops and times (MD 9.0 duplicate_trips, k6).
+        // STP_049: S1 sets Europe/Berlin but inherits UTC (agency) through station ST.
+        fx("STP_049", vec![("stops.txt", "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,stop_timezone\nST,Station,41.0,29.0,1,,\nS1,Stop1,41.0,29.0,0,ST,Europe/Berlin\nS2,Stop2,41.1,29.1,0,,\n")]),
+        // STP_050: T1 passes S2 with neither pickup nor drop-off.
+        fx("STP_050", vec![("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type\nT1,08:00:00,08:00:00,S1,1,,\nT1,08:10:00,08:10:00,S2,2,1,1\n")]),
+        fx("TRP_036", vec![
+            ("trips.txt", "route_id,service_id,trip_id\nR1,SVC1,DUP1\nR1,SVC1,DUP2\n"),
+            ("stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nDUP1,07:15:00,07:15:00,S1,1\nDUP1,07:25:00,07:25:00,S2,2\nDUP2,07:15:00,07:15:00,S1,1\nDUP2,07:25:00,07:25:00,S2,2\n"),
         ]),
 
         // ── VAT group (entity analytics, k6). VAT_006 (≥50 trips) inline bloat →
@@ -3328,7 +3477,7 @@ fn provision_atoms(ftype: &str, presence: &str) -> Vec<&'static str> {
         // `Phone number` is INTENTIONALLY ABSENT: the spec's type definition is exactly
         // "A phone number." — it imposes no grammar, so there is no CHECKABLE provision.
         // Including it here created an untracked debt (agency_phone showed AGN_007 as "missing",
-        // although AGN_007 is correctly Quality). A strict phone check rejects valid
+        // although AGN_007 is correctly Quality; the ban on other text is prose, measured by AGN_020). A strict phone check rejects valid
         // international formats.
         "Time" | "Local time" | "Date" | "Color" | "URL" | "Email" | "Language code"
         | "Timezone" | "Currency code" | "Currency amount" | "Latitude" | "Longitude" => {
@@ -3353,7 +3502,7 @@ fn provision_atoms(ftype: &str, presence: &str) -> Vec<&'static str> {
 /// Per field: which provisions exist · which `GtfsSpec` rules are anchored · which OTHER-CLASS
 /// rules are anchored.
 ///
-/// The third set is critical: AGN_007 (Quality) measures `agency_phone`; no Spec rule does.
+/// The third set is critical: a field may be measured only by a Quality rule.
 /// A Spec-only ledger shows it as "unchecked" and tempts the reader to rewrite an EXISTING rule.
 /// Measured: 11 of 32 ledger rows are in this situation.
 type CoverageRow = (
@@ -4175,4 +4324,101 @@ fn full_catalog_trp017_requires_an_existing_trip() {
     let notices = notices_for(&known_without_stop_times, &ValidatorConfig::default());
     assert!(!notices.iter().any(|n| n.rule_id == "FRQ_001"));
     assert!(notices.iter().any(|n| n.rule_id == "TRP_017"));
+}
+
+// ── Notice text invariance gate (issue #201, phase F0) ───────────────────────
+//
+// Moving the engine's source language from Turkish to English must not change what
+// users read. For every fixture above, this records each notice's title, message and
+// remediation as a user sees them in four languages, through the same path as the CLI
+// (`Translator::new(lang)`, which is `None` for Turkish today). Fatal errors are
+// recorded with their translated message. Lines are deduplicated and sorted, so the
+// baseline feed's shared notices appear once.
+//
+// Regenerate only for an intended text change: `GTFS_BLESS_NOTICE_TEXT=1`.
+#[test]
+fn notice_text_is_unchanged_in_every_language() {
+    use gtfs_core::i18n::{Lang, Translator};
+
+    fn clean(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+    }
+
+    let langs = [("tr", Lang::Tr), ("en", Lang::En), ("ja", Lang::Ja), ("fr", Lang::Fr)];
+    let translators: Vec<(&str, Option<Translator>)> = langs
+        .iter()
+        .map(|(name, lang)| (*name, Translator::new(*lang).expect("embedded locale")))
+        .collect();
+
+    // No fixture ends in a fatal error, so a few broken inputs cover the fatal messages.
+    let mut inputs: Vec<(Vec<u8>, ValidatorConfig)> = vec![
+        (b"not a zip archive".to_vec(), ValidatorConfig::default()),
+        (Vec::new(), ValidatorConfig::default()),
+        (make_zip(&[]), ValidatorConfig::default()),
+        (make_zip(&[("readme.md".to_string(), b"no gtfs here".to_vec())]), ValidatorConfig::default()),
+    ];
+    for f in fixtures() {
+        let cfg = f.config.clone().unwrap_or_default();
+        let zip_bytes = make_zip_with_modes(&with_opts(&f.overrides, &f.removes, &f.raw), &f.no_read);
+        let zip_bytes = if f.flip_stream_flags {
+            flip_data_descriptor_flags(zip_bytes)
+        } else {
+            zip_bytes
+        };
+        inputs.push((zip_bytes, cfg));
+    }
+
+    let mut lines = BTreeSet::new();
+    for (zip_bytes, cfg) in &inputs {
+        let result = validate_bytes(zip_bytes, cfg, TODAY);
+        for (name, translator) in &translators {
+            match &result {
+                ValidateResult::Ok(vr) => {
+                    for original in &vr.notices {
+                        let mut notice = original.clone();
+                        if let Some(t) = translator {
+                            t.translate(&mut notice);
+                        }
+                        lines.insert(format!(
+                            "{name}\t{}\t{}\t{}\t{}",
+                            notice.rule_id,
+                            clean(&notice.title),
+                            clean(&notice.message),
+                            clean(&notice.remediation)
+                        ));
+                    }
+                }
+                ValidateResult::Fatal(original) => {
+                    let mut err = original.clone();
+                    if let Some(t) = translator {
+                        t.translate_fatal(&mut err);
+                    }
+                    lines.insert(format!("{name}\tFATAL\t{}", clean(&err.message)));
+                }
+            }
+        }
+    }
+    let actual: String = lines.into_iter().map(|l| l + "\n").collect();
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/notice_text_golden.tsv");
+    if std::env::var_os("GTFS_BLESS_NOTICE_TEXT").is_some() {
+        std::fs::write(&path, &actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .expect("tests/notice_text_golden.tsv missing; generate it with GTFS_BLESS_NOTICE_TEXT=1");
+    if expected != actual {
+        let exp: BTreeSet<&str> = expected.lines().collect();
+        let act: BTreeSet<&str> = actual.lines().collect();
+        let gone: Vec<&&str> = exp.difference(&act).take(10).collect();
+        let new: Vec<&&str> = act.difference(&exp).take(10).collect();
+        panic!(
+            "notice text changed ({} lines gone, {} new).\nGone (first 10):\n{}\nNew (first 10):\n{}\n\
+             If the change is intended, regenerate with GTFS_BLESS_NOTICE_TEXT=1.",
+            exp.difference(&act).count(),
+            act.difference(&exp).count(),
+            gone.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
+            new.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
+        );
+    }
 }

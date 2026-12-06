@@ -1,5 +1,41 @@
 use serde::{Deserialize, Serialize};
 
+/// Coverage and frequency modeling of timetable headway checks.
+/// These counts do not affect scores.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeadwayCoverage {
+    /// Distinct active-service sets across route/direction groups.
+    pub route_direction_profiles: u32,
+    /// First-stop/pattern groups across those profiles.
+    pub pattern_profiles: u32,
+    /// Departure rows merged for evaluated route and pattern checks.
+    pub merged_departure_rows: u64,
+    /// Largest temporary merged departure list for one check.
+    pub largest_merged_departures: u32,
+    pub opr_001_skipped_profiles: u32,
+    pub opr_001_skipped_days: u32,
+    pub opr_003_skipped_pattern_profiles: u32,
+    /// Profiles with an unphased frequency window; only exact-time comparisons run.
+    pub opr_001_window_profiles: u32,
+    pub opr_003_window_pattern_profiles: u32,
+    #[serde(flatten)]
+    pub opr_005: Opr005Coverage,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opr005Coverage {
+    /// OPR_005 observations in the same-mode median/MAD baseline.
+    pub opr_005_evaluated_profiles: u32,
+    pub opr_005_skipped_profiles: u32,
+    pub opr_005_mixed_skipped_profiles: u32,
+    pub opr_005_frequency_profiles: u32,
+    pub opr_005_skipped_days: u32,
+    pub opr_005_merged_departure_rows: u64,
+    pub opr_005_largest_merged_departures: u32,
+}
+
 /// Size and row information for one GTFS file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileInfo {
@@ -25,6 +61,9 @@ pub struct FeedMetrics {
     // MET_002 — Service coverage density
     pub active_service_days: u32,
     pub avg_daily_trips: f64,
+
+    #[serde(default)]
+    pub headway_coverage: HeadwayCoverage,
 
     // Feed validity window (feed_info.txt) — YYYYMMDD, None if absent
     pub feed_start_date: Option<u32>,

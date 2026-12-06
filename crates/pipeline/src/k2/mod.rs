@@ -29,6 +29,7 @@ pub mod routes;
 pub mod routes_jp;
 pub mod shapes;
 pub mod stop_areas;
+pub mod stop_headsigns;
 pub mod stop_times;
 pub mod stops;
 pub mod timeframes;
@@ -74,7 +75,7 @@ use routes::{validate_routes, RouteRecord};
 use routes_jp::{parse_routes_jp, RoutesJpRecord};
 use rustc_hash::FxHashMap;
 pub use shapes::ShapeInternTable;
-use shapes::{validate_shapes_with_limits, ShapePointRecord};
+use shapes::validate_shapes_with_limits;
 use std::collections::HashSet;
 use stop_areas::{parse_stop_areas, StopAreaRecord};
 use stop_times::{
@@ -145,7 +146,7 @@ pub struct EntityRecords {
     pub routes_jp: Vec<RoutesJpRecord>,
     pub fare_leg_join_rules: Vec<FareLegJoinRuleRecord>,
     pub route_networks: Vec<RouteNetworkRecord>,
-    pub shapes: Vec<ShapePointRecord>,
+    pub shapes: shapes::ShapeRows,
     /// shapes.txt shape_id intern table (points carry a 4-byte index)
     pub shape_interns: ShapeInternTable,
     pub stop_areas: Vec<StopAreaRecord>,
@@ -215,6 +216,11 @@ pub struct K2Result {
     pub records: EntityRecords,
     pub notices: Vec<Notice>,
     pub whitespace_suppressions: WhitespaceSuppressions,
+    /// Streamed files not read to the end (byte budget, decompression guard, read
+    /// error). Callers must surface these as PARTIAL coverage.
+    pub incomplete_streams: Vec<String>,
+    /// Streamed files with invalid UTF-8 past K1's sample: (file, record number, header = 1).
+    pub invalid_utf8_streams: Vec<(String, u64)>,
 }
 
 /// STREAMED files above the threshold — the decision source for ARC_022 (issue #75).
@@ -303,7 +309,15 @@ pub fn validate_with_stream_limit_and_jp_signal_and_whitespace_roots(
         .iter()
         .map(|(name, file)| (name.clone(), file.headers.clone()))
         .collect();
-    let mut stream_budget = max_stream_rows.map(|_| StreamBudget::new(K2_MAX_STREAM_BYTES));
+    // Every K2 reopen shares one budget: SDK = 512 MiB, native = K1's 12 GiB entry /
+    // 16 GiB total contract. Native was unbounded before (security review 11-12, #1).
+    let mut stream_budget = Some(match max_stream_rows {
+        Some(_) => StreamBudget::new(K2_MAX_STREAM_BYTES),
+        None => StreamBudget::with_entry_limit(
+            stop_times::K2_NATIVE_MAX_TOTAL_BYTES,
+            stop_times::K2_NATIVE_MAX_ENTRY_BYTES,
+        ),
+    });
     mem_log("K2-start (=after-K1, K1 raw alive)");
     let raw_text_len: usize = files
         .values()
@@ -718,10 +732,10 @@ pub fn validate_with_stream_limit_and_jp_signal_and_whitespace_roots(
                 Some(format!("{rows}")),
                 None,
                 format!(
-                    "'{name}' dosyasında {rows} satır var; {} satırlık bilgi eşiğini aşıyor. Dosyanın tamamı doğrulandı.",
+                    "'{name}' has {rows} rows; it exceeds the {}-row information threshold. The whole file was validated.",
                     cfg.max_file_rows
                 ),
-                "Bilgi amaçlıdır; düzeltme gerekmez. Çok büyük dosyalar tüketicilerde işlem süresini ve bellek kullanımını artırabilir.",
+                "Informational; no fix required. Very large files can increase processing time and memory use for consumers.",
             ));
         }
     }
@@ -731,10 +745,15 @@ pub fn validate_with_stream_limit_and_jp_signal_and_whitespace_roots(
     // "`feed_lang` is empty, AGN_013 does not run"). Registry `Feed` dedup folded both into
     // one notice, so it was hidden; moving dedup to `Entity` exposed the duplicate finding.
 
+    let (incomplete_streams, invalid_utf8_streams) = stream_budget
+        .map(StreamBudget::into_parts)
+        .unwrap_or_default();
     K2Result {
         records,
         notices,
         whitespace_suppressions,
+        incomplete_streams,
+        invalid_utf8_streams,
     }
 }
 
